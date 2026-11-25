@@ -64,20 +64,6 @@ class MatcherConfig:
 # 2. WORD & SEGMENT BUILDERS
 # ═══════════════════════════════════════════════════════════════════════════════
 
-_WAQF_MARKS = {'ۚ', 'ۖ', 'ۗ', 'ۘ', 'ۙ', 'ۜ', '؞'}
-_TANWEEN_CHARS = {'\u064b', '\u064c', '\u064d', '\u08f0', '\u08f1', '\u08f2'}
-
-def _is_uninterrupted_ghunnah_wasl(w1: QuranWord, w2: QuranWord) -> bool:
-    t1 = w1.word or getattr(w1, 'text_uthmani', None) or ""
-    if not t1 or any(m in t1 for m in _WAQF_MARKS):
-        return False
-    clean = t1.rstrip(' \t\r\n')
-    has_tanween = any(c in _TANWEEN_CHARS for c in clean[-3:])
-    ends_nun = clean.endswith('ن') or clean.endswith('نْ') or clean.endswith('نَّ')
-    ends_meem = clean.endswith('كُم') or clean.endswith('هُم') or clean.endswith('كُمْ') or clean.endswith('هُمْ') or clean.endswith('هُمُ')
-    ends_ain = clean.endswith('تَسْتَطِع')
-    return has_tanween or ends_nun or ends_meem or ends_ain
-
 
 def _build_qword(rw: RefWord, tokens: List[PhonemeToken], score: float) -> QuranWord:
     """Creates a unified QuranWord instance with phoneme breakdown and acoustic bounds."""
@@ -329,18 +315,10 @@ def _align_and_package_ayahs(
                 for rw, p in chosen_tokens
             ]
 
-        # Natural acoustic closure bridge: within uninterrupted speech (no breath pause),
-        # bridge CTC single-frame blank closure gaps (<= 50ms) to ensure continuous word boundaries.
-        # For Tajweed Wasl/Idgham bi-Ghunnah merges without Waqf stop, connect held nasal murmur to word 1.
-        for i in range(len(qwords) - 1):
-            qw1 = qwords[i]
-            qw2 = qwords[i + 1]
-            if _find_pause_cut(qw1, qw2) is None:
-                gap = (qw2.start or 0.0) - (qw1.end or 0.0)
-                if 0.0 < gap <= 0.05:
-                    qw2.start = qw1.end
-                elif 0.05 < gap <= 1.30 and _is_uninterrupted_ghunnah_wasl(qw1, qw2):
-                    qw1.end = qw2.start
+        # Word boundaries stay exactly as the model produced them: start is the
+        # first letter's CTC frame, end is the last letter's assigned frame (which
+        # already includes the trailing blanks of a held letter) or the VAD cut.
+        # Nothing is snapped, stretched, or bridged between words.
 
         sub_segments: Optional[List[AyahSubSegment]] = None
         repeated_ranges: Optional[List[str]] = None
@@ -415,16 +393,6 @@ def _align_and_package_ayahs(
             sub_segs_list.append(_build_sub(chunk, is_rep_chunk))
 
         for p_idx, (pass_words, _) in enumerate(passes):
-            for i in range(len(pass_words) - 1):
-                pw1 = pass_words[i]
-                pw2 = pass_words[i + 1]
-                if _find_pause_cut(pw1, pw2) is None:
-                    gap = (pw2.start or 0.0) - (pw1.end or 0.0)
-                    if 0.0 < gap <= 0.05:
-                        pw2.start = pw1.end
-                    elif 0.05 < gap <= 1.30 and _is_uninterrupted_ghunnah_wasl(pw1, pw2):
-                        pw1.end = pw2.start
-
             current_chunk: List[QuranWord] = []
             for w in pass_words:
                 if current_chunk:

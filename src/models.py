@@ -59,6 +59,11 @@ class PhonemeToken:
             d["runner_up_log_prob"] = round(self.runner_up_log_prob, 4)
         if self.margin is not None:
             d["margin"] = round(self.margin, 4)
+        if self.raw_start is not None:
+            d["raw_start"] = round(self.raw_start, 3)
+        if self.raw_end is not None:
+            d["raw_end"] = round(self.raw_end, 3)
+            d["held_ms"] = round(max(0.0, (self.end - self.raw_end) * 1000.0), 1)
         for k in ("start_frame", "end_frame", "peak_frame", "peak_timestamp"):
             v = getattr(self, k)
             if v is not None: d[k] = round(v, 4) if isinstance(v, float) else v
@@ -103,7 +108,6 @@ class RawTranscriptionResult:
     raw_tokens: List[str] = field(default_factory=list)
     raw_timestamps: List[float] = field(default_factory=list)
     logprobs_matrix: Optional[np.ndarray] = None
-    timing_logprobs_matrix: Optional[np.ndarray] = None
     num_frames: int = 0
     vocab_size: int = 38
     pause_timestamps: List[float] = field(default_factory=list)

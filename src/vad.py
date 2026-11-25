@@ -35,7 +35,7 @@ from config import (
     VAD_MAX_PAD_S,
     VAD_PREROLL_S,
 )
-from src.models import PauseInterval, QuranWord, QuranSegment
+from src.models import PauseInterval
 
 logger = logging.getLogger(__name__)
 
@@ -163,7 +163,6 @@ class QuranSilenceVAD:
         backend: Optional[str] = None,
         silero_threshold: Optional[float] = None,
         madd_periodicity_th: Optional[float] = None,
-        madd_min_energy_db: Optional[float] = None,
     ):
         self.sr = sample_rate
         self.frame_samples = int((frame_ms / 1000.0) * sample_rate)
@@ -189,11 +188,6 @@ class QuranSilenceVAD:
             madd_periodicity_th
             if madd_periodicity_th is not None
             else getattr(config, "VAD_MADD_PERIODICITY_TH", 0.45)
-        )
-        self.madd_min_energy_db = (
-            madd_min_energy_db
-            if madd_min_energy_db is not None
-            else getattr(config, "VAD_MADD_MIN_ENERGY_DB", -38.0)
         )
 
         self.pause_timestamps: List[float] = []

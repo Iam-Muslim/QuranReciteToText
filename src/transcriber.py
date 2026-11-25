@@ -1,8 +1,9 @@
 """TajweedFormer V4 C-Engine Acoustic Transcriber.
 
 Embeds the portable C TajweedFormer inference engine via zf_tajweed.dll.
-Provides bit-exact acoustic transcription, 20ms fine timing heads, and
-streaming inference with zero external runtime dependencies.
+Provides bit-exact acoustic transcription and pure CTC letter timing derived
+solely from the authoritative ``log_probs`` head, with streaming inference and
+zero external runtime dependencies.
 """
 
 from __future__ import annotations
@@ -22,7 +23,8 @@ import config
 from config import (
     SAMPLE_RATE,
     BLANK_ID,
-    FRAME_STEP,
+    FRAME_RATE,
+    LOGPROB_FRAME_STEP,
 )
 from src.models import (
     PhonemeToken,
@@ -36,26 +38,88 @@ from src.vad import QuranSilenceVAD
 
 logger = logging.getLogger(__name__)
 
-# Head masks from zf_tajweed.h
+# Head mask from zf_tajweed.h (no other head is ever requested).
 HEAD_LOG_PROBS = 1 << 0
-HEAD_INTER1 = 1 << 1
-HEAD_INTER4 = 1 << 2
-HEAD_ID = 1 << 3
 HEAD_TIMING = 1 << 4
-HEAD_GEM = 1 << 5
-HEAD_TAFKHEEM = 1 << 6
-HEAD_GHUNNA = 1 << 7
-HEAD_QALQALAH = 1 << 8
-HEAD_FACE = 1 << 9
-HEAD_BOUNDARY = 1 << 10
-HEAD_CONF = 1 << 11
 
-ACTIVE_HEADS_MASK = (
-    HEAD_LOG_PROBS
-    | HEAD_TIMING
-    | HEAD_CONF
-    | HEAD_GHUNNA
-)
+_TIMING_HEAD_MODE = str(os.environ.get("TIMING_HEAD_MODE", getattr(config, "TIMING_HEAD_MODE", "off"))).lower()
+
+# Only the authoritative CTC log-probability head is requested from the engine,
+# plus the H-time chain when a timing mode is selected for measurement.
+ACTIVE_HEADS_MASK = HEAD_LOG_PROBS
+if _TIMING_HEAD_MODE != "off":
+    ACTIVE_HEADS_MASK |= HEAD_TIMING
+
+# Structural CTC symbols that are not recitation phonemes and must never be
+# emitted as timed letters (blank, word bar, foreign/epsilon markers).
+_STRUCTURAL_TOKENS = frozenset({"", "<blk>", "<blank>", "<eps>", "eps", "|", "<foreign>"})
+
+
+TIMING_FRAME_STEP = 0.020  # timing_log_probs is the 50 Hz H-time chain (zf_tajweed.h)
+
+
+def _htime_chain_spans(tlp: np.ndarray, tok_ids: List[int]) -> Optional[List[Tuple[int, int]]]:
+    """Viterbi assignment of every 20 ms H-time frame to the CTC letter chain.
+
+    ``timing_log_probs`` is a log-softmax over 38 chain states at 50 Hz where
+    state 0 is the pause state (zf_tajweed.h). Given the observed letter
+    sequence, each frame is assigned to one letter (or to pause) so the
+    assignment is monotone along the chain, every letter owns at least one
+    frame, and the summed chain log-probability is maximal. A held madd/ghunna
+    therefore keeps its own state across the sustain instead of collapsing to
+    pause. Returns ``[(first_frame, end_frame_exclusive)]`` per letter.
+    """
+    n = int(tlp.shape[0])
+    k = len(tok_ids)
+    if n <= 0 or k <= 0:
+        return None
+
+    neg = -1e18
+    tok_arr = np.asarray(tok_ids, dtype=np.int64)
+    dp = np.full(k + 1, neg)      # letter j owns the current frame (j = 1..k)
+    pause = np.full(k + 1, neg)   # currently in pause after j letters
+    pause[0] = 0.0
+    bt_letter = np.zeros((n, k + 1), dtype=np.int8)
+    bt_pause = np.zeros((n, k + 1), dtype=np.int8)
+    cols = np.arange(k)
+
+    for f in range(n):
+        row = tlp[f]
+        prev = np.stack((dp[1:], dp[:-1], pause[:-1]))
+        pick = np.argmax(prev, axis=0)
+        ndp = np.full(k + 1, neg)
+        ndp[1:] = row[tok_arr] + prev[pick, cols]
+        bt_letter[f, 1:] = pick
+
+        take_dp = dp > pause
+        npause = row[0] + np.maximum(dp, pause)
+        bt_pause[f] = take_dp.astype(np.int8)
+
+        dp, pause = ndp, npause
+
+    if max(dp[k], pause[k]) < neg / 2:
+        return None
+    state = 0 if dp[k] >= pause[k] else 1
+    j = k
+
+    first = np.full(k + 1, -1, dtype=np.int64)
+    last = np.full(k + 1, -1, dtype=np.int64)
+    for f in range(n - 1, -1, -1):
+        if state == 0:
+            if last[j] < 0:
+                last[j] = f
+            first[j] = f
+            c = int(bt_letter[f, j])
+            if c == 1:
+                j -= 1
+            elif c == 2:
+                state = 1
+        elif int(bt_pause[f, j]) == 1:
+            state = 0
+
+    if any(int(first[j]) < 0 for j in range(1, k + 1)):
+        return None
+    return [(int(first[j]), int(last[j]) + 1) for j in range(1, k + 1)]
 
 
 # -----------------------------------------------------------------------------
@@ -91,16 +155,6 @@ class _ZfTajweedHeads(ctypes.Structure):
         ("attr_face", ctypes.POINTER(ctypes.c_float)),
         ("boundary", ctypes.POINTER(ctypes.c_float)),
         ("conf", ctypes.POINTER(ctypes.c_float)),
-    ]
-
-
-class _ZfTajweedTop2(ctypes.Structure):
-    _fields_ = [
-        ("token", ctypes.c_int),
-        ("runner_up", ctypes.c_int),
-        ("log_prob", ctypes.c_float),
-        ("runner_up_log_prob", ctypes.c_float),
-        ("margin", ctypes.c_float),
     ]
 
 
@@ -163,7 +217,6 @@ class TajweedFormerEngine:
             ("zf_tajweed_stream_push_audio", [ctypes.c_void_p, ctypes.POINTER(ctypes.c_float), ctypes.c_int], ctypes.c_int),
             ("zf_tajweed_stream_finish", [ctypes.c_void_p], ctypes.c_int),
             ("zf_tajweed_stream_heads", [ctypes.c_void_p, ctypes.POINTER(_ZfTajweedHeads)], ctypes.c_int),
-            ("zf_tajweed_stream_top2", [ctypes.c_void_p, ctypes.POINTER(ctypes.POINTER(_ZfTajweedTop2))], ctypes.c_int),
             ("zf_tajweed_stream_greedy", [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.c_int], ctypes.c_int),
             ("zf_tajweed_stream_last_error", [ctypes.c_void_p], ctypes.c_char_p),
         ]
@@ -194,7 +247,7 @@ class TajweedFormerEngine:
 
         # Read 38-token vocabulary
         self.vocab, self.id2token, self.token2id = [], {}, {}
-        for i in range(38):
+        for i in range(config.VOCAB_SIZE):
             name_p = self.dll.zf_tajweed_token_name(self.model, i)
             tok_name = name_p.decode("utf-8") if name_p else f"<unk_{i}>"
             self.vocab.append(tok_name)
@@ -226,176 +279,142 @@ class TajweedFormerEngine:
     def _decode_heads_to_phonemes(
         self,
         heads: _ZfTajweedHeads,
-        top2_ptr: Any,
-        n_frames: int,
         time_offset_s: float = 0.0,
         frame_offset: int = 0,
         is_recovered: bool = False,
+        audio_start_s: Optional[float] = None,
     ) -> List[PhonemeToken]:
-        """Clean 3-head neural decoding using TajweedFormer native layers:
-        - Layer 15 (log_probs): Authoritative phoneme classification
-        - 20ms H-time Chain (timing_log_probs): Continuous acoustic state chain (attack and held release)
-        - 20ms Confidence Head (conf): Frame confidence
+        """Pure CTC decoding & timing from the ``log_probs`` head alone.
+
+        No auxiliary head (timing/conf/qalqalah/ghunna/...) is consulted.
+        Each frame is argmaxed directly on the authoritative log-probability
+        matrix at its native 40ms resolution:
+
+        * A letter **starts** on the first frame where it is emitted. The first
+          letter of a VAD-chunked region instead starts on the VAD speech onset
+          (``audio_start_s``) when the model emitted it later, so a silence cut
+          is never left inside the first letter.
+        * A letter's end is its own last emitted frame. The blank run after it
+          is the transition into the following letter, so it is given to that
+          following letter, whose start is the previous letter's last frame.
+          Consecutive letters are therefore contiguous and no letter is
+          stretched over audio it never emitted.
+        * Word bounds follow directly: a word starts at the previous letter's
+          last frame and ends at its own last frame - no constant, no cap.
         """
-        conf_logits = None
-        if heads.n20 > 0 and heads.conf:
-            conf_logits = np.ctypeslib.as_array(heads.conf, shape=(heads.n20,))
+        n_frames = int(heads.n40)
+        vocab = int(heads.vocab) or len(self.vocab)
+        if n_frames <= 0 or not heads.log_probs or vocab <= 0:
+            return []
 
-        tlp_arr = None
-        if heads.n20 > 0 and heads.timing_log_probs:
-            tlp_arr = np.ctypeslib.as_array(heads.timing_log_probs, shape=(heads.n20, heads.vocab))
+        lp = np.ctypeslib.as_array(heads.log_probs, shape=(n_frames, vocab))
+        frame_ids = np.argmax(lp, axis=1)
 
-        # Pre-group continuous acoustic runs from 20ms timing_log_probs (state != 0)
-        timing_runs: List[Tuple[int, int, int]] = []
-        if tlp_arr is not None:
-            curr_r_tok = None
-            r_start = 0
-            for f in range(heads.n20):
-                tok_f = int(np.argmax(tlp_arr[f]))
-                if tok_f != curr_r_tok:
-                    if curr_r_tok is not None and curr_r_tok != 0 and curr_r_tok in self.id2token:
-                        timing_runs.append((curr_r_tok, r_start, f))
-                    curr_r_tok = tok_f
-                    r_start = f
-            if curr_r_tok is not None and curr_r_tok != 0 and curr_r_tok in self.id2token:
-                timing_runs.append((curr_r_tok, r_start, heads.n20))
-
-        seg_phonemes: List[PhonemeToken] = []
+        # 1. Collapse consecutive identical frames into CTC runs.
+        runs: List[Tuple[int, int, int]] = []  # (token_id, start_frame, end_frame_exclusive)
         t = 0
-        prev_end_20 = 0
-        tr_cursor = 0
-
-        def _emit_timing_run(tr_tok: int, tr_s: int, tr_e: int) -> None:
-            nonlocal prev_end_20
-            r_sf = max(prev_end_20, tr_s)
-            r_ef = max(r_sf + 1, tr_e)
-            if r_ef <= r_sf:
-                return
-            prev_end_20 = r_ef
-            r_pk = (r_sf + r_ef) // 2
-            if conf_logits is not None and r_ef <= len(conf_logits):
-                span = conf_logits[r_sf:r_ef]
-                r_conf = float(np.mean(1.0 / (1.0 + np.exp(-span))))
-            else:
-                r_conf = 0.95
-            lp_val = float(np.mean(tlp_arr[r_sf:r_ef, tr_tok])) if tlp_arr is not None else -0.5
-            seg_phonemes.append(
-                PhonemeToken(
-                    phoneme=self.id2token[tr_tok],
-                    start=round(time_offset_s + r_sf * 0.020, 4),
-                    end=round(time_offset_s + r_ef * 0.020, 4),
-                    confidence=round(r_conf, 4),
-                    is_recovered=is_recovered,
-                    start_frame=frame_offset + r_sf,
-                    end_frame=frame_offset + r_ef,
-                    peak_frame=frame_offset + r_pk,
-                    peak_timestamp=round(time_offset_s + r_pk * 0.020, 4),
-                    token_id=tr_tok,
-                    log_prob=round(lp_val, 4),
-                    runner_up=0,
-                    runner_up_log_prob=-5.0,
-                    margin=round(lp_val - (-5.0), 4),
-                )
-            )
-
         while t < n_frames:
-            curr_token_id = top2_ptr[t].token
-            if curr_token_id == BLANK_ID or curr_token_id not in self.id2token:
-                t += 1
-                continue
+            tok_id = int(frame_ids[t])
             e = t
-            while e + 1 < n_frames and top2_ptr[e + 1].token == curr_token_id:
+            while e + 1 < n_frames and int(frame_ids[e + 1]) == tok_id:
                 e += 1
-            pk = t
-            for k in range(t + 1, e + 1):
-                if top2_ptr[k].log_prob > top2_ptr[pk].log_prob:
-                    pk = k
-
-            pk_top2 = top2_ptr[pk]
-
-            # 40ms CTC frame span maps to base 20ms frames [2*t, 2*(e+1)]
-            base_sf = 2 * t
-            base_ef = 2 * (e + 1)
-
-            # Harvest any sustained acoustic runs from timing_runs during CTC blank gap
-            if timing_runs:
-                while tr_cursor < len(timing_runs) and timing_runs[tr_cursor][2] <= base_sf:
-                    tr_tok, tr_s, tr_e = timing_runs[tr_cursor]
-                    if tr_e - tr_s >= 2 and tr_tok > 1 and tr_tok in self.id2token:
-                        _emit_timing_run(tr_tok, tr_s, tr_e)
-                    tr_cursor += 1
-
-            # Monotonic alignment to physical 20ms H-time acoustic run
-            # Find the physical run of curr_token_id that has maximum temporal overlap with CTC emission
-            fine_sf = max(base_sf, prev_end_20)
-            fine_ef = max(base_ef, fine_sf + 1)
-            if timing_runs:
-                best_idx = None
-                best_overlap = -1
-                for idx in range(tr_cursor, len(timing_runs)):
-                    tr_tok, tr_s, tr_e = timing_runs[idx]
-                    if tr_s > base_ef + 10:
-                        break
-                    if tr_tok == curr_token_id:
-                        overlap = max(0, min(tr_e, base_ef) - max(tr_s, base_sf))
-                        if overlap > best_overlap:
-                            best_overlap = overlap
-                            best_idx = idx
-
-                if best_idx is not None and best_overlap > 0:
-                    fine_sf = max(prev_end_20, timing_runs[best_idx][1])
-                    fine_ef = timing_runs[best_idx][2]
-                    tr_cursor = best_idx + 1
-                else:
-                    # Fallback: closest matching run starting before or at base_ef
-                    for idx in range(tr_cursor, len(timing_runs)):
-                        tr_tok, tr_s, tr_e = timing_runs[idx]
-                        if tr_tok == curr_token_id and tr_s <= base_ef:
-                            fine_sf = max(prev_end_20, tr_s)
-                            fine_ef = tr_e
-                            tr_cursor = idx + 1
-                            break
-
-            fine_sf = max(prev_end_20, fine_sf)
-            fine_ef = max(fine_sf + 1, fine_ef)
-            prev_end_20 = fine_ef
-
-            fine_pk = max(fine_sf, min(2 * pk, fine_ef))
-
-            # Neural confidence: mean sigmoid over 20ms span [fine_sf : fine_ef]
-            if conf_logits is not None and fine_ef <= len(conf_logits):
-                span = conf_logits[fine_sf:fine_ef]
-                conf = float(np.mean(1.0 / (1.0 + np.exp(-span))))
-            else:
-                conf = float(1.0 / (1.0 + math.exp(-pk_top2.margin)))
-
-            seg_phonemes.append(
-                PhonemeToken(
-                    phoneme=self.id2token[curr_token_id],
-                    start=round(time_offset_s + fine_sf * 0.020, 4),
-                    end=round(time_offset_s + fine_ef * 0.020, 4),
-                    confidence=round(conf, 4),
-                    is_recovered=is_recovered,
-                    start_frame=frame_offset + fine_sf,
-                    end_frame=frame_offset + fine_ef,
-                    peak_frame=frame_offset + fine_pk,
-                    peak_timestamp=round(time_offset_s + fine_pk * 0.020, 4),
-                    token_id=curr_token_id,
-                    log_prob=round(float(pk_top2.log_prob), 4),
-                    runner_up=int(pk_top2.runner_up),
-                    runner_up_log_prob=round(float(pk_top2.runner_up_log_prob), 4),
-                    margin=round(float(pk_top2.margin), 4),
-                )
-            )
+            runs.append((tok_id, t, e + 1))
             t = e + 1
 
-        # Harvest any trailing acoustic runs from timing_runs after last CTC token
-        if timing_runs:
-            while tr_cursor < len(timing_runs):
-                tr_tok, tr_s, tr_e = timing_runs[tr_cursor]
-                if tr_e - tr_s >= 2 and tr_tok > 1 and tr_tok in self.id2token:
-                    _emit_timing_run(tr_tok, tr_s, tr_e)
-                tr_cursor += 1
+        # 2. Keep only real phonemes (blank / word bar / foreign are structural).
+        emitted = [
+            (tok_id, sf, ef)
+            for tok_id, sf, ef in runs
+            if tok_id in self.id2token
+            and tok_id != BLANK_ID
+            and self.id2token[tok_id] not in _STRUCTURAL_TOKENS
+        ]
+        if not emitted:
+            return []
+
+        step = float(getattr(config, "LOGPROB_FRAME_STEP", LOGPROB_FRAME_STEP))
+
+        mode = _TIMING_HEAD_MODE
+        tlp = None
+        chain_spans = None
+        if mode != "off" and int(getattr(heads, "n20", 0) or 0) > 0 and heads.timing_log_probs:
+            tlp = np.ctypeslib.as_array(heads.timing_log_probs, shape=(int(heads.n20), vocab))
+            if mode in ("chain", "chain_end"):
+                chain_spans = _htime_chain_spans(tlp, [tok for tok, _, _ in emitted])
+
+        seg_phonemes: List[PhonemeToken] = []
+        for i, (tok_id, sf, ef) in enumerate(emitted):
+            raw_start = time_offset_s + sf * step
+            raw_end = time_offset_s + ef * step
+
+            # A letter starts at the end of the previous letter's emission: the
+            # blank run between two letters is their transition and belongs to
+            # the letter that follows it. The first letter of the chunk is the
+            # only exception - the VAD speech onset is a real cut in the audio,
+            # so it may pull that start earlier, never later.
+            if i == 0:
+                start = min(raw_start, float(audio_start_s)) if audio_start_s is not None else raw_start
+            else:
+                start = time_offset_s + emitted[i - 1][2] * step
+
+            # A letter ends on its own last emitted frame - nothing is extended
+            # over blanks, over a pause, or to a VAD offset.
+            end = raw_end
+
+            if tlp is not None:
+                if mode == "naive":
+                    # Old behaviour: follow the raw chain argmax forward while it
+                    # still names this letter (stops on the first pause/blip).
+                    f = int(round((raw_end - time_offset_s) / TIMING_FRAME_STEP))
+                    while f < tlp.shape[0] and int(np.argmax(tlp[f])) == tok_id:
+                        f += 1
+                    end = time_offset_s + f * TIMING_FRAME_STEP
+                elif chain_spans is not None:
+                    cs, ce = chain_spans[i]
+                    e2 = time_offset_s + ce * TIMING_FRAME_STEP
+                    if mode == "chain":
+                        s2 = time_offset_s + cs * TIMING_FRAME_STEP
+                        if i == 0 and audio_start_s is not None:
+                            s2 = min(s2, float(audio_start_s))
+                        start, end = s2, e2
+                    else:  # chain_end: keep the CTC start, extend the end only
+                        end = max(end, e2)
+
+            # Peak frame = most confident frame inside the emitted run.
+            pk = sf + int(np.argmax(lp[sf:ef, tok_id]))
+            peak_row = lp[pk]
+            log_prob = float(peak_row[tok_id])
+            runner_up = -1
+            runner_up_lp = log_prob
+            if vocab > 1:
+                runner_row = peak_row.copy()
+                runner_row[tok_id] = -np.inf
+                runner_up = int(np.argmax(runner_row))
+                runner_up_lp = float(runner_row[runner_up])
+            margin = log_prob - runner_up_lp
+            # Softmax probability of the chosen letter at its peak frame.
+            confidence = float(math.exp(log_prob)) if log_prob > -700.0 else 0.0
+
+            seg_phonemes.append(
+                PhonemeToken(
+                    phoneme=self.id2token[tok_id],
+                    start=round(start, 4),
+                    end=round(end, 4),
+                    confidence=round(min(1.0, max(0.0, confidence)), 4),
+                    is_recovered=is_recovered,
+                    start_frame=frame_offset + sf,
+                    end_frame=frame_offset + int(round((end - time_offset_s) / step)),
+                    peak_frame=frame_offset + pk,
+                    peak_timestamp=round(time_offset_s + pk * step, 4),
+                    raw_start=round(raw_start, 4),
+                    raw_end=round(raw_end, 4),
+                    token_id=tok_id,
+                    log_prob=round(log_prob, 4),
+                    runner_up=runner_up,
+                    runner_up_log_prob=round(runner_up_lp, 4),
+                    margin=round(margin, 4),
+                )
+            )
 
         return seg_phonemes
 
@@ -408,10 +427,11 @@ class TajweedFormerEngine:
         is_recovered: bool = False,
         reset_stream: bool = True,
         return_heads: bool = False,
-    ) -> Union[List[PhonemeToken], Tuple[List[PhonemeToken], Optional[np.ndarray], Optional[np.ndarray]]]:
-        """Core inference worker: pushes PCM and decodes greedy tokens matching author engine tf_decode.c."""
+        audio_start_s: Optional[float] = None,
+    ) -> Union[List[PhonemeToken], Tuple[List[PhonemeToken], Optional[np.ndarray]]]:
+        """Core inference worker: pushes PCM and decodes pure CTC timing from ``log_probs``."""
         if len(pcm) == 0:
-            return ([], None, None) if return_heads else []
+            return ([], None) if return_heads else []
 
         if not pcm.flags.c_contiguous:
             pcm = np.ascontiguousarray(pcm)
@@ -427,22 +447,17 @@ class TajweedFormerEngine:
         heads = _ZfTajweedHeads()
         self.dll.zf_tajweed_stream_heads(st, ctypes.byref(heads))
 
-        top2_ptr = ctypes.POINTER(_ZfTajweedTop2)()
-        n_frames = self.dll.zf_tajweed_stream_top2(st, ctypes.byref(top2_ptr))
-
         seg_phonemes = self._decode_heads_to_phonemes(
             heads=heads,
-            top2_ptr=top2_ptr,
-            n_frames=n_frames,
             time_offset_s=time_offset_s,
             frame_offset=frame_offset,
             is_recovered=is_recovered,
+            audio_start_s=audio_start_s,
         )
 
         if return_heads:
             lp = np.ctypeslib.as_array(heads.log_probs, shape=(heads.n40, heads.vocab)).copy() if heads.n40 > 0 and heads.log_probs else None
-            tlp = np.ctypeslib.as_array(heads.timing_log_probs, shape=(heads.n20, heads.vocab)).copy() if heads.n20 > 0 and heads.timing_log_probs else None
-            return seg_phonemes, lp, tlp
+            return seg_phonemes, lp
 
         return seg_phonemes
 
@@ -475,7 +490,6 @@ class TajweedFormerEngine:
             return RawTranscriptionResult(vocab_size=len(self.vocab))
 
         audio_pcm = np.ascontiguousarray(audio.astype(np.float32, copy=False))
-        audio_dur = len(audio_pcm) / sample_rate
         need_matrices = getattr(config, "COLLECT_ACOUSTIC_MATRICES", False) if return_matrices is None else return_matrices
 
         t0 = time.time()
@@ -484,7 +498,7 @@ class TajweedFormerEngine:
             self.dll.zf_tajweed_stream_reset(st)
             self.dll.zf_tajweed_stream_set_heads(st, ACTIVE_HEADS_MASK)
 
-            step = sample_rate // 50  # 20ms pushes matching cli/tajweedformer.c line 185
+            step = max(1, int(round(sample_rate / FRAME_RATE)))  # audio push granularity
             n = len(audio_pcm)
             last_rep = 0.0
             for at in range(0, n, step):
@@ -504,53 +518,32 @@ class TajweedFormerEngine:
             heads = _ZfTajweedHeads()
             self.dll.zf_tajweed_stream_heads(st, ctypes.byref(heads))
 
-            top2_ptr = ctypes.POINTER(_ZfTajweedTop2)()
-            n40 = self.dll.zf_tajweed_stream_top2(st, ctypes.byref(top2_ptr))
+            n40 = int(heads.n40)
 
             phonemes = self._decode_heads_to_phonemes(
                 heads=heads,
-                top2_ptr=top2_ptr,
-                n_frames=n40,
                 time_offset_s=0.0,
                 frame_offset=0,
                 is_recovered=False,
             )
 
             lp_mat = None
-            tlp_mat = None
             if need_matrices:
-                if heads.n40 > 0 and heads.log_probs:
-                    lp_mat = np.ctypeslib.as_array(heads.log_probs, shape=(heads.n40, heads.vocab)).copy()
-                if heads.n20 > 0 and heads.timing_log_probs:
-                    tlp_mat = np.ctypeslib.as_array(heads.timing_log_probs, shape=(heads.n20, heads.vocab)).copy()
+                if n40 > 0 and heads.log_probs:
+                    lp_mat = np.ctypeslib.as_array(heads.log_probs, shape=(n40, heads.vocab)).copy()
 
-            # Direct pause extraction from inter-token silence runs (author waqf / sakt)
+            # Trailing CTC blanks belong to the held letter that precedes them;
+            # by construction there are no gaps between consecutive tokens. Pauses
+            # are a VAD concept (see transcode_audio); continuous mode carries none.
             pause_intervals: List[PauseInterval] = []
             pause_timestamps: List[float] = []
-            min_pause_s = getattr(config, "VAD_MIN_PAUSE_S", 0.20)
-            for i in range(len(phonemes) - 1):
-                gap = phonemes[i + 1].start - phonemes[i].end
-                if gap >= min_pause_s:
-                    mid = round((phonemes[i].end + phonemes[i + 1].start) / 2.0, 3)
-                    ptype = "waqf" if gap >= 0.45 else "sakt"
-                    pause_intervals.append(
-                        PauseInterval(
-                            start_sec=round(phonemes[i].end, 3),
-                            end_sec=round(phonemes[i + 1].start, 3),
-                            duration_sec=round(gap, 3),
-                            pause_type=ptype,
-                            cut_point=mid,
-                        )
-                    )
-                    pause_timestamps.append(mid)
 
             return RawTranscriptionResult(
                 phonemes=phonemes,
                 raw_tokens=[p.phoneme for p in phonemes],
                 raw_timestamps=[p.start for p in phonemes],
                 logprobs_matrix=lp_mat,
-                timing_logprobs_matrix=tlp_mat,
-                num_frames=heads.n20,
+                num_frames=n40,
                 vocab_size=len(self.vocab),
                 pause_timestamps=pause_timestamps,
                 pause_intervals=pause_intervals,
@@ -597,54 +590,41 @@ class TajweedFormerEngine:
         # Phase 2: TajweedFormer Streaming Transcription
         asr_start = time.time()
         vocab_size = len(self.vocab)
-        total_frames = max(1, int(math.ceil(audio_duration / FRAME_STEP)))
+        total_frames = max(1, int(math.ceil(audio_duration / LOGPROB_FRAME_STEP)))
         num_segments = len(segments)
         do_reset = getattr(config, "RESET_ENCODER_ON_SILENCE", True) if reset_on_silence is None else reset_on_silence
         need_matrices = getattr(config, "COLLECT_ACOUSTIC_MATRICES", False) if return_matrices is None else return_matrices
 
-        def _worker_task(st, s_idx: int) -> Tuple[int, List[PhonemeToken], Optional[np.ndarray], Optional[np.ndarray]]:
+        def _worker_task(st, s_idx: int) -> Tuple[int, List[PhonemeToken], Optional[np.ndarray]]:
             seg = segments[s_idx]
             s_sm = max(0, int(round(seg.padded_start_sec * sample_rate)))
             e_sm = min(len(audio_pcm), int(round(seg.padded_end_sec * sample_rate)))
             if need_matrices:
-                ph, lp, tlp = self._infer_stream(
+                ph, lp = self._infer_stream(
                     st,
                     audio_pcm[s_sm:e_sm],
                     time_offset_s=seg.padded_start_sec,
-                    frame_offset=int(round(seg.padded_start_sec / FRAME_STEP)),
+                    frame_offset=int(round(seg.padded_start_sec / LOGPROB_FRAME_STEP)),
                     reset_stream=do_reset,
                     return_heads=True,
+                    audio_start_s=seg.raw_start_sec,
                 )
             else:
                 ph = self._infer_stream(
                     st,
                     audio_pcm[s_sm:e_sm],
                     time_offset_s=seg.padded_start_sec,
-                    frame_offset=int(round(seg.padded_start_sec / FRAME_STEP)),
+                    frame_offset=int(round(seg.padded_start_sec / LOGPROB_FRAME_STEP)),
                     reset_stream=do_reset,
                     return_heads=False,
+                    audio_start_s=seg.raw_start_sec,
                 )
-                lp, tlp = None, None
+                lp = None
 
-            if ph and getattr(config, "SNAP_TO_VAD_SEGMENT_BOUNDARIES", True):
-                # Lock first phoneme attack to physical acoustic onset if within neural lag tolerance (<=200ms)
-                if abs(seg.raw_start_sec - ph[0].start) <= 0.20:
-                    ph[0].start = round(seg.raw_start_sec, 4)
-                    ph[0].start_frame = int(round(seg.raw_start_sec / FRAME_STEP))
-                    if ph[0].end <= ph[0].start:
-                        ph[0].end = round(ph[0].start + FRAME_STEP, 4)
-                        ph[0].end_frame = ph[0].start_frame + 1
-
-                # Lock last phoneme release to physical acoustic offset only if within tolerance (<=100ms)
-                # (prevents stretching phonemes into trailing inhalation breath gasps or VAD hangover)
-                if abs(seg.raw_end_sec - ph[-1].end) <= 0.10:
-                    ph[-1].end = round(seg.raw_end_sec, 4)
-                    ph[-1].end_frame = int(round(seg.raw_end_sec / FRAME_STEP))
-                    if ph[-1].start >= ph[-1].end:
-                        ph[-1].start = max(0.0, round(ph[-1].end - FRAME_STEP, 4))
-                        ph[-1].start_frame = max(0, ph[-1].end_frame - 1)
-
-            return s_idx, ph, lp, tlp
+            # Letters are timed by the model. The only VAD value used is the
+            # chunk's speech onset, for the first letter's start (it may only
+            # pull earlier - it is a real cut in the audio).
+            return s_idx, ph, lp
 
         results_by_idx = [None] * num_segments
 
@@ -708,35 +688,52 @@ class TajweedFormerEngine:
         # 3. Chronological Reassembly
         phonemes: List[PhonemeToken] = []
         assembled_lp = None
-        assembled_tlp = None
         if need_matrices:
-            total_40 = max(1, int(math.ceil(audio_duration / 0.040)))
-            total_20 = total_40 * 2
-            assembled_lp = np.full((total_40, vocab_size), -20.0, dtype=np.float32)
-            assembled_tlp = np.full((total_20, vocab_size), -20.0, dtype=np.float32)
+            assembled_lp = np.full((total_frames, vocab_size), -20.0, dtype=np.float32)
 
         for s_idx in range(num_segments):
             if not results_by_idx[s_idx]: continue
-            _, seg_ph, lp, tlp = results_by_idx[s_idx]
+            _, seg_ph, lp = results_by_idx[s_idx]
             phonemes.extend(seg_ph)
-            if need_matrices and lp is not None and tlp is not None:
+            if need_matrices and lp is not None:
                 seg = segments[s_idx]
-                f40_start = max(0, int(round(seg.padded_start_sec / 0.040)))
-                f40_end = min(len(assembled_lp), f40_start + len(lp))
-                assembled_lp[f40_start:f40_end] = lp[:f40_end - f40_start]
-
-                f20_start = f40_start * 2
-                f20_end = min(len(assembled_tlp), f20_start + len(tlp))
-                assembled_tlp[f20_start:f20_end] = tlp[:f20_end - f20_start]
+                f_start = max(0, int(round(seg.padded_start_sec / LOGPROB_FRAME_STEP)))
+                f_end = min(len(assembled_lp), f_start + len(lp))
+                assembled_lp[f_start:f_end] = lp[:f_end - f_start]
 
         phonemes.sort(key=lambda p: p.start)
+
+        # A detected pause is a real cut in the audio, so no letter may bridge
+        # it: the letter that resumes after a pause starts on the VAD speech
+        # onset (the measured end of that pause), not on the blank run left by
+        # the previous letter. The interval comes from the VAD, never from a
+        # constant, and only ever moves a start later, never earlier.
+        if pause_intervals and phonemes:
+            k = 0
+            for iv in pause_intervals:
+                ps, pe = float(iv.start_sec), float(iv.end_sec)
+                while k < len(phonemes):
+                    rs = phonemes[k].raw_start if phonemes[k].raw_start is not None else phonemes[k].start
+                    if rs >= pe - 1e-6:
+                        break
+                    k += 1
+                if k == 0 or k >= len(phonemes):
+                    continue
+                prev_tok = phonemes[k - 1]
+                prev_end = prev_tok.raw_end if prev_tok.raw_end is not None else prev_tok.end
+                if prev_end > ps + 1e-6:
+                    continue  # the previous letter is still sounding: not a cut
+                tok = phonemes[k]
+                if tok.start < pe:
+                    tok.start = round(pe, 4)
+                    tok.start_frame = int(round(pe / LOGPROB_FRAME_STEP))
+
 
         return RawTranscriptionResult(
             phonemes=phonemes,
             raw_tokens=[p.phoneme for p in phonemes],
             raw_timestamps=[p.start for p in phonemes],
             logprobs_matrix=assembled_lp,
-            timing_logprobs_matrix=assembled_tlp,
             num_frames=total_frames,
             vocab_size=vocab_size,
             pause_timestamps=pause_timestamps,
@@ -894,9 +891,9 @@ class SpeechRecoveryEngine:
                             end=round(p_start + sp.end, 3),
                             confidence=sp.confidence,
                             is_recovered=True,
-                            start_frame=int(round((p_start + sp.start) / FRAME_STEP)),
-                            end_frame=int(round((p_start + sp.end) / FRAME_STEP)),
-                            peak_frame=int(round(r_pk / FRAME_STEP)),
+                            start_frame=int(round((p_start + sp.start) / LOGPROB_FRAME_STEP)),
+                            end_frame=int(round((p_start + sp.end) / LOGPROB_FRAME_STEP)),
+                            peak_frame=int(round(r_pk / LOGPROB_FRAME_STEP)),
                             peak_timestamp=r_pk,
                         )
                     )
@@ -917,10 +914,10 @@ class SpeechRecoveryEngine:
 
             for k, tok in enumerate(slice_tokens):
                 c_start = max(tok.start, prev_t)
-                c_end = max(c_start + 0.02, tok.end)
+                c_end = max(c_start + LOGPROB_FRAME_STEP, tok.end)
                 if next_tok and k == len(slice_tokens) - 1:
                     c_end = min(c_end, next_tok.start)
-                    c_start = min(c_start, c_end - 0.02)
+                    c_start = min(c_start, c_end - LOGPROB_FRAME_STEP)
                 tok.start, tok.end = round(c_start, 3), round(c_end, 3)
                 prev_t = tok.end
                 clamped.append(tok)
