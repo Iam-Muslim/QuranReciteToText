@@ -146,17 +146,18 @@ VAD_BACKEND: str = "silero_dual_check"      # "energy" or "silero_dual_check"
 VAD_SILERO_THRESHOLD: float = 0.45          # Silero speech onset probability threshold
 VAD_MADD_PERIODICITY_TH: float = 0.45       # Normalized autocorrelation peak for held Madd ("ييييي")
 VAD_MADD_MIN_ENERGY_DB: float = -38.0       # Minimum floor dB for held letter detection
-VAD_MIN_PAUSE_S: float = 0.20               # Natural Waqf pause threshold (seconds)
+VAD_MIN_PAUSE_S: float = 0.20               # Natural Waqf pause threshold (seconds, metadata classification)
 VAD_SAKT_MIN_PAUSE_S: float = 0.16          # Sakt pause detection threshold (seconds)
+VAD_MODEL_SPLIT_PAUSE_S: float = 1.00       # Only split encoder feed on long silences so micro-pauses keep lookahead context intact
 VAD_CLOSURE_MAX_S: float = 0.14             # Max intra-word stop closure / Qalqalah bridge (seconds)
 VAD_ADAPTIVE: bool = True                   # Dynamic noise-floor adaptation
 VAD_ONSET_DB: float = -35.0                 # Fallback speech onset energy threshold (dB)
 VAD_OFFSET_DB: float = -42.0                # Fallback speech offset energy threshold (dB)
 VAD_HANGOVER_S: float = 0.08                # 80ms hangover buffer
-VAD_MAX_PAD_S: float = 0.25                 # 250ms clean silence margin on both sides of each segment
+VAD_MAX_PAD_S: float = 0.40                 # 400ms clean silence margin (>0.265s lookahead) on both sides of split segments
 VAD_PREROLL_S: float = 0.20                 # 200ms pre-roll margin
 
-RESET_ENCODER_ON_SILENCE: bool = True       # Encoder state reset at Waqf boundaries
+RESET_ENCODER_ON_SILENCE: bool = False      # Preserve Zipformer recurrent context continuously across silences
 
 
 # ==============================================================================
@@ -177,9 +178,7 @@ RECOVERY_FALLBACK_ENERGY_DB: float = -38.0
 RECOVERY_PEAK_EDGE_TOLERANCE_S: float = 0.08
 RECOVERY_DEDUP_WINDOW_S: float = 0.20
 
-# A segment-local token whose start is this far past the segment end is a flush
-# artefact from the streaming tail, not a real letter.
-SEGMENT_TOKEN_EDGE_TOLERANCE_S: float = 0.40
+# Trailing token-drop edge filter removed so delayed lookahead emissions are preserved.
 
 
 # ==============================================================================

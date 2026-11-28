@@ -253,9 +253,14 @@ class CtcViterbiAligner:
         if n > 1:
             skip_mask[3::2] = (token_ids[1:] != token_ids[:-1]).astype(np.uint8)
 
-        # Adaptive Trellis Banding
-        if l > 512:
-            band_width = 512
+        # Exact DP Viterbi Trellis when within memory budget (250M cells covers >10 min audio).
+        # Only band very extreme multi-hour inputs, and retry unbanded if any state is missed.
+        max_exact_cells = 250_000_000
+        if total_frames * l <= max_exact_cells:
+            band_width = l
+            s_base = np.zeros(total_frames, dtype=np.int32)
+        else:
+            band_width = max(1024, min(l, max_exact_cells // max(1, total_frames)))
             pk_frames, pk_states = [], []
             last_pk = -1
             for k in range(n):
@@ -274,9 +279,6 @@ class CtcViterbiAligner:
                     np.array(pk_states, dtype=np.float64),
                 ).astype(np.int32)
             s_base = np.clip(s_guide - (band_width // 2), 0, max(0, l - band_width)).astype(np.int32)
-        else:
-            band_width = l
-            s_base = np.zeros(total_frames, dtype=np.int32)
 
         # Forward Trellis DP
         backtrack, v_prev = _ctc_viterbi_forward(
@@ -291,14 +293,19 @@ class CtcViterbiAligner:
             token_ids=token_ids, total_frames=total_frames, l=l, band_width=band_width, n=n,
         )
 
-        for k in range(n):
-            if raw_starts[k] == -1:
-                pk_val = target_phonemes[k].peak_frame
-                fb = pk_val if pk_val is not None else int(round(target_phonemes[k].start / actual_frame_step))
-                peak_frames[k] = int(np.clip(fb, 0, total_frames - 1))
-                peak_confidences[k] = float(target_phonemes[k].confidence)
-                raw_starts[k] = peak_frames[k]
-                raw_ends[k] = min(total_frames, peak_frames[k] + 1)
+        # If a banded pass missed any state, widen to exact unbanded DP instead of using fallbacks
+        if band_width < l and np.any(raw_starts == -1):
+            band_width = l
+            s_base = np.zeros(total_frames, dtype=np.int32)
+            backtrack, v_prev = _ctc_viterbi_forward(
+                lp=lp, s_array=s_array, skip_mask=skip_mask, s_base=s_base,
+                total_frames=total_frames, l=l, band_width=band_width,
+                b_id=b_id, blank_penalty=blank_penalty,
+            )
+            raw_starts, raw_ends, peak_frames, peak_confidences = _fast_backtrack_and_extract(
+                backtrack=backtrack, s_base=s_base, v_prev=v_prev, lp=lp,
+                token_ids=token_ids, total_frames=total_frames, l=l, band_width=band_width, n=n,
+            )
 
         # Blank attribution: assign blanks following each phoneme to that preceding
         # phoneme, stopping at the next phoneme's start.
@@ -310,22 +317,27 @@ class CtcViterbiAligner:
                 if limit > raw_ends[k]:
                     raw_ends[k] = limit
 
-        s_secs = np.maximum(0.0, (raw_starts - lookahead) * actual_frame_step)
-        e_secs = np.maximum(s_secs, (raw_ends - lookahead) * actual_frame_step)
-        pk_secs = np.maximum(0.0, (peak_frames.astype(np.float64) - lookahead) * actual_frame_step)
-
-        # Strict forward and backward monotonicity (Zero Overlap Guaranteed!)
-        for k in range(1, n):
-            if s_secs[k] < e_secs[k - 1]:
-                s_secs[k] = e_secs[k - 1]
-            if e_secs[k] < s_secs[k]:
-                e_secs[k] = s_secs[k]
-
-        for k in range(n - 2, -1, -1):
-            if e_secs[k] > s_secs[k + 1]:
-                e_secs[k] = s_secs[k + 1]
-            if s_secs[k] > e_secs[k]:
-                s_secs[k] = max(0.0, e_secs[k])
+        s_secs = np.empty(n, dtype=np.float64)
+        e_secs = np.empty(n, dtype=np.float64)
+        pk_secs = np.empty(n, dtype=np.float64)
+        for k in range(n):
+            if raw_starts[k] != -1:
+                s_val = max(0.0, (raw_starts[k] - lookahead) * actual_frame_step)
+                e_val = max(s_val, (raw_ends[k] - lookahead) * actual_frame_step)
+                pk_val = max(0.0, (float(peak_frames[k]) - lookahead) * actual_frame_step)
+                s_secs[k] = s_val
+                e_secs[k] = e_val
+                pk_secs[k] = pk_val
+            else:
+                # Audio lacks frames for all phonemes in the CTC path: preserve input timing
+                # without fabricating a synthetic 40 ms box or crushing neighbor timestamps.
+                p_orig = target_phonemes[k]
+                s_secs[k] = float(p_orig.start)
+                e_secs[k] = float(p_orig.end)
+                pk_secs[k] = float(p_orig.peak_timestamp if p_orig.peak_timestamp is not None else p_orig.start)
+                peak_confidences[k] = float(p_orig.confidence)
+                if p_orig.peak_frame is not None:
+                    peak_frames[k] = int(p_orig.peak_frame)
 
         # Output PhonemeToken construction
         aligned: List[PhonemeToken] = []

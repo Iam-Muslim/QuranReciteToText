@@ -509,13 +509,12 @@ class ZipformerONNX:
                 if frames_to_copy > 0:
                     global_logprobs[start_frame:end_frame] = seg_lp[:frames_to_copy]
 
-                # Map local segment phonemes into global timeline
-                edge_tol = float(getattr(config, "SEGMENT_TOKEN_EDGE_TOLERANCE_S", 0.40))
+                # Map local segment phonemes into global timeline without dropping trailing lookahead tokens.
                 for p in seg_phonemes:
-                    if p.start > (seg.duration_sec + edge_tol):
+                    if s_idx < num_segments - 1 and (start_frame + (p.start_frame or 0)) >= next_start_frame:
                         continue
 
-                    g_start = round(seg.padded_start_sec + p.start, 3)
+                    g_start = min(round(audio_duration, 3), round(seg.padded_start_sec + p.start, 3))
                     g_end = min(round(audio_duration, 3), round(seg.padded_start_sec + p.end, 3))
                     g_pk = round(seg.padded_start_sec + p.peak_timestamp, 3) if p.peak_timestamp else round((g_start + g_end) / 2, 3)
                     g_pk = min(round(audio_duration, 3), g_pk)
@@ -726,22 +725,6 @@ class SpeechRecoveryEngine:
 
             speech_holes_detected += 1
 
-            # Boundary & sequence monotonicity clamping
-            clamped_tokens: List[PhonemeToken] = []
-            prev_end_time = prev_tok.end if prev_tok is not None else 0.0
-
-            for k, tok in enumerate(slice_tokens):
-                c_start = max(tok.start, prev_end_time)
-                c_end = max(c_start, tok.end)
-
-                if next_tok is not None and k == len(slice_tokens) - 1:
-                    c_end = max(prev_end_time, min(c_end, next_tok.start))
-                    c_start = min(c_start, c_end)
-
-                tok.start, tok.end = round(c_start, 3), round(c_end, 3)
-                prev_end_time = tok.end
-                clamped_tokens.append(tok)
-
             event = RecoveryEvent(
                 event_id=len(recovery_events) + 1,
                 gap_start=g_s,
@@ -750,11 +733,11 @@ class SpeechRecoveryEngine:
                 padded_start=p_start,
                 padded_end=p_end,
                 energy_db=edb,
-                recovered_text="".join(p.phoneme for p in clamped_tokens),
-                recovered_phonemes=clamped_tokens,
+                recovered_text="".join(p.phoneme for p in slice_tokens),
+                recovered_phonemes=slice_tokens,
             )
             recovery_events.append(event)
-            new_phonemes_to_insert.extend(clamped_tokens)
+            new_phonemes_to_insert.extend(slice_tokens)
 
             # Direct patch of global CTC emission matrix inside gap frames
             if logprobs_matrix is not None and len(slice_lp) > 0:
