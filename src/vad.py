@@ -34,8 +34,9 @@ from config import (
     VAD_HANGOVER_S,
     VAD_MAX_PAD_S,
     VAD_PREROLL_S,
+    VAD_END_SNAP_MAX_S,
 )
-from src.models import PauseInterval
+from src.models import PauseInterval, QuranWord, QuranSegment
 
 logger = logging.getLogger(__name__)
 
@@ -163,6 +164,7 @@ class QuranSilenceVAD:
         backend: Optional[str] = None,
         silero_threshold: Optional[float] = None,
         madd_periodicity_th: Optional[float] = None,
+        madd_min_energy_db: Optional[float] = None,
     ):
         self.sr = sample_rate
         self.frame_samples = int((frame_ms / 1000.0) * sample_rate)
@@ -188,6 +190,11 @@ class QuranSilenceVAD:
             madd_periodicity_th
             if madd_periodicity_th is not None
             else getattr(config, "VAD_MADD_PERIODICITY_TH", 0.45)
+        )
+        self.madd_min_energy_db = (
+            madd_min_energy_db
+            if madd_min_energy_db is not None
+            else getattr(config, "VAD_MADD_MIN_ENERGY_DB", -38.0)
         )
 
         self.pause_timestamps: List[float] = []
@@ -667,3 +674,127 @@ class QuranSilenceVAD:
             total_samples=total_samples,
             margin_ratio=0.20,
         )
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# UNIFIED INTER-AYAH ACOUSTIC BOUNDARY ALIGNMENT
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+def align_ayah_boundaries(
+    segments: List[QuranSegment],
+    pause_intervals: List[PauseInterval],
+) -> None:
+    """Enforces inter-Ayah acoustic pause boundaries between consecutive Ayahs using raw ASR and optimal cut snapping."""
+    if not segments or not pause_intervals:
+        return
+
+    for i in range(len(segments) - 1):
+        seg_prev = segments[i]
+        seg_next = segments[i + 1]
+
+        words_prev = seg_prev.sub_segments[-1].words if (seg_prev.sub_segments and seg_prev.sub_segments[-1].words) else seg_prev.words
+        words_next = seg_next.sub_segments[0].words if (seg_next.sub_segments and seg_next.sub_segments[0].words) else seg_next.words
+
+        if not words_prev or not words_next:
+            continue
+        w_last = words_prev[-1]
+        w_first = words_next[0]
+
+        w_last_raw_e = w_last.raw_end if w_last.raw_end is not None else (w_last.end or 0.0)
+        w_first_raw_s = w_first.raw_start if w_first.raw_start is not None else (w_first.start or 0.0)
+
+        w_last_s = w_last.start or 0.0
+        w_last_e = w_last.end or 0.0
+        w_first_s = w_first.start or 0.0
+        w_first_e = w_first.end or 0.0
+
+        mid_last = (w_last_s + w_last_e) / 2.0
+        mid_first = (w_first_s + w_first_e) / 2.0
+        if mid_first <= mid_last:
+            continue
+
+        inter_pause: Optional[PauseInterval] = None
+        for p in pause_intervals:
+            cut = p.optimal_cut_point
+            # 1. Primary check in raw ASR time: cut sits between previous ayah raw speech end and next ayah raw speech start
+            if (w_last_raw_e - 0.08) <= cut <= (w_first_raw_s + 0.08) and (mid_last < cut < mid_first):
+                inter_pause = p
+                break
+            # 2. Geometric fallback
+            if mid_last < cut < mid_first:
+                if cut > (w_last_s + 0.04) and cut < (w_first_e - 0.04):
+                    inter_pause = p
+                    break
+            if (p.start_sec - 0.10) <= w_last_e <= (p.end_sec + 0.10) and w_first_e >= (p.end_sec - 0.10):
+                inter_pause = p
+                break
+
+        if inter_pause is not None:
+            snap_cap = float(getattr(config, "VAD_END_SNAP_MAX_S", VAD_END_SNAP_MAX_S))
+            cut_pt = round(inter_pause.optimal_cut_point, 2)
+            last_end = w_last.end or 0.0
+            # A reciter can hold a waqf for many seconds. Snap the last word to the
+            # cut, but never hand it more than snap_cap of extra silence.
+            end_target = min(cut_pt, last_end + snap_cap) if last_end > 0.0 else cut_pt
+            seg_prev.end_time = round(max(last_end, end_target), 2)
+
+            # Likewise, only pull the next word back to speech resume within the cap.
+            first_start = w_first.start or 0.0
+            resume_pt = inter_pause.end_sec
+            if first_start > 0.0 and (first_start - resume_pt) > snap_cap:
+                start_target = first_start
+            else:
+                start_target = min(first_start or resume_pt, resume_pt)
+            seg_next.start_time = round(start_target, 2)
+
+            w_first.start = seg_next.start_time
+            if w_first.phonemes:
+                w_first.phonemes[0]["start"] = w_first.start
+            w_last.end = seg_prev.end_time
+            if w_last.phonemes:
+                w_last.phonemes[-1]["end"] = w_last.end
+            if seg_prev.sub_segments:
+                seg_prev.sub_segments[-1].end_time = seg_prev.end_time
+            if seg_next.sub_segments:
+                seg_next.sub_segments[0].start_time = seg_next.start_time
+        else:
+            # Acoustic silence valley between Ayahs when VAD missed breath pause:
+            # Split the inter-Ayah silence gap symmetrically between seg_prev and seg_next
+            last_end = w_last.end or 0.0
+            first_start = w_first.start or 0.0
+            gap = first_start - last_end
+            if gap >= 0.15:
+                mid_pt = round((last_end + first_start) / 2.0, 3)
+                w_last.end = mid_pt
+                if w_last.phonemes:
+                    w_last.phonemes[-1]["end"] = mid_pt
+                seg_prev.end_time = round(mid_pt, 2)
+                if seg_prev.sub_segments:
+                    seg_prev.sub_segments[-1].end_time = seg_prev.end_time
+
+                w_first.start = mid_pt
+                if w_first.phonemes:
+                    w_first.phonemes[0]["start"] = mid_pt
+                seg_next.start_time = round(mid_pt, 2)
+                if seg_next.sub_segments:
+                    seg_next.sub_segments[0].start_time = seg_next.start_time
+
+    # Final Ayah boundary extension: ensure the last word of the final segment extends to speech end
+    if segments:
+        seg_final = segments[-1]
+        words_final = (
+            seg_final.sub_segments[-1].words
+            if (seg_final.sub_segments and seg_final.sub_segments[-1].words)
+            else seg_final.words
+        )
+        if words_final:
+            w_final = words_final[-1]
+            final_end = w_final.end or 0.0
+            if seg_final.end_time and (seg_final.end_time - final_end) > 0.05:
+                snap_cap = float(getattr(config, "VAD_END_SNAP_MAX_S", VAD_END_SNAP_MAX_S))
+                # Same cap: the final word may reach the detected speech end, but not
+                # an unbounded tail of silence after it.
+                w_final.end = round(min(seg_final.end_time, final_end + snap_cap), 3)
+                if w_final.phonemes:
+                    w_final.phonemes[-1]["end"] = w_final.end

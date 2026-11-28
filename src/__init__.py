@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import os
 import sys
 
 # Bootstrap Windows MSVC runtime and console streams before importing C extensions
-import data.bin.bootstrap  # noqa: F401
+import data.bin.bootstrap
 
 import gc
 import json
@@ -18,16 +19,20 @@ import numpy as np
 import config
 from config import (
     SAMPLE_RATE,
-    DEFAULT_MODEL_DIR,
-    DEFAULT_TOKENS_PATH,
-    DEFAULT_EXPECTED_ZFX_PATH,
+    BLANK_ID,
+    DEFAULT_QURAN_PHONEMES_PATH,
+    DEFAULT_REF_NORM_PH_PATH,
+    DEFAULT_PH_INDEX_PATH,
     DEFAULT_OUTPUT_DIR,
-    DEFAULT_QPC_HAFS_PATH,
+    ENABLE_SPEECH_RECOVERY,
 )
 from src.models import (
     PhonemeToken,
     PauseInterval,
     RawTranscriptionResult,
+    RecoveryEvent,
+    RecoverySummary,
+    SpeechRecoveryResult,
     QuranWord,
     AyahSubSegment,
     QuranSegment,
@@ -35,12 +40,10 @@ from src.models import (
     PipelineResult,
     PipelineStage,
     PipelineProgressEvent,
-    RecoveryEvent,
-    RecoverySummary,
-    SpeechRecoveryResult,
 )
 from src.audio import AudioDecoder, _resample_audio
-from src.transcriber import TajweedFormerEngine, SpeechRecoveryEngine
+from src.transcriber import ZipformerONNX, SpeechRecoveryEngine
+from src.aligner.ctc_aligner import CtcViterbiAligner, warmup_aligner_jit
 from src.matching import (
     QuranWordMatcher,
     MatcherConfig,
@@ -59,24 +62,27 @@ class AudioPipeline:
 
     def initialize(
         self,
-        model_path: str = DEFAULT_MODEL_DIR,
-        tokens_path: str = DEFAULT_TOKENS_PATH,
-        zfx_path: str = DEFAULT_EXPECTED_ZFX_PATH,
-        qpc_path: Optional[str] = None,
-        num_threads: int = 0,
+        quran_phonemes_path: str = DEFAULT_QURAN_PHONEMES_PATH,
+        ref_norm_ph_path: str = DEFAULT_REF_NORM_PH_PATH,
+        ph_index_path: str = DEFAULT_PH_INDEX_PATH,
+        num_threads: int = 2,
     ) -> None:
-        if self.transcriber is None:
-            self.transcriber = TajweedFormerEngine.get_instance(model_dir=model_path, threads=num_threads)
+        if "ONNX_NUM_THREADS" not in os.environ:
+            os.environ["ONNX_NUM_THREADS"] = str(num_threads)
 
-        if not self.matcher.is_initialized:
+        if self.transcriber is None:
+            self.transcriber = ZipformerONNX.get_instance()
+
+        if not self.matcher.is_initialized and os.path.exists(quran_phonemes_path):
             self.matcher.initialize_from_file(
-                zfx_path=zfx_path,
-                tokens_path=tokens_path,
-                qpc_path=qpc_path or DEFAULT_QPC_HAFS_PATH,
+                json_file_path=quran_phonemes_path,
+                ref_norm_ph_path=ref_norm_ph_path,
+                ph_index_path=ph_index_path,
             )
 
-        # Warm up Numba JIT kernels so runtime Phase 3 is instant
+        # Warm up Numba JIT kernels so runtime Phase 2 and Phase 3 are instant
         try:
+            warmup_aligner_jit()
             warmup_matching()
         except Exception:
             pass
@@ -90,7 +96,6 @@ class AudioPipeline:
         target_surah: Optional[int] = None,
         start_ayah: Optional[int] = None,
         qiraat: str = "hafs",
-        stream_mode: bool = False,
     ) -> PipelineResult:
         load_start = time.time()
         if on_progress_event:
@@ -110,7 +115,6 @@ class AudioPipeline:
             target_surah=target_surah,
             start_ayah=start_ayah,
             qiraat=qiraat,
-            stream_mode=stream_mode,
         )
 
     def process_directory(
@@ -121,7 +125,6 @@ class AudioPipeline:
         json_progress: bool = False,
         on_progress_event: Optional[Callable[[PipelineProgressEvent], None]] = None,
         qiraat: str = "hafs",
-        stream_mode: bool = False,
     ) -> Dict[str, Any]:
         """Transcribes all audio files in a directory recursively, preserving folder hierarchy.
 
@@ -200,7 +203,6 @@ class AudioPipeline:
                     json_progress=json_progress,
                     on_progress_event=on_progress_event,
                     qiraat=qiraat,
-                    stream_mode=stream_mode,
                 )
                 out_dict = result.to_output_dict()
 
@@ -329,21 +331,20 @@ class AudioPipeline:
         target_surah: Optional[int] = None,
         start_ayah: Optional[int] = None,
         qiraat: str = "hafs",
-        stream_mode: bool = False,
     ) -> PipelineResult:
         overall_start = time.time()
         audio_duration = len(audio_pcm) / SAMPLE_RATE
 
-        # Phase 1: VAD Silence & Speech Detection
+        # VAD & Phase 1: ASR Transcription
         asr_start = time.time()
         last_progress_time = [0.0]
 
         def _on_vad_done(vad_seconds: float) -> None:
-            if live_profile:
-                print(f"Phase 1 VAD         : {vad_seconds:.2f}s", flush=True)
-            elif json_progress:
+            if json_progress:
                 sys.stdout.write(json.dumps({"stage": "vad", "elapsed": round(vad_seconds, 2)}) + "\n")
                 sys.stdout.flush()
+            elif live_profile:
+                print(f"VAD & Silence       : {vad_seconds:.2f}s", flush=True)
             if on_progress_event:
                 on_progress_event(
                     PipelineProgressEvent(
@@ -354,18 +355,17 @@ class AudioPipeline:
                     )
                 )
 
-        # Phase 2: Transcribing (TajweedFormer V4 ASR)
         def _on_asr_progress(pct: float, spd: float, elp: float) -> None:
             now = time.time()
             if (now - last_progress_time[0] >= 0.25) or pct >= 100.0:
                 last_progress_time[0] = now
-                if live_profile:
+                if json_progress:
+                    sys.stdout.write(json.dumps({"stage": "transcribing", "percent": round(pct, 1), "elapsed": round(elp, 1), "speed_x": round(spd, 1)}) + "\n")
+                    sys.stdout.flush()
+                elif live_profile:
                     filled = int(20 * pct / 100.0)
                     bar = "=" * filled + " " * (20 - filled)
-                    sys.stdout.write(f"\r\033[2KPhase 2 Transcribe  : [{bar}] {pct:3.0f}% ({elp:.1f}s)")
-                    sys.stdout.flush()
-                elif json_progress:
-                    sys.stdout.write(json.dumps({"stage": "transcribing", "percent": round(pct, 1), "elapsed": round(elp, 1), "speed_x": round(spd, 1)}) + "\n")
+                    sys.stdout.write(f"\r\033[2KPhase 1 Transcribe  : [{bar}] {pct:3.0f}% ({elp:.1f}s)")
                     sys.stdout.flush()
                 if on_progress_event:
                     on_progress_event(
@@ -383,39 +383,81 @@ class AudioPipeline:
             sample_rate=SAMPLE_RATE,
             on_progress=_on_asr_progress if (live_profile or json_progress or on_progress_event) else None,
             on_vad_done=_on_vad_done if (live_profile or json_progress or on_progress_event) else None,
-            stream_mode=stream_mode,
         )
-        phonemes = raw_result.phonemes
+        raw_phonemes = raw_result.phonemes
         vad_time = getattr(raw_result, "vad_time", 0.0)
         pure_asr_time = max(0.0, (time.time() - asr_start) - vad_time)
         if live_profile:
-            sys.stdout.write(f"\r\033[2KPhase 2 Transcribe  : {pure_asr_time:.2f}s\n")
+            sys.stdout.write(f"\r\033[2KPhase 1 Transcribe  : {pure_asr_time:.2f}s\n")
             sys.stdout.flush()
 
-        # Speech Recovery (Optional Second Pass on Audio Gaps)
+        # Phase 1.1: Speech Recovery (if enabled)
+        effective_phonemes = raw_phonemes
         recovery_events: List[RecoveryEvent] = []
         recovery_summary = RecoverySummary(0.0, 0, 0, 0, 0)
         recovery_time = 0.0
 
-        if getattr(config, "ENABLE_SPEECH_RECOVERY", True):
+        if getattr(config, "ENABLE_SPEECH_RECOVERY", ENABLE_SPEECH_RECOVERY):
             rec_start = time.time()
             rec_res = SpeechRecoveryEngine.recover_speech(
                 audio_pcm=audio_pcm,
-                initial_phonemes=phonemes,
+                initial_phonemes=raw_phonemes,
                 audio_duration=audio_duration,
                 transcriber=self.transcriber,
+                logprobs_matrix=raw_result.logprobs_matrix,
                 noise_floor_db=getattr(raw_result, "noise_floor_db", None),
             )
-            phonemes = rec_res.recovered_phonemes
+            effective_phonemes = rec_res.recovered_phonemes
             recovery_events = rec_res.recovery_events
             recovery_summary = rec_res.recovery_summary
             recovery_time = time.time() - rec_start
             if live_profile:
-                print(f"Speech Recovery     : {recovery_time:.2f}s", flush=True)
+                print(f"Phase 1.1 Recovery  : {recovery_time:.2f}s", flush=True)
 
+        # Phase 2: CTC Viterbi Trellis Alignment (Acoustic-Neural Hybrid)
+        align_start = time.time()
+        if json_progress:
+            print(json.dumps({"stage": "aligning", "percent": 0.0, "message": "Aligning word timings (CTC)..."}), flush=True)
+        if on_progress_event:
+            on_progress_event(
+                PipelineProgressEvent(
+                    stage=PipelineStage.aligning,
+                    percent=0.0,
+                    elapsed_seconds=time.time() - overall_start,
+                    message="Aligning word timings (CTC)...",
+                )
+            )
+        aligned_phonemes = CtcViterbiAligner.align_phonemes(
+            target_phonemes=effective_phonemes,
+            audio_duration=audio_duration,
+            token2id=self.transcriber.token2id,
+            logprobs_matrix=raw_result.logprobs_matrix,
+            num_frames=raw_result.num_frames,
+            custom_blank_id=BLANK_ID,
+            pause_intervals=raw_result.pause_intervals,
+            audio_pcm=audio_pcm,
+        )
         audio_pcm = None
+        align_time = time.time() - align_start
+        if live_profile:
+            print(f"Phase 2 CTC Align   : {align_time:.2f}s", flush=True)
+        elif json_progress:
+            print(json.dumps({"stage": "aligning", "percent": 100.0, "elapsed": round(align_time, 2)}), flush=True)
+        if on_progress_event:
+            on_progress_event(
+                PipelineProgressEvent(
+                    stage=PipelineStage.aligning,
+                    percent=100.0,
+                    elapsed_seconds=time.time() - overall_start,
+                    message="Word timings aligned",
+                )
+            )
 
-        # Phase 3: Matching (Quran Text Matcher & Ayah Alignment)
+        # Release large emission logprobs matrix before Phase 3 to reclaim physical RAM
+        raw_result.logprobs_matrix = None
+        gc.collect()
+
+        # Phase 3: Quran Text Matcher & Sequencer
         match_start = time.time()
         if json_progress:
             print(json.dumps({"stage": "matching", "percent": 0.0, "message": "Matching verses"}), flush=True)
@@ -425,30 +467,17 @@ class AudioPipeline:
                     stage=PipelineStage.matching,
                     percent=0.0,
                     elapsed_seconds=time.time() - overall_start,
-                    message="Matching verses to  reference...",
+                    message="Matching verses to Medina reference...",
                 )
             )
         segments = self.matcher.match_segments(
-            phonemes=phonemes,
+            aligned_phonemes=aligned_phonemes,
             audio_duration=audio_duration,
             target_surah=target_surah,
             start_ayah=start_ayah,
             pause_timestamps=raw_result.pause_timestamps,
             pause_intervals=raw_result.pause_intervals,
         )
-
-        # Optional Canonical Qira'at Ayah Translation (Zero-overhead bypass for Hafs)
-        if qiraat and qiraat.strip().lower() != "hafs":
-            mapper = QiraatAyahMapper.load(qiraat)
-            segments = mapper.remap_segments(segments)
-
-        for seg in segments:
-            if not seg.sub_segments:
-                seg.sub_segments = None
-            else:
-                for idx, sub in enumerate(seg.sub_segments):
-                    sub.sub_segment_number = idx + 1
-
         match_time = time.time() - match_start
         if live_profile:
             print(f"Phase 3 Text Match  : {match_time:.2f}s", flush=True)
@@ -464,50 +493,48 @@ class AudioPipeline:
                 )
             )
 
-        # Phase 4: Exporting (JSON Artifact Export)
+        # Phase 4: Construct Consolidated Result & JSON Export
         export_start = time.time()
-        if json_progress:
-            sys.stdout.write(json.dumps({"stage": "exporting", "percent": 0.0, "message": "Exporting JSON artifacts..."}) + "\n")
-            sys.stdout.flush()
-        if on_progress_event:
-            on_progress_event(
-                PipelineProgressEvent(
-                    stage=PipelineStage.exporting,
-                    percent=0.0,
-                    elapsed_seconds=time.time() - overall_start,
-                    message="Building subtitle timeline and exporting JSON...",
-                )
-            )
-
-        result = PipelineResult(
-            audio_duration_seconds=audio_duration,
-            phonemes=phonemes,
-            segments=segments,
-            pause_timestamps=raw_result.pause_timestamps,
-            pause_intervals=raw_result.pause_intervals,
-            recovery_events=recovery_events,
-            recovery_summary=recovery_summary,
-        )
-
-        if export_json_files:
-            exported_paths = result.export_json(output_dir=output_dir)
-            result.exported_files = exported_paths
-
-        export_time = time.time() - export_start
-        if live_profile:
-            print(f"Phase 4 JSON Export : {export_time:.2f}s", flush=True)
-        elif json_progress:
-            sys.stdout.write(json.dumps({"stage": "exporting", "percent": 100.0, "elapsed": round(export_time, 2)}) + "\n")
-            sys.stdout.flush()
         if on_progress_event:
             on_progress_event(
                 PipelineProgressEvent(
                     stage=PipelineStage.exporting,
                     percent=100.0,
                     elapsed_seconds=time.time() - overall_start,
-                    message="Export completed",
+                    message="Building subtitle timeline...",
                 )
             )
+
+        # Phase 4.1: Optional Canonical qiraat Ayah Translation (Zero-overhead bypass for Hafs)
+        if qiraat and qiraat.strip().lower() != "hafs":
+            mapper = QiraatAyahMapper.load(qiraat)
+            segments = mapper.remap_segments(segments)
+
+        for seg in segments:
+            if not seg.sub_segments:
+                seg.sub_segments = None
+            else:
+                for idx, sub in enumerate(seg.sub_segments):
+                    sub.sub_segment_number = idx + 1
+
+        result = PipelineResult(
+            audio_duration_seconds=audio_duration,
+            raw_phonemes=raw_phonemes,
+            recovered_phonemes=effective_phonemes,
+            recovery_events=recovery_events,
+            recovery_summary=recovery_summary,
+            ctc_aligned_phonemes=aligned_phonemes,
+            segments=segments,
+            pause_timestamps=raw_result.pause_timestamps,
+            pause_intervals=raw_result.pause_intervals,
+        )
+
+        if export_json_files:
+            result.export_json(output_dir=output_dir)
+
+        export_time = time.time() - export_start
+        if live_profile:
+            print(f"Phase 4 JSON Export : {export_time:.2f}s", flush=True)
 
         total_time = time.time() - overall_start
 
@@ -517,6 +544,7 @@ class AudioPipeline:
             vad_time=vad_time,
             asr_time=pure_asr_time,
             recovery_time=recovery_time,
+            alignment_time=align_time,
             match_time=match_time,
             export_time=export_time,
             total_time=total_time,
@@ -579,11 +607,9 @@ __all__ = [
     "process_audio",
     "get_shared_pipeline",
     "AudioDecoder",
-    "TajweedFormerEngine",
+    "ZipformerONNX",
     "SpeechRecoveryEngine",
-    "SpeechRecoveryResult",
-    "RecoveryEvent",
-    "RecoverySummary",
+    "CtcViterbiAligner",
     "QuranWordMatcher",
     "MatcherConfig",
     "QiraatAyahMapper",
@@ -593,7 +619,6 @@ __all__ = [
     "QuranWord",
     "QuranSegment",
     "AyahSubSegment",
-    "RawTranscriptionResult",
     "PipelineResult",
     "PipelineProfiling",
     "PipelineStage",
