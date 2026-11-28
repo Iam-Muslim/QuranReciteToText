@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import os
 import json
-import bisect
 import logging
 import math
 from dataclasses import dataclass
@@ -20,7 +19,6 @@ import config
 from config import DEFAULT_QURAN_PHONEMES_PATH
 from src.models import (
     PhonemeToken,
-    PauseInterval,
     QuranWord,
     QuranSegment,
     AyahSubSegment,
@@ -40,7 +38,6 @@ from src.matching.phonetics import (
 from src.matching.kernels import _global_viterbi_fast
 from src.matching.reference import RefWord, SurahReferenceData
 from src.matching.detector import SurahDetector, SurahDetectionResult, find_near_matches
-from src.vad import align_ayah_boundaries
 
 logger = logging.getLogger(__name__)
 
@@ -90,8 +87,6 @@ def _align_and_package_ayahs(
     start_word_index: int = 0,
     target_end_ayah: Optional[int] = None,
     matcher_cfg: Optional[MatcherConfig] = None,
-    pause_timestamps: Optional[List[float]] = None,
-    pause_intervals: Optional[List[PauseInterval]] = None,
 ) -> List[QuranSegment]:
     """Aligns speech tokens against Surah reference using JumpDTW Dynamic Programming."""
     if not aligned_tokens or ref_data.num_words == 0:
@@ -264,7 +259,7 @@ def _align_and_package_ayahs(
                 passes = matched_word_tokens.get(w_idx, [])
                 if not passes:
                     continue
-                word_tol = float(getattr(config, "MATCHER_WORD_BOUNDARY_TOLERANCE_S", 0.05))
+                word_tol = float(getattr(config, "MATCHER_WORD_BOUNDARY_TOLERANCE_S", 0.0))
                 valid = [p for p in passes if p and (p[-1].end <= next_start + word_tol)]
                 chosen = valid[-1] if valid else passes[0]
                 chosen_tokens.append((rw, chosen))
@@ -311,13 +306,8 @@ def _align_and_package_ayahs(
             passes = [(qwords, False)]
 
 
-        # Tier 2: Split passes on Phase 1 pauses with 'Never Cut Word' geometric validation
+        # Only split Ayah into sub_segments upon repetition passes
         sub_segs_list: List[AyahSubSegment] = []
-        pauses = pause_timestamps or []
-        intervals = pause_intervals or []
-        interval_starts = [p.start_sec for p in intervals] if intervals else []
-        pause_pts = sorted(pauses) if pauses else []
-        min_sub_pause = getattr(config, "SUBSEGMENT_MIN_PAUSE_S", 0.20)
 
         def _build_sub(pass_words: List[QuranWord], is_rep: bool) -> AyahSubSegment:
             sub_asr = " ".join("".join(p.get("phoneme", "") for p in (w.phonemes or [])) for w in pass_words if w.phonemes)
@@ -331,231 +321,11 @@ def _align_and_package_ayahs(
                 words=pass_words,
             )
 
-        def _find_pause_cut(w_prev: QuranWord, w_curr: QuranWord) -> Optional[Tuple[float, float]]:
-            # Raw ASR bounds (before forced alignment) where acoustic pauses actually sit in <blank> frames
-            w_prev_raw_e = w_prev.raw_end if w_prev.raw_end is not None else (w_prev.end or 0.0)
-            w_curr_raw_s = w_curr.raw_start if w_curr.raw_start is not None else (w_curr.start or 0.0)
-
-            w_prev_s = w_prev.start or 0.0
-            w_prev_e = w_prev.end or 0.0
-            w_curr_s = w_curr.start or 0.0
-            w_curr_e = w_curr.end or 0.0
-
-            mid_prev = (w_prev_s + w_prev_e) / 2.0
-            mid_curr = (w_curr_s + w_curr_e) / 2.0
-            if mid_curr <= mid_prev:
-                return None
-
-            search_ahead = float(getattr(config, "MATCHER_PAUSE_SEARCH_AHEAD_S", 0.50))
-            search_back = float(getattr(config, "MATCHER_PAUSE_SEARCH_BACK_S", 1.00))
-            shallow_max_s = float(getattr(config, "MATCHER_PAUSE_SHALLOW_MAX_S", 0.35))
-            shallow_max_db = float(getattr(config, "MATCHER_PAUSE_SHALLOW_MAX_DB", -30.0))
-            raw_margin = float(getattr(config, "MATCHER_PAUSE_RAW_MARGIN_S", 0.08))
-            contain_margin = float(getattr(config, "MATCHER_PAUSE_RAW_CONTAIN_MARGIN_S", 0.12))
-            geom_margin = float(getattr(config, "MATCHER_PAUSE_GEOMETRIC_MARGIN_S", 0.04))
-            interval_margin = float(getattr(config, "MATCHER_PAUSE_INTERVAL_MARGIN_S", 0.15))
-
-            if intervals:
-                idx = bisect.bisect_right(interval_starts, w_curr_e + search_ahead)
-                for i in range(idx - 1, -1, -1):
-                    p = intervals[i]
-                    if p.start_sec < w_prev_s - search_back:
-                        break
-                    if p.duration_sec < min_sub_pause:
-                        continue
-                    # Reject shallow consonant closures that are not true breath pauses.
-                    if (p.duration_sec < shallow_max_s
-                            and getattr(p, "min_energy_db", None) is not None
-                            and p.min_energy_db > shallow_max_db):
-                        continue
-                    cut = p.optimal_cut_point
-
-                    # 1. Primary check using raw CTC ASR time before forced alignment:
-                    if (w_prev_raw_e - raw_margin) <= cut <= (w_curr_raw_s + raw_margin) and (mid_prev < cut < mid_curr):
-                        return (cut, p.end_sec)
-
-                    # 2. Interval overlap check in raw ASR time:
-                    if (p.start_sec >= w_prev_raw_e - contain_margin) and (p.end_sec <= w_curr_raw_s + contain_margin):
-                        if mid_prev < cut < mid_curr:
-                            return (cut, p.end_sec)
-
-                    # 3. Geometric fallback: cut point sits safely between the word boundaries
-                    if cut > (w_prev_s + geom_margin) and cut < (w_curr_e - geom_margin) and (mid_prev < cut < mid_curr):
-                        if (p.start_sec - interval_margin) <= w_prev_e and (p.end_sec + interval_margin) >= w_curr_s:
-                            return (cut, p.end_sec)
-            elif pauses:
-                idx = bisect.bisect_right(pause_pts, w_curr_e + search_ahead)
-                for i in range(idx - 1, -1, -1):
-                    pt = pause_pts[i]
-                    if pt < w_prev_s - search_back:
-                        break
-                    if (w_prev_raw_e - raw_margin) <= pt <= (w_curr_raw_s + raw_margin) and (mid_prev < pt < mid_curr):
-                        return (pt, pt)
-                    if mid_prev < pt < mid_curr and pt > (w_prev_s + geom_margin) and pt < (w_curr_e - geom_margin):
-                        return (pt, pt)
-
-            return None
-
-        def _cap_end_at_cut(word: QuranWord, cut_pt: float) -> float:
-            """Extend a word end to a VAD cut, capped so a long waqf is not absorbed."""
-            cap = float(getattr(config, "VAD_END_SNAP_MAX_S", 6.0))
-            anchor = word.end or 0.0
-            target = min(cut_pt, anchor + cap) if anchor > 0.0 else cut_pt
-            return round(max(anchor, target), 3)
-
         seen_locations: set[str] = set()
 
-        # Exact model Ghunnah tokens from tokens.txt
-        _GHUNNAH_SUBS = (
-            "ممممَ", "ممممُ", "ممممِ", "ممم",
-            "ننننَ", "ننننُ", "ننننِ", "ننن",
-            "ںںں", "ں", "۾۾۾", "۾",
-            "وووَ", "وووُ", "وووِ", "ووو", "ووَ", "ووُ", "ووِ", "وو",
-            "يييَ", "يييُ", "ييي", "ييييي", "ييَ", "ييُ", "ييِ", "يي"
-        )
-        # Exact model Madd tokens from tokens.txt
-        _MADD_TOKENS = (
-            "ۥۥۥۥۥۥ", "ۥۥۥۥۥ", "ۥۥۥۥ", "ۥۥ", "ۥ",
-            "ۦۦۦۦۦۦ", "ۦۦۦۦۦ", "ۦۦۦۦ", "ۦۦ", "ۦ",
-            "اااااا", "ااااا", "اااا", "اا", "ااۜ",
-            "ووو", "وو", "ييي", "يي", "ييييي"
-        )
-        _TANWEEN_CHARS = ("ً", "ٍ", "ٌ", "ۢ", "ۭ")
-        _ASSIM_PAIRS = (
-            ("لْ", "لل"), ("ل", "لل"),
-            ("تْ", "تت"), ("ت", "تت"),
-            ("رْ", "رر"), ("ر", "رر"),
-            ("عْ", "عع"), ("ع", "عع"),
-            ("دْ", "دد"), ("د", "دد"),
-            ("بْ", "بب"), ("ب", "بب"),
-        )
         def _append_chunk(chunk: List[QuranWord]) -> None:
             if not chunk:
                 return
-
-            def _ph_start(ph: Dict[str, Any]) -> float:
-                return float(ph.get("start", 0.0))
-
-            def _ph_end(ph: Dict[str, Any]) -> float:
-                return float(ph.get("end", 0.0))
-
-            def _ph_mid(ph: Dict[str, Any]) -> float:
-                return (_ph_start(ph) + _ph_end(ph)) * 0.5
-
-            # 1. Tajweed Assimilated Boundaries (Idgham bi-Ghunnah, bila-Ghunnah, Iqlab, Mutamathilayn, Shamsi):
-            for i in range(len(chunk) - 1):
-                cw1 = chunk[i]
-                cw2 = chunk[i + 1]
-                w1_word = cw1.word or ""
-                w1_ref = cw1.ref or ""
-                w2_word = cw2.word or ""
-                w2_ref = cw2.ref or ""
-                w1_ph = cw1.phonemes or []
-                w2_ph = cw2.phonemes or []
-
-                # Exact Tajweed assimilation codas from ordered_quran_phonemes.json:
-                # 'ںںں' (Ikhfa/Idgham), 'مم' (Idgham/Iqlab), 'وو' (Idgham Waw), 'يي' (Idgham Yaa), '۾۾۾' (Ikhfa Shafawi)
-                w1_has_nasal_coda = (
-                    any(c in w1_word for c in _TANWEEN_CHARS)
-                    or (w1_word.endswith("نْ") and not w1_word.endswith("ءَانْ"))
-                    or (w1_word.endswith("ن") and not w1_word.endswith("ءَان"))
-                    or (w1_word.endswith("مْ") and not w1_word.endswith("ءَامْ"))
-                    or (w1_word.endswith("م") and not w1_word.endswith("ءَام"))
-                    or any(w1_ref.endswith(s) for s in ("مم", "وو", "يي", "ںںں", "۾۾۾", "ں", "۾"))
-                )
-
-                if not w2_ph:
-                    continue
-
-                first_p2 = w2_ph[0]
-                p2_name = first_p2.get("phoneme", "")
-                p2_dur = first_p2.get("end", 0.0) - first_p2.get("start", 0.0)
-                last_p1 = w1_ph[-1] if w1_ph else {}
-                p1_name = last_p1.get("phoneme", "")
-                p1_dur = last_p1.get("end", 0.0) - last_p1.get("start", 0.0)
-
-                assim_min = float(getattr(config, "MATCHER_ASSIM_MIN_HOLD_S", 0.12))
-                waw_yaa_min = float(getattr(config, "MATCHER_IDGHAM_WAW_YAA_MIN_S", 0.15))
-                ikhfa_min = float(getattr(config, "MATCHER_IKHFA_SHAFAWI_MIN_S", 0.30))
-                geminate_min = float(getattr(config, "MATCHER_GEMINATE_MIN_S", 0.25))
-                proclitic_min = float(getattr(config, "MATCHER_PROCLITIC_MIN_S", 0.50))
-
-                is_waw_idgham = w1_ref.endswith("وو") and any(p2_name.startswith(w) for w in ("وَ", "وُ", "وِ", "و")) and p2_dur >= waw_yaa_min
-                is_yaa_idgham = w1_ref.endswith("يي") and any(p2_name.startswith(y) for y in ("يَ", "يُ", "يِ", "ي")) and p2_dur >= waw_yaa_min
-                is_ikhfa_shafawi = (w1_ref.endswith("۾۾۾") or w1_ref.endswith("۾") or w1_word.endswith("م")) and any(p2_name.startswith(b) for b in ("بِ", "بَ", "بُ", "ب")) and p2_dur >= ikhfa_min
-                is_meem_idgham = (w1_ref.endswith("مم") or w1_word.endswith("م")) and (w2_ref.startswith("مم") or w2_word.startswith("م")) and len(w2_ph) > 1
-
-                # Case A: Idgham bi-Ghunnah / Shafawi / Ikhfa (Tanween, Nun Saakinah, Meem Saakinah):
-                # Canonical recitation assigns the held Ghunnah (2 Harakat) to Word 1.
-                # The first phoneme of word 2 IS that hold, so word 1 owns it and word 2
-                # resumes at its next phoneme. The boundary is that next phoneme's own
-                # start; no fractional split is invented.
-                if w1_has_nasal_coda and (any(p2_name.startswith(g) for g in _GHUNNAH_SUBS) or is_waw_idgham or is_yaa_idgham or is_ikhfa_shafawi or is_meem_idgham) and p2_dur >= assim_min:
-                    if len(w2_ph) > 1:
-                        split_pt = round(_ph_start(w2_ph[1]), 3)
-                        cw1.end = split_pt
-                        cw2.start = split_pt
-                        if cw1.phonemes is not None:
-                            cw1.phonemes.append(first_p2)
-                        cw2.phonemes = w2_ph[1:]
-                    else:
-                        # Only one phoneme: share it at its acoustic midpoint.
-                        split_pt = round(_ph_mid(first_p2), 3)
-                        cw1.end = split_pt
-                        cw2.start = split_pt
-                        first_p2["start"] = split_pt
-
-                # Case A2: Idgham bila-Ghunnah (Tanween / Nun Saakinah into Lam or Raa):
-                # Word 2 retains its onset geminate consonant; boundary is at contact onset.
-                elif w1_has_nasal_coda and any(p2_name.startswith(g) for g in ("لل", "رر")):
-                    split_pt = round(_ph_start(first_p2), 3)
-                    cw1.end = split_pt
-                    cw2.start = split_pt
-                    first_p2["start"] = split_pt
-
-                # Case B: Idgham Mutamathilayn / Mutajanisayn (e.g. 'يَجْعَل لَّهُۥ', 'طَلَعَت تَّزَٰوَرُ', 'غَرَبَت تَّقْرِضُهُمْ', 'وَٱذْكُر رَّبَّكَ', 'تَسْتَطِع عَّلَيْهِ')
-                elif any((w1_word.endswith(end_c) and p2_name.startswith(gem)) for end_c, gem in _ASSIM_PAIRS):
-                    if p2_dur >= geminate_min:
-                        mid_pt = round(_ph_mid(first_p2), 3)
-                        cw1.end = mid_pt
-                        cw2.start = mid_pt
-                        first_p2["start"] = mid_pt
-
-                # Case C: Madd Munfasil before Hamzat al-Qat' (e.g. 'ٱلَّذِىٓ أَنزَلَ', 'إِلَّآ أَن', 'لَبِثُوٓا۟ أَمَدًا', 'فِىٓ أَعْنَـٰقِهِمْ')
-                elif any(p1_name.startswith(m) for m in _MADD_TOKENS) and p2_name.startswith("ء"):
-                    # The madd ends where the hamzah starts: the token boundary is the
-                    # evidence, not a fixed lead time.
-                    split_pt = round(_ph_start(first_p2), 3)
-                    cw1.end = split_pt
-                    cw2.start = split_pt
-                    first_p2["start"] = split_pt
-
-                # Case D: Prolonged Single Onset Proclitic (e.g. 'نَفْسُهُۥ وَنَحْنُ', 'هَـٰذَا فَكَشَفْنَا')
-                # When a single proclitic ('وَ', 'فَ') absorbs a preceding held Madd vowel:
-                elif any(p1_name.startswith(m) for m in _MADD_TOKENS) and len(w2_ph) > 1 and p2_dur >= proclitic_min and any(p2_name.startswith(c) for c in ("وَ", "فَ")):
-                    # The proclitic begins at its own token onset.
-                    split_pt = round(_ph_start(first_p2), 3)
-                    cw1.end = split_pt
-                    cw2.start = split_pt
-                    first_p2["start"] = split_pt
-
-            # 2. Contiguous Wasl Tiling & Non-Overlap:
-            wasl_max_gap = float(getattr(config, "MATCHER_WASL_MAX_GAP_S", 0.280))
-            for i in range(len(chunk) - 1):
-                cw1 = chunk[i]
-                cw2 = chunk[i + 1]
-                if cw1.end is not None and cw2.start is not None:
-                    gap = cw2.start - cw1.end
-                    if 0.0 < gap <= wasl_max_gap:
-                        mid = round((cw1.end + cw2.start) * 0.5, 3)
-                        cw1.end = mid
-                        cw2.start = mid
-                    elif gap < 0:
-                        mid = round((cw1.end + cw2.start) * 0.5, 3)
-                        cw1.end = mid
-                        cw2.start = mid
-                        if cw2.phonemes:
-                            cw2.phonemes[0]["start"] = mid
 
             # A subsegment is marked as a repetition if it contains ANY word that has already been recited earlier in this Ayah
             is_rep_chunk = (
@@ -574,50 +344,11 @@ def _align_and_package_ayahs(
 
             sub_segs_list.append(_build_sub(chunk, is_rep_chunk))
 
-        for p_idx, (pass_words, _) in enumerate(passes):
-            current_chunk: List[QuranWord] = []
-            for w in pass_words:
-                if current_chunk:
-                    prev_w = current_chunk[-1]
-                    p_bounds = _find_pause_cut(prev_w, w)
-                    if p_bounds is not None:
-                        cut_pt = p_bounds[0]
-                        prev_w.end = _cap_end_at_cut(prev_w, cut_pt)
-                        if prev_w.phonemes:
-                            prev_w.phonemes[-1]["end"] = prev_w.end
-                        _append_chunk(current_chunk)
-                        current_chunk = []
+        for pass_words, _ in passes:
+            if pass_words:
+                _append_chunk(pass_words)
 
-                current_chunk.append(w)
-
-            if current_chunk:
-                # If there is a subsequent pass (repetition), check if an acoustic breath pause sits between passes
-                if p_idx < len(passes) - 1:
-                    next_pass_words = passes[p_idx + 1][0]
-                    if next_pass_words:
-                        p_bounds = _find_pause_cut(current_chunk[-1], next_pass_words[0])
-                        if p_bounds is not None:
-                            cut_pt = p_bounds[0]
-                            current_chunk[-1].end = _cap_end_at_cut(current_chunk[-1], cut_pt)
-                            if current_chunk[-1].phonemes:
-                                current_chunk[-1].phonemes[-1]["end"] = current_chunk[-1].end
-                        else:
-                            # No VAD cut between repetitions: split the gap at its
-                            # midpoint, capped by the same VAD snap limit. The aligner
-                            # already owns each word's onset, so no start is rewritten.
-                            p_last_e = current_chunk[-1].end or 0.0
-                            n_first_s = next_pass_words[0].start or 0.0
-                            rep_gap = n_first_s - p_last_e
-                            rep_min = float(getattr(config, "MATCHER_REPETITION_MIN_GAP_S", 0.20))
-                            if rep_gap >= rep_min:
-                                mid_pt = round((p_last_e + n_first_s) / 2.0, 3)
-                                snap_cap = float(getattr(config, "VAD_END_SNAP_MAX_S", 6.0))
-                                current_chunk[-1].end = round(min(p_last_e + snap_cap, mid_pt), 3)
-                                if current_chunk[-1].phonemes:
-                                    current_chunk[-1].phonemes[-1]["end"] = current_chunk[-1].end
-                _append_chunk(current_chunk)
-
-        if len(sub_segs_list) > 1 or has_repeated:
+        if has_repeated and sub_segs_list:
             sub_segments = sub_segs_list
             repeated_ranges = [s.words_range for s in sub_segments if s.is_repetition] or None
             repeated_text = [s.text for s in sub_segments if s.is_repetition] or None
@@ -638,8 +369,8 @@ def _align_and_package_ayahs(
             segment_number=seg_number,
             ayah=ay,
             surah_number=ref_data.surah,
-            start_time=round(seg_start, 2),
-            end_time=round(seg_end, 2),
+            start_time=round(seg_start, 3),
+            end_time=round(seg_end, 3),
             matched_ref=matched_ref_str,
             words=qwords,
             repeated_ranges=repeated_ranges,
@@ -647,9 +378,6 @@ def _align_and_package_ayahs(
             sub_segments=sub_segments,
         ))
         seg_number += 1
-
-    if pause_intervals and len(segments) > 1:
-        align_ayah_boundaries(segments, pause_intervals)
 
     return segments
 
@@ -796,8 +524,8 @@ def _extract_opening_preamble(
 
     if intro_texts:
         return {
-            "start": round(min(intro_starts), 2),
-            "end": round(max(intro_ends), 2),
+            "start": round(min(intro_starts), 3),
+            "end": round(max(intro_ends), 3),
             "transcribed_text": " ".join(intro_texts),
             "words": intro_words,
         }, curr
@@ -854,8 +582,6 @@ class QuranMatcher:
         audio_duration: float = 0.0,
         target_surah: Optional[int] = None,
         start_ayah: Optional[int] = None,
-        pause_timestamps: Optional[List[float]] = None,
-        pause_intervals: Optional[List[PauseInterval]] = None,
     ) -> List[QuranSegment]:
         if not self._is_initialized:
             self.initialize_from_file()
@@ -877,11 +603,7 @@ class QuranMatcher:
                 )
             ]
         else:
-            sections = self.detector.detect_multi_surah(
-                aligned_phonemes,
-                pause_timestamps=pause_timestamps,
-                pause_intervals=pause_intervals,
-            )
+            sections = self.detector.detect_multi_surah(aligned_phonemes)
 
         if not sections:
             sections = [SurahDetectionResult(surah=1, start_ayah=1, token_start_idx=0, token_end_idx=len(aligned_phonemes))]
@@ -904,8 +626,6 @@ class QuranMatcher:
                 surah=detected_surah,
                 start_ayah=detected_start_ayah or 1,
                 end_ayah=detected_end_ayah,
-                pause_timestamps=pause_timestamps,
-                pause_intervals=pause_intervals,
             )
 
         # Multi-Surah Recitation Sequential Alignment
@@ -937,8 +657,6 @@ class QuranMatcher:
                 surah=sec_surah,
                 start_ayah=sec_start_ay,
                 end_ayah=sec_end_ay,
-                pause_timestamps=pause_timestamps,
-                pause_intervals=pause_intervals,
             )
 
             for seg in segs:
@@ -954,8 +672,6 @@ class QuranMatcher:
         surah: int,
         start_ayah: int,
         end_ayah: Optional[int],
-        pause_timestamps: Optional[List[float]],
-        pause_intervals: Optional[List[PauseInterval]],
     ) -> List[QuranSegment]:
         """Aligns a continuous section against a specific Surah reference with preamble extraction."""
         intro_dict, remaining_tokens = _extract_opening_preamble(
@@ -977,8 +693,6 @@ class QuranMatcher:
             start_word_index=start_word_idx,
             target_end_ayah=end_ayah,
             matcher_cfg=self.config,
-            pause_timestamps=pause_timestamps,
-            pause_intervals=pause_intervals,
         )
 
         if intro_dict and segs:

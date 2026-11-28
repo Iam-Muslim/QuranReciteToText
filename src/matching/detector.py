@@ -10,7 +10,7 @@ import numpy as np
 
 import config
 from config import DEFAULT_REF_NORM_PH_PATH, DEFAULT_PH_INDEX_PATH
-from src.models import PhonemeToken, PauseInterval
+from src.models import PhonemeToken
 from src.matching.phonetics import (
     normalize_phoneme_query,
     ISTIAADHA_PH,
@@ -402,8 +402,6 @@ class SurahDetector:
         aligned_phonemes: List[PhonemeToken],
         sample_length: int = 24,
         step: int = 16,
-        pause_timestamps: Optional[List[float]] = None,
-        pause_intervals: Optional[List[PauseInterval]] = None,
     ) -> List[SurahDetectionResult]:
         """Discovers sequential Surahs in continuous recitation audio (Waqf, Sakt, Wasl, with or without Basmalah)."""
         if not aligned_phonemes:
@@ -514,8 +512,6 @@ class SurahDetector:
                 next_hits = [c for c in clusters[i + 1] if c[1] == next_surah]
                 off_last = surah_hits[-1][0] if surah_hits else cluster[-1][0]
                 off_next = next_hits[0][0] if next_hits else clusters[i + 1][0][0]
-                t_low = aligned_phonemes[min(off_last + sample_length - 1, total_toks - 1)].end
-                t_high = aligned_phonemes[min(off_next, total_toks - 1)].start
 
                 # Check if a prayer phrase (Takbeer/Tasmee') or preamble (Isti'adha/Basmalah) is recited in the transition gap
                 gap_tok_start = max(0, off_last)
@@ -583,44 +579,12 @@ class SurahDetector:
                 preamble_tok_idx = min(preamble_candidates) if preamble_candidates else None
 
                 # Boundary assignment:
-                snapped = False
-                candidate_pauses = [p.optimal_cut_point for p in pause_intervals if p.duration_sec >= 0.25] if pause_intervals else (pause_timestamps or [])
-
                 if preamble_tok_idx is not None and preamble_tok_idx > off_last:
                     # Place boundary before the preamble so Surah B receives all preamble tokens
-                    t_preamble = aligned_phonemes[preamble_tok_idx].start
-                    if candidate_pauses:
-                        best_p = None
-                        for p in candidate_pauses:
-                            if (t_low - 0.25) <= p <= (t_preamble + 0.10):
-                                best_p = p
-                                break
-                        if best_p is not None:
-                            for idx in range(off_last, preamble_tok_idx + 1):
-                                if aligned_phonemes[idx].start >= best_p:
-                                    tok_end = idx
-                                    snapped = True
-                                    break
-                    if not snapped:
-                        tok_end = preamble_tok_idx
-                        snapped = True
-
-                if not snapped:
-                    # Standard pause snapping (Waqf/Sakt between the two clusters)
-                    if candidate_pauses and t_low < t_high + 0.5:
-                        for p in candidate_pauses:
-                            if (t_low - 0.3) <= p <= (t_high + 0.3):
-                                for idx in range(off_last, min(off_next + sample_length, total_toks)):
-                                    if aligned_phonemes[idx].start >= p:
-                                        tok_end = idx
-                                        snapped = True
-                                        break
-                                if snapped:
-                                    break
-
-                    if not snapped:
-                        mid = (off_last + sample_length + off_next) // 2
-                        tok_end = max(off_last + 1, min(mid, off_next))
+                    tok_end = preamble_tok_idx
+                else:
+                    mid = (off_last + sample_length + off_next) // 2
+                    tok_end = max(off_last + 1, min(mid, off_next))
             else:
                 tok_end = total_toks
 

@@ -194,8 +194,8 @@ class QuranWord:
             "word": self.word,
             "location": self.location,
             "ref": self.ref,
-            "start": round(self.start, 2) if self.start is not None else None,
-            "end": round(self.end, 2) if self.end is not None else None,
+            "start": round(self.start, 3) if self.start is not None else None,
+            "end": round(self.end, 3) if self.end is not None else None,
             "score": round(self.score, 2) if self.score is not None else 0.0,
             "phonemes": self.phonemes if self.phonemes is not None else [],
         }
@@ -218,8 +218,8 @@ class AyahSubSegment:
     def to_dict(self) -> Dict[str, Any]:
         d = {
             "segment": self.sub_segment_number,
-            "start": round(self.start_time, 2),
-            "end": round(self.end_time, 2),
+            "start": round(self.start_time, 3),
+            "end": round(self.end_time, 3),
             "transcribed_text": self.text,
             "words": [w.to_dict() for w in self.words],
         }
@@ -255,8 +255,8 @@ class QuranSegment:
 
         d: Dict[str, Any] = {
             "ayah": real_ayah,
-            "start": round(self.start_time, 2),
-            "end": round(self.end_time, 2),
+            "start": round(self.start_time, 3),
+            "end": round(self.end_time, 3),
             "matched_ref": self.matched_ref,
         }
         if self.repeated_ranges:
@@ -271,8 +271,8 @@ class QuranSegment:
             d["segments"] = [
                 {
                     "segment": 1,
-                    "start": round(self.start_time, 2),
-                    "end": round(self.end_time, 2),
+                    "start": round(self.start_time, 3),
+                    "end": round(self.end_time, 3),
                     "transcribed_text": seg_asr,
                     "words": [w.to_dict() for w in self.words],
                 }
@@ -386,8 +386,6 @@ class PipelineResult:
                 ]
                 g_abs_s = round(min(g_raw_starts) + offset_s, 3)
                 g_abs_e = round(max(g_raw_ends) + offset_s, 3)
-                if g_abs_e <= g_abs_s:
-                    g_abs_e = round(g_abs_s + 0.1, 3)
                 g_dur = max(0.0, round(g_abs_e - g_abs_s, 3))
 
                 w_list = []
@@ -446,8 +444,6 @@ class PipelineResult:
             for sub in sub_segments:
                 sub_abs_s = round(float(sub.start_time) + offset_s, 3)
                 sub_abs_e = round(float(sub.end_time) + offset_s, 3)
-                if sub_abs_e <= sub_abs_s:
-                    sub_abs_e = round(sub_abs_s + 0.1, 3)
                 sub_dur = max(0.0, round(sub_abs_e - sub_abs_s, 3))
 
                 words_list: List[Dict[str, Any]] = []
@@ -518,7 +514,7 @@ class PipelineResult:
                 seg_s = words[0].get("_abs_start", s["time_from"])
                 seg_e = words[-1].get("_abs_end", s["time_to"])
                 s["time_from"] = seg_s
-                s["time_to"] = max(seg_s + 0.010, seg_e)
+                s["time_to"] = seg_e
                 seg_dur = max(0.0, round(s["time_to"] - seg_s, 3))
                 for wd in words:
                     abs_s = wd.pop("_abs_start", None)

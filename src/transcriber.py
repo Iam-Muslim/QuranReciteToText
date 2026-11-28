@@ -730,14 +730,13 @@ class SpeechRecoveryEngine:
             clamped_tokens: List[PhonemeToken] = []
             prev_end_time = prev_tok.end if prev_tok is not None else 0.0
 
-            min_token_s = float(getattr(config, "RECOVERY_MIN_TOKEN_S", 0.02))
             for k, tok in enumerate(slice_tokens):
                 c_start = max(tok.start, prev_end_time)
-                c_end = max(c_start + min_token_s, tok.end)
+                c_end = max(c_start, tok.end)
 
                 if next_tok is not None and k == len(slice_tokens) - 1:
-                    c_end = min(c_end, next_tok.start)
-                    c_start = min(c_start, c_end - min_token_s)
+                    c_end = max(prev_end_time, min(c_end, next_tok.start))
+                    c_start = min(c_start, c_end)
 
                 tok.start, tok.end = round(c_start, 3), round(c_end, 3)
                 prev_end_time = tok.end
