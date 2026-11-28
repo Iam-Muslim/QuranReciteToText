@@ -25,7 +25,6 @@ from config import (
     SAMPLE_RATE,
     VAD_MIN_PAUSE_S,
     VAD_SAKT_MIN_PAUSE_S,
-    VAD_MODEL_SPLIT_PAUSE_S,
     VAD_CLOSURE_MAX_S,
     VAD_ADAPTIVE,
     VAD_ONSET_DB,
@@ -152,7 +151,6 @@ class QuranSilenceVAD:
         frame_ms: float = 20.0,
         min_pause_s: float = VAD_MIN_PAUSE_S,
         min_sakt_s: float = VAD_SAKT_MIN_PAUSE_S,
-        model_split_pause_s: float = VAD_MODEL_SPLIT_PAUSE_S,
         closure_max_s: float = VAD_CLOSURE_MAX_S,
         onset_db: float = VAD_ONSET_DB,
         offset_db: float = VAD_OFFSET_DB,
@@ -169,7 +167,6 @@ class QuranSilenceVAD:
         self.frame_samples = int((frame_ms / 1000.0) * sample_rate)
         self.min_pause_s = min_pause_s
         self.min_sakt_s = min_sakt_s
-        self.model_split_pause_s = model_split_pause_s
         self.closure_max_s = closure_max_s
         self.onset_db = onset_db
         self.offset_db = offset_db
@@ -522,10 +519,8 @@ class QuranSilenceVAD:
                     pause_intervals.append(interval)
                     pause_timestamps.append(interval.optimal_cut_point)
 
-                # For model chunking: only split on genuinely long silences (>= model_split_pause_s)
-                # so breath/micro pauses stay in one continuous stream without truncating lookahead tails.
-                split_thresh = max(self.min_pause_s, self.model_split_pause_s)
-                if gap < split_thresh:
+                # For model chunking: split speech segments only upon true Waqf pauses (>= min_pause_s)
+                if gap < self.min_pause_s:
                     merged_for_model[-1] = (prev_s, e)
                 else:
                     merged_for_model.append((s, e))
