@@ -318,6 +318,7 @@ def find_idgham_release_boundary(
     max_horizon_s: float = 0.16,
     frame_step: float = FRAME_STEP,
     sample_rate: int = SAMPLE_RATE,
+    is_nasal: bool = False,
 ) -> Optional[float]:
     """Finds the 2-segment 40ms log-mel hold-to-release split inside an assimilated geminate token."""
     hi_t = min(c0_end_s, c0_start_s + max_horizon_s)
@@ -327,6 +328,18 @@ def find_idgham_release_boundary(
     if feats is None or len(feats) < 2:
         return None
     best_t = _solve_2seg_sse(feats)
+
+    # For nasal Idgham (مممم*/نننن*), if mid-band vowel energy already surged right before
+    # c0_start_s and the right segment does not show a clear further vowel rise, c0_start_s
+    # is already at the release onset; do not push forward into the vowel or next consonant.
+    if is_nasal and f0 >= 2:
+        fpre = _extract_40ms_logmel(audio_pcm, f0 - 2, f0 + 1, frame_step=frame_step, sample_rate=sample_rate)
+        if fpre is not None and len(fpre) >= 3:
+            pre_rise = float(fpre[2, 3:18].mean() - fpre[0, 3:18].mean())
+            vd_mid = float(feats[best_t:, 3:18].mean() - feats[:best_t, 3:18].mean())
+            if pre_rise >= 0.60 and vd_mid <= 0.30:
+                return None
+
     return round((f0 + best_t) * frame_step, 3)
 
 
@@ -335,13 +348,51 @@ def _compute_frame_rms_db(
     frame_step: float = FRAME_STEP,
     sample_rate: int = SAMPLE_RATE,
 ) -> np.ndarray:
-    """Computes 40ms frame-aligned RMS energy in dBFS."""
+    """Computes frame-aligned RMS energy in dBFS."""
     step = int(round(frame_step * sample_rate))
     nf = len(audio_pcm) // step if step > 0 else 0
     if nf <= 0:
         return np.zeros(0, dtype=np.float32)
     x = np.asarray(audio_pcm[: nf * step], dtype=np.float32).reshape(nf, step)
     return (20.0 * np.log10(np.sqrt(np.mean(x * x, axis=1) + 1e-12) + 1e-12)).astype(np.float32)
+
+
+def compute_10ms_rms_db(
+    audio_pcm: Optional[np.ndarray],
+    sample_rate: int = SAMPLE_RATE,
+) -> np.ndarray:
+    """Computes 10ms RMS energy in dBFS for fine acoustic boundary refinement."""
+    if audio_pcm is None or len(audio_pcm) == 0:
+        return np.zeros(0, dtype=np.float32)
+    return _compute_frame_rms_db(audio_pcm, frame_step=0.010, sample_rate=sample_rate)
+
+
+def compute_10ms_mel_band(
+    audio_pcm: Optional[np.ndarray],
+    start_s: float,
+    end_s: float,
+    band_lo: int = 4,
+    band_hi: int = 14,
+    sample_rate: int = SAMPLE_RATE,
+) -> Tuple[int, Optional[np.ndarray]]:
+    """Computes mean 10ms log-mel energy in `[band_lo:band_hi]` over `[start_s, end_s]`."""
+    if audio_pcm is None or len(audio_pcm) == 0 or end_s <= start_s:
+        return 0, None
+    hop = int(round(0.010 * sample_rate))
+    win = int(round(0.025 * sample_rate))
+    i0 = max(0, int(round(start_s / 0.010)))
+    s0 = i0 * hop
+    n_f = max(1, int(round((end_s - start_s) / 0.010)))
+    s1 = s0 + (n_f - 1) * hop + win
+    if s1 > len(audio_pcm) or s1 - s0 < win:
+        return i0, None
+    fb, hann = _get_mel_filterbank(win=win, n_fft=512, sample_rate=sample_rate)
+    x = np.asarray(audio_pcm[s0:s1], dtype=np.float32)
+    idx = np.arange(win)[None, :] + np.arange(n_f)[:, None] * hop
+    frames = x[idx] * hann[None, :]
+    spec = np.abs(np.fft.rfft(frames, n=512)) ** 2
+    mel = np.log(np.maximum(spec @ fb.T, 1e-10))
+    return i0, mel[:, band_lo:band_hi].mean(axis=1)
 
 
 def _apply_acoustic_held_blank_refinement(
@@ -413,6 +464,10 @@ def _apply_acoustic_held_blank_refinement(
 
                 if valleys:
                     v_start, v_end = valleys[-1]
+                    v_min_db = float(np.min(rms[v_start:v_end]))
+                    if v_min_db > global_p01 + 5.5 and (min(left_db, right_db) - v_min_db) < 5.5:
+                        raw_ends[k] = limit
+                        continue
                     # Leave 1 frame (40 ms) decay overhang before stopping phoneme k at silence
                     stop_pcm = min(v_end, v_start + 1)
                     raw_ends[k] = min(limit, max(raw_ends[k], stop_pcm + la_i))
@@ -456,6 +511,49 @@ def _apply_acoustic_held_blank_refinement(
                 ext_end = min(total_frames, int(round(last_voiced + lookahead)))
                 if ext_end > raw_ends[n - 1]:
                     raw_ends[n - 1] = ext_end
+
+
+def _apply_post_pause_10ms_onset_pullback(
+    s_secs: np.ndarray,
+    e_secs: np.ndarray,
+    audio_pcm: Optional[np.ndarray],
+) -> None:
+    """Refines post-pause phoneme onsets to 10ms acoustic speech onset out of silence."""
+    rms10 = compute_10ms_rms_db(audio_pcm)
+    n10 = len(rms10)
+    if n10 == 0 or len(s_secs) == 0:
+        return
+    p01_10 = float(np.percentile(rms10, 1))
+
+    for k in range(len(s_secs)):
+        ps = float(s_secs[k])
+        pe = float(e_secs[k])
+        gap_prev = ps if k == 0 else (ps - float(e_secs[k - 1]))
+        if gap_prev <= 0.040:
+            continue
+        look_back = min(gap_prev - 0.020, 0.140)
+        if look_back < 0.040:
+            continue
+
+        sil_a = max(0, int(round((ps - min(gap_prev - 0.010, 0.240)) / 0.010)))
+        sil_b = max(sil_a + 2, int(round((ps - look_back) / 0.010)))
+        sil_db = float(np.percentile(rms10[sil_a:sil_b], 50)) if sil_b > sil_a else p01_10
+
+        cw_a = max(0, int(round(ps / 0.010)))
+        cw_b = min(n10, int(round(min(pe, ps + 0.250) / 0.010)))
+        if cw_b <= cw_a:
+            continue
+        speech_db = float(np.percentile(rms10[cw_a:cw_b], 75))
+        if speech_db - sil_db < 6.0:
+            continue
+
+        onset_cut = max(sil_db + 4.0, min(speech_db - 10.0, sil_db + 7.0))
+        s_a = max(0, int(round((ps - look_back) / 0.010)))
+        s_b = min(n10 - 1, int(round(ps / 0.010)))
+        for j in range(s_a, s_b):
+            if rms10[j] >= onset_cut and rms10[j + 1] >= onset_cut:
+                s_secs[k] = round(j * 0.010, 3)
+                break
 
 
 class CtcViterbiAligner:
@@ -596,6 +694,9 @@ class CtcViterbiAligner:
         s_secs = np.maximum(0.0, (raw_starts - lookahead) * actual_frame_step)
         e_secs = np.maximum(s_secs, (raw_ends - lookahead) * actual_frame_step)
         pk_secs = np.maximum(0.0, (peak_frames.astype(np.float64) - lookahead) * actual_frame_step)
+
+        if held_attr and n > 0:
+            _apply_post_pause_10ms_onset_pullback(s_secs=s_secs, e_secs=e_secs, audio_pcm=audio_pcm)
 
         # Strict forward and backward monotonicity (Zero Overlap Guaranteed!)
         for k in range(1, n):

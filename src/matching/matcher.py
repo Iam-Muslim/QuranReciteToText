@@ -35,7 +35,14 @@ from src.matching.phonetics import (
     TASMEE_PH,
     PRAYER_EXCLUDED_VERSES,
 )
-from src.aligner.ctc_aligner import FRAME_STEP, _compute_frame_rms_db, find_idgham_release_boundary, find_wasl_spectral_boundary
+from src.aligner.ctc_aligner import (
+    FRAME_STEP,
+    _compute_frame_rms_db,
+    compute_10ms_mel_band,
+    compute_10ms_rms_db,
+    find_idgham_release_boundary,
+    find_wasl_spectral_boundary,
+)
 from src.matching.kernels import _global_viterbi_fast
 from src.matching.reference import RefWord, SurahReferenceData
 from src.matching.detector import SurahDetector, SurahDetectionResult, find_near_matches
@@ -832,13 +839,10 @@ def _is_intra_idgham_hold(pw: QuranWord, cw: QuranWord) -> bool:
     return c1 == c2 and c1 not in ("ا", "ى", "و", "ي", "ل")
 
 
-def _update_adjacent_segment_ends(
+def _update_word_right_boundary(
     seg_p: QuranSegment,
     sub_p: Optional[AyahSubSegment],
     pw: QuranWord,
-    seg_c: QuranSegment,
-    sub_c: Optional[AyahSubSegment],
-    cw: QuranWord,
     new_t: float,
 ) -> None:
     if sub_p is not None and sub_p.words and sub_p.words[-1] is pw:
@@ -848,6 +852,18 @@ def _update_adjacent_segment_ends(
     elif sub_p is None and seg_p.words and seg_p.words[-1] is pw:
         seg_p.end_time = new_t
 
+
+def _update_adjacent_segment_ends(
+    seg_p: QuranSegment,
+    sub_p: Optional[AyahSubSegment],
+    pw: QuranWord,
+    seg_c: QuranSegment,
+    sub_c: Optional[AyahSubSegment],
+    cw: QuranWord,
+    new_t: float,
+) -> None:
+    _update_word_right_boundary(seg_p, sub_p, pw, new_t)
+
     if sub_c is not None and sub_c.words and sub_c.words[0] is cw:
         sub_c.start_time = new_t
         if seg_c.sub_segments and seg_c.sub_segments[0] is sub_c:
@@ -856,11 +872,281 @@ def _update_adjacent_segment_ends(
         seg_c.start_time = new_t
 
 
+_VOICELESS_OBSTRUENT_CONSONANTS = frozenset("صخثكشفقسطتحس")
+_VOICELESS_FRICATIVE_CONSONANTS = frozenset("فشصسثحخ")
+_CLOSING_ONSET_CONSONANTS = _VOICELESS_OBSTRUENT_CONSONANTS | frozenset("جمضظ")
+_STOP_FRIC_ENDINGS = frozenset("تكقطدبجفسشخحذزثصضظ")
+_VOWEL_OR_MADD_ENDINGS = frozenset("اوىۦۥ\u064e\u064f\u0650")
+_VOICED_IKHFA_RELEASES = frozenset("دطجذزظ")
+_MADD_VOWEL_TOKENS = frozenset({"اا", "اااا", "ۦۦ", "ۦۦۦۦ", "ۥۥ", "ۥۥۥۥ"})
+
+
+def _clamp_left_word_phonemes(pw: QuranWord, new_t: float) -> None:
+    pphs = pw.phonemes or []
+    pw.end = new_t
+    for tok in pphs:
+        if float(tok.get("start", 0.0)) > new_t:
+            tok["start"] = new_t
+        if float(tok.get("end", 0.0)) > new_t:
+            tok["end"] = new_t
+    if pphs:
+        pphs[-1]["end"] = new_t
+
+
+def _set_contiguous_word_boundary(
+    seg_p: QuranSegment,
+    sub_p: Optional[AyahSubSegment],
+    pw: QuranWord,
+    seg_c: QuranSegment,
+    sub_c: Optional[AyahSubSegment],
+    cw: QuranWord,
+    new_t: float,
+) -> None:
+    """Applies a refined shared boundary timestamp `new_t` between adjacent words with clamping."""
+    _clamp_left_word_phonemes(pw, new_t)
+    cphs = cw.phonemes or []
+
+    cw.start = new_t
+    for tok in cphs:
+        if float(tok.get("start", 0.0)) < new_t:
+            tok["start"] = new_t
+        if float(tok.get("end", 0.0)) < new_t:
+            tok["end"] = new_t
+    if cphs:
+        cphs[0]["start"] = new_t
+        if float(cphs[0].get("peak_timestamp", new_t)) < new_t:
+            cphs[0]["peak_timestamp"] = new_t
+
+    _update_adjacent_segment_ends(seg_p, sub_p, pw, seg_c, sub_c, cw, new_t)
+
+
+def _find_10ms_release_onset(
+    rms10: np.ndarray,
+    lo_s: float,
+    hi_s: float,
+) -> Optional[float]:
+    """Finds the 10ms RMS burst/release onset after a bilabial/dental nasal assimilation hold."""
+    i0 = max(0, int(round(lo_s / 0.010)))
+    i1 = min(len(rms10), int(round(hi_s / 0.010)))
+    if i1 - i0 < 4:
+        return None
+    seg = rms10[i0:i1]
+    best_j = -1
+    best_jump = -999.0
+    for j in range(2, len(seg) - 2):
+        pre_min = float(np.min(seg[max(0, j - 3) : j + 1]))
+        post_mean = float(np.mean(seg[j + 1 : min(len(seg), j + 4)]))
+        jump = post_mean - pre_min
+        if jump > best_jump:
+            best_jump = jump
+            best_j = j
+    if best_j >= 0 and best_jump >= 2.5:
+        return round((i0 + best_j - 1) * 0.010, 3)
+    return None
+
+
+def _find_10ms_closure_dip_entry(
+    rms10: np.ndarray,
+    pw: QuranWord,
+    ps: float,
+    drop_db: float = 6.0,
+    max_pull_s: float = 0.110,
+    right_win_frames: int = 8,
+) -> Optional[float]:
+    """Walks backward from `ps` through a consonant closure/frication valley to its entry frame."""
+    pphs = pw.phonemes or []
+    if not pphs or len(rms10) == 0:
+        return None
+    pk_prev = float(pphs[-1].get("peak_timestamp", ps))
+    if pk_prev >= ps - 0.060:
+        return None
+    sa = max(0, int(round(max(float(pw.start) + 0.040, pk_prev + 0.020, ps - max_pull_s) / 0.010)))
+    sb = min(len(rms10), int(round(ps / 0.010)))
+    la = max(0, int(round(float(pphs[-1].get("start", pw.start)) / 0.010)))
+    lb = max(la + 1, sa)
+    ra = sb
+    rb = min(len(rms10), sb + right_win_frames)
+    if sb - sa < 3 or lb <= la or rb <= ra:
+        return None
+
+    left_lvl = float(np.percentile(rms10[la:lb], 85))
+    right_lvl = float(np.percentile(rms10[ra:rb], 85))
+    ref_lvl = min(left_lvl, right_lvl)
+    v_lo = max(sa, sb - 6)
+    min_idx = v_lo + int(np.argmin(rms10[v_lo:sb]))
+    if float(rms10[min_idx]) > ref_lvl - drop_db:
+        return None
+
+    enter = min_idx
+    thresh = left_lvl - max(4.0, drop_db - 2.0)
+    while enter > sa and float(rms10[enter - 1]) <= thresh:
+        enter -= 1
+    if sb - enter >= 3 and enter * 0.010 > float(pw.start):
+        return round(enter * 0.010, 3)
+    return None
+
+
+def _find_10ms_ba_forward_dip_entry(
+    rms10: np.ndarray,
+    pw: QuranWord,
+    cw: QuranWord,
+    drop_db: float = 4.0,
+    max_push_s: float = 0.080,
+) -> Optional[float]:
+    """Advances an early bilabial `ب` onset to the entry of its following closure dip."""
+    if len(rms10) == 0:
+        return None
+    ps = float(cw.start)
+    sa = max(0, int(round((ps - 0.050) / 0.010)))
+    sb = min(len(rms10), int(round(ps / 0.010)))
+    ra = min(len(rms10), sb + 1)
+    rb = min(len(rms10), int(round(min(float(cw.end) - 0.030, ps + max_push_s) / 0.010)))
+    if sb <= sa + 1 or rb - ra < 3:
+        return None
+
+    left_lvl = float(np.percentile(rms10[sa:sb], 85))
+    min_idx = ra + int(np.argmin(rms10[ra:rb]))
+    if float(rms10[min_idx]) > left_lvl - drop_db:
+        return None
+
+    thresh = left_lvl - max(2.5, drop_db - 1.5)
+    enter = min_idx
+    while enter > ra and float(rms10[enter - 1]) <= thresh:
+        enter -= 1
+    exit_i = min_idx
+    while exit_i + 1 < rb and float(rms10[exit_i + 1]) <= thresh:
+        exit_i += 1
+    if (exit_i - enter + 1) >= 2 and pw.start < enter * 0.010 < cw.end:
+        return round(enter * 0.010, 3)
+    return None
+
+
+def _find_10ms_waw_mel_dip(
+    audio_pcm: Optional[np.ndarray],
+    pw: QuranWord,
+    cw: QuranWord,
+    max_right_s: float = 0.045,
+    min_dip: float = 0.10,
+) -> Optional[float]:
+    """Refines an early contiguous `و` onset to its 10ms mid-band constriction minimum."""
+    ps = float(cw.start)
+    i0, band = compute_10ms_mel_band(
+        audio_pcm,
+        start_s=ps,
+        end_s=min(float(cw.end) - 0.020, ps + max_right_s),
+        band_lo=4,
+        band_hi=14,
+    )
+    if band is None or len(band) < 3:
+        return None
+    km = int(np.argmin(band))
+    if km <= 0:
+        return None
+    drop = float(band[0] - band[km])
+    rise = float(np.max(band[km:]) - band[km]) if km < len(band) - 1 else 0.0
+    if max(drop, rise) >= min_dip:
+        cand = round((i0 + km) * 0.010, 3)
+        if pw.start < cand < cw.end:
+            return cand
+    return None
+
+
+def _find_small_gap_wasl_closure_entry(
+    rms10: np.ndarray,
+    pw: QuranWord,
+    pk_prev: float,
+    curr_start_s: float,
+    drop_db: float = 6.0,
+) -> Optional[float]:
+    """Bridges a short voiceless geminate closure/frication valley mistaken for a pause."""
+    pphs = pw.phonemes or []
+    if not pphs or len(rms10) == 0:
+        return None
+    sa = max(0, int(round((pk_prev + 0.020) / 0.010)))
+    sb = min(len(rms10), int(round(curr_start_s / 0.010)))
+    la = max(0, int(round(float(pphs[-1].get("start", pw.start)) / 0.010)))
+    lb = max(la + 1, min(sb, int(round((float(pw.end) - 0.020) / 0.010))))
+    ra, rb = sb, min(len(rms10), sb + 10)
+    if sb - sa < 3 or lb <= la or rb <= ra:
+        return None
+
+    left_lvl = float(np.percentile(rms10[la:lb], 85))
+    right_lvl = float(np.percentile(rms10[ra:rb], 85))
+    min_idx = sa + int(np.argmin(rms10[sa:sb]))
+    if float(rms10[min_idx]) > min(left_lvl, right_lvl) - drop_db:
+        return None
+
+    enter = min_idx
+    thresh = left_lvl - 4.0
+    while enter > sa and float(rms10[enter - 1]) <= thresh:
+        enter -= 1
+    if sb - enter >= 3:
+        return round(enter * 0.010, 3)
+    return None
+
+
+def _refine_pause_word_tails(
+    linear: List[Tuple[QuranSegment, Optional[AyahSubSegment], QuranWord]],
+    rms10_db: np.ndarray,
+) -> None:
+    """Trims trailing silence/reverb tails on pure Madd/vowel words preceding a real pause."""
+    n10 = len(rms10_db)
+    if n10 == 0:
+        return
+    for i in range(len(linear) - 1):
+        seg_p, sub_p, pw = linear[i]
+        _, _, nw = linear[i + 1]
+        gap = float(nw.start) - float(pw.end)
+        if gap <= 0.040:
+            continue
+        pphs = pw.phonemes or []
+        if not pphs or str(pphs[-1].get("phoneme", "")) not in _MADD_VOWEL_TOKENS:
+            continue
+
+        ps = float(pw.start)
+        pe = float(pw.end)
+        lph_s = max(ps, float(pphs[-1].get("start", ps)))
+        sil_a = min(n10 - 2, max(0, int(round((pe + 0.040) / 0.010))))
+        sil_b = min(n10, int(round((float(nw.start) - 0.020) / 0.010)))
+        if sil_b - sil_a < 6:
+            continue
+        sil_lvl = float(np.percentile(rms10_db[sil_a:sil_b], 25))
+
+        lp_a = max(0, int(round(lph_s / 0.010)))
+        lp_b = min(n10, max(lp_a + 2, int(round(pe / 0.010))))
+        if lp_b <= lp_a:
+            continue
+        lp_sp = float(np.percentile(rms10_db[lp_a:lp_b], 85))
+        if lp_sp - sil_lvl < 9.0:
+            continue
+
+        th = min(lp_sp - 6.0, sil_lvl + 8.5)
+        end_i = min(n10, int(round(pe / 0.010)))
+        min_i = max(int(round((lph_s + 0.040) / 0.010)), int(round((pe - 0.700) / 0.010)))
+        cur = end_i
+        blips = 0
+        while cur > min_i:
+            if float(rms10_db[cur - 1]) <= th:
+                cur -= 1
+                blips = 0
+            elif blips < 1 and float(rms10_db[cur - 1]) <= th + 2.0:
+                cur -= 1
+                blips += 1
+            else:
+                break
+
+        if cur < end_i and (end_i - cur) >= 3:
+            new_t = min(pe, round((cur + 2) * 0.010, 3))
+            if ps < new_t < pe:
+                _clamp_left_word_phonemes(pw, new_t)
+                _update_word_right_boundary(seg_p, sub_p, pw, new_t)
+
+
 def _refine_wasl_geminate_boundaries(
     segments: List[QuranSegment],
     audio_pcm: Optional[np.ndarray],
 ) -> None:
-    """Refines merged word boundaries on continuous Wasl and Idgham geminate pairs."""
+    """Refines merged word boundaries on continuous Wasl, Idgham, Iqlab/Ikhfa, and obstruent onsets."""
     if audio_pcm is None or len(audio_pcm) == 0 or not segments:
         return
 
@@ -876,6 +1162,7 @@ def _refine_wasl_geminate_boundaries(
 
     rms_db: Optional[np.ndarray] = None
     global_p01: float = -55.0
+    rms10_db: Optional[np.ndarray] = None
 
     def _ensure_rms() -> Tuple[np.ndarray, float]:
         nonlocal rms_db, global_p01
@@ -884,13 +1171,34 @@ def _refine_wasl_geminate_boundaries(
             global_p01 = float(np.percentile(rms_db, 1)) if len(rms_db) > 0 else -55.0
         return rms_db, global_p01
 
+    def _ensure_rms10() -> np.ndarray:
+        nonlocal rms10_db
+        if rms10_db is None:
+            rms10_db = compute_10ms_rms_db(audio_pcm)
+        return rms10_db
+
     for i in range(1, len(linear)):
         seg_p, sub_p, pw = linear[i - 1]
         seg_c, sub_c, cw = linear[i]
-        if abs(cw.start - pw.end) > 0.02:
+        gap_pw_cw = cw.start - pw.end
+        mode = _classify_wasl_refinement(pw, cw)
+        if abs(gap_pw_cw) > 0.02:
+            # Voiceless geminate holds on Wasl words (e.g. سسَ / ططَ) can be split as short gaps
+            # during acoustic silence gating; bridge them at the closure/frication entry.
+            if (
+                mode == "direct"
+                and 0.02 < gap_pw_cw <= 0.24
+                and _is_sequential_word_pair(seg_p, sub_p, pw, seg_c, sub_c, cw, same_ayah_only=False)
+            ):
+                cphs = cw.phonemes or []
+                c0_ch = str(cphs[0].get("phoneme", ""))[:1] if cphs else ""
+                if c0_ch in _VOICELESS_OBSTRUENT_CONSONANTS:
+                    pk_prev = _resolve_wasl_peak_time(pw, mode)
+                    new_t = _find_small_gap_wasl_closure_entry(_ensure_rms10(), pw, pk_prev, cw.start)
+                    if new_t is not None and pw.start < new_t < cw.end:
+                        _set_contiguous_word_boundary(seg_p, sub_p, pw, seg_c, sub_c, cw, new_t)
             continue
 
-        mode = _classify_wasl_refinement(pw, cw)
         if mode is not None:
             if not _is_sequential_word_pair(seg_p, sub_p, pw, seg_c, sub_c, cw, same_ayah_only=False):
                 continue
@@ -927,16 +1235,7 @@ def _refine_wasl_geminate_boundaries(
             if new_t is None or not (pw.start < new_t < cw.end) or new_t >= cw.start:
                 continue
 
-            pw.end = new_t
-            for tok in pphs:
-                if float(tok.get("start", 0.0)) > new_t:
-                    tok["start"] = new_t
-                if float(tok.get("end", 0.0)) > new_t:
-                    tok["end"] = new_t
-            pphs[-1]["end"] = new_t
-            cw.start = new_t
-            cphs[0]["start"] = new_t
-            _update_adjacent_segment_ends(seg_p, sub_p, pw, seg_c, sub_c, cw, new_t)
+            _set_contiguous_word_boundary(seg_p, sub_p, pw, seg_c, sub_c, cw, new_t)
         elif _is_intra_idgham_hold(pw, cw) and _is_sequential_word_pair(
             seg_p, sub_p, pw, seg_c, sub_c, cw, same_ayah_only=True
         ):
@@ -944,24 +1243,71 @@ def _refine_wasl_geminate_boundaries(
             cphs = cw.phonemes or []
             c0_s = float(cphs[0].get("start", cw.start))
             c0_e = float(cphs[0].get("end", cw.end))
+            c0_ph = str(cphs[0].get("phoneme", ""))
             r_db, p01 = _ensure_rms()
             if _has_pause_dip_between(r_db, p01, c0_s, min(c0_e, c0_s + 0.16), left_window_only=False):
                 continue
+            idg_hor = 0.20 if (c0_ph[:1] in ("و", "ي", "ع") and (c0_e - c0_s) >= 0.20) else 0.16
             new_t = find_idgham_release_boundary(
                 audio_pcm=audio_pcm,
                 c0_start_s=c0_s,
                 c0_end_s=c0_e,
+                max_horizon_s=idg_hor,
+                is_nasal=c0_ph[:1] in ("م", "ن"),
             )
             if new_t is None or not (pw.start < new_t < c0_e) or not (pw.start < new_t < cw.end):
                 continue
 
-            pw.end = new_t
-            pphs[-1]["end"] = new_t
-            cw.start = new_t
-            cphs[0]["start"] = new_t
-            if float(cphs[0].get("peak_timestamp", new_t)) < new_t:
-                cphs[0]["peak_timestamp"] = new_t
-            _update_adjacent_segment_ends(seg_p, sub_p, pw, seg_c, sub_c, cw, new_t)
+            _set_contiguous_word_boundary(seg_p, sub_p, pw, seg_c, sub_c, cw, new_t)
+        elif _is_sequential_word_pair(seg_p, sub_p, pw, seg_c, sub_c, cw, same_ayah_only=False):
+            pphs = pw.phonemes or []
+            cphs = cw.phonemes or []
+            if not pphs or not cphs:
+                continue
+            lph = str(pphs[-1].get("phoneme", ""))
+            fph = str(cphs[0].get("phoneme", ""))
+            f0_ch = fph[:1]
+            is_gem_f0 = len(fph) >= 2 and fph[0] == fph[1]
+
+            # Iqlab (۾۾۾ -> ب*) and Ikhfa before voiced stop/affricate/fricative (ںںں -> د/ط/ج/ذ/ز/ظ):
+            # CTC ends the nasal hold before the voiced release onset.
+            if (lph == "۾۾۾" and f0_ch == "ب") or (lph == "ںںں" and f0_ch in _VOICED_IKHFA_RELEASES):
+                r_db, p01 = _ensure_rms()
+                anchor_t = float(pphs[-2].get("peak_timestamp", pw.start)) if len(pphs) >= 2 else pw.start
+                if _has_pause_dip_between(r_db, p01, anchor_t, cw.start, left_window_only=False):
+                    continue
+                r10 = _ensure_rms10()
+                lo_s = max(float(pphs[-1].get("start", pw.start)) + 0.020, pw.end - 0.020)
+                hi_s = min(cw.end - 0.040, pw.end + 0.160)
+                new_t = _find_10ms_release_onset(r10, lo_s, hi_s)
+                if new_t is not None and pw.start < new_t < cw.end:
+                    _set_contiguous_word_boundary(seg_p, sub_p, pw, seg_c, sub_c, cw, new_t)
+            elif not _is_cross_ayah_boundary(pw, cw) and not is_gem_f0:
+                if f0_ch in _CLOSING_ONSET_CONSONANTS or (
+                    f0_ch == "ء" and (fph == "ءِ" or not (lph and lph[-1] in _STOP_FRIC_ENDINGS))
+                ):
+                    r10 = _ensure_rms10()
+                    if f0_ch == "ج":
+                        drop_db = 5.5
+                    elif (f0_ch == "ء" and fph != "ءِ") or f0_ch == "ظ":
+                        drop_db = 7.0
+                    else:
+                        drop_db = 6.0
+                    rw_f = 10 if f0_ch in _VOICELESS_FRICATIVE_CONSONANTS else 8
+                    new_t = _find_10ms_closure_dip_entry(r10, pw, cw.start, drop_db=drop_db, right_win_frames=rw_f)
+                    if new_t is not None and pw.start < new_t < cw.end:
+                        _set_contiguous_word_boundary(seg_p, sub_p, pw, seg_c, sub_c, cw, new_t)
+                elif f0_ch == "ب":
+                    new_t = _find_10ms_ba_forward_dip_entry(_ensure_rms10(), pw, cw)
+                    if new_t is not None and pw.start < new_t < cw.end:
+                        _set_contiguous_word_boundary(seg_p, sub_p, pw, seg_c, sub_c, cw, new_t)
+                elif f0_ch == "و":
+                    max_r = 0.065 if (lph and lph[-1] in _VOWEL_OR_MADD_ENDINGS) else 0.050
+                    new_t = _find_10ms_waw_mel_dip(audio_pcm, pw, cw, max_right_s=max_r, min_dip=0.12)
+                    if new_t is not None and pw.start < new_t < cw.end:
+                        _set_contiguous_word_boundary(seg_p, sub_p, pw, seg_c, sub_c, cw, new_t)
+
+    _refine_pause_word_tails(linear, _ensure_rms10())
 
 
 class QuranMatcher:
