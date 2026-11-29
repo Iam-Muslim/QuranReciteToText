@@ -6,7 +6,7 @@ Ultra-fast forced alignment with Zipformer lookahead compensation and adaptive V
 from __future__ import annotations
 
 import math
-from typing import Optional, List, Dict, Tuple
+from typing import Any, Optional, List, Dict, Tuple
 import numpy as np
 
 import config
@@ -15,6 +15,7 @@ from config import (
     VOCAB_SIZE,
     FRAME_RATE,
     FRAME_STEP,
+    SAMPLE_RATE,
     CTC_BLANK_PENALTY,
     LOOKAHEAD_OFFSET_FRAMES,
 )
@@ -181,6 +182,282 @@ def warmup_aligner_jit() -> None:
         pass
 
 
+_MEL_CACHE: Dict[Tuple[int, int, int], Tuple[np.ndarray, np.ndarray]] = {}
+
+
+def _get_mel_filterbank(
+    win: int,
+    n_fft: int = 512,
+    sample_rate: int = SAMPLE_RATE,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Builds and caches a 23-bin triangular log-mel filterbank and Hann window."""
+    key = (win, n_fft, sample_rate)
+    cached = _MEL_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    def _hz2mel(f: float) -> float:
+        return 2595.0 * math.log10(1.0 + f / 700.0)
+
+    def _mel2hz(m: np.ndarray) -> np.ndarray:
+        return 700.0 * (10.0 ** (m / 2595.0) - 1.0)
+
+    mels = np.linspace(_hz2mel(20.0), _hz2mel(7600.0), 25)
+    bins = np.floor((n_fft + 1) * _mel2hz(mels) / float(sample_rate)).astype(int)
+    fb = np.zeros((23, n_fft // 2 + 1), dtype=np.float32)
+    for m in range(1, 24):
+        f0, f1, f2 = int(bins[m - 1]), int(bins[m]), int(bins[m + 1])
+        for k in range(f0, f1):
+            fb[m - 1, k] = (k - f0) / max(1, f1 - f0)
+        for k in range(f1, f2):
+            fb[m - 1, k] = (f2 - k) / max(1, f2 - f1)
+
+    hann = np.hanning(win).astype(np.float32)
+    _MEL_CACHE[key] = (fb, hann)
+    return fb, hann
+
+
+def _extract_40ms_logmel(
+    audio_pcm: Optional[np.ndarray],
+    f0: int,
+    f1: int,
+    frame_step: float = FRAME_STEP,
+    sample_rate: int = SAMPLE_RATE,
+) -> Optional[np.ndarray]:
+    """Extracts 40ms-averaged 23-band log-mel features for frame range [f0, f1)."""
+    if audio_pcm is None or len(audio_pcm) == 0 or f1 - f0 < 2:
+        return None
+    step = int(round(frame_step * sample_rate))
+    hop = max(1, step // 4)
+    win = int(round(0.025 * sample_rate))
+    tail_pad = 3 * hop + win
+    max_frames = (len(audio_pcm) - max(0, tail_pad - step)) // step
+    f0 = max(0, f0)
+    f1 = min(max_frames, f1)
+    if f1 - f0 < 2:
+        return None
+    s0 = f0 * step
+    s1 = (f1 - 1) * step + tail_pad
+    if s1 > len(audio_pcm) or s1 - s0 < win:
+        return None
+    pcm_slice = np.asarray(audio_pcm[s0:s1], dtype=np.float32)
+    nf40 = (1 + (len(pcm_slice) - win) // hop) // 4
+    if nf40 < 2:
+        return None
+    fb, hann = _get_mel_filterbank(win=win, n_fft=512, sample_rate=sample_rate)
+    idx = np.arange(win)[None, :] + np.arange(nf40 * 4)[:, None] * hop
+    frames = pcm_slice[idx] * hann[None, :]
+    spec = np.abs(np.fft.rfft(frames, n=512)) ** 2
+    mel10 = np.log(np.maximum(spec @ fb.T, 1e-10))
+    return mel10.reshape(nf40, 4, 23).mean(axis=1)
+
+
+def _solve_2seg_sse(sub: np.ndarray) -> int:
+    """Returns optimal 1..len(sub)-1 split index minimizing 2-segment piecewise-constant SSE."""
+    t_len = len(sub)
+    csum = np.vstack([np.zeros((1, sub.shape[1]), dtype=sub.dtype), np.cumsum(sub, axis=0)])
+    csq = np.concatenate([np.zeros(1), np.cumsum(np.sum(sub * sub, axis=1), dtype=np.float64)])
+    best_t, best_sse = 1, float("inf")
+    total_vec = csum[t_len]
+    total_sq = csq[t_len]
+    for t in range(1, t_len):
+        s_left = csum[t]
+        s_right = total_vec - s_left
+        sse1 = csq[t] - float(np.dot(s_left, s_left)) / t
+        sse2 = (total_sq - csq[t]) - float(np.dot(s_right, s_right)) / (t_len - t)
+        sse = sse1 + sse2
+        if sse < best_sse:
+            best_sse = sse
+            best_t = t
+    return best_t
+
+
+def find_wasl_spectral_boundary(
+    audio_pcm: Optional[np.ndarray],
+    peak_time_s: float,
+    curr_start_s: float,
+    frame_step: float = FRAME_STEP,
+    sample_rate: int = SAMPLE_RATE,
+) -> Optional[float]:
+    """Finds the 2-segment least-squares 40ms log-mel change-point between [peak_time_s, curr_start_s]."""
+    f0 = max(0, int(round(peak_time_s / frame_step)) + 1)
+    # Use floor (strictly pre-release) so the loud release burst at curr_start_s never pulls the split forward
+    f1 = int(curr_start_s / frame_step + 1e-6)
+    if f1 - f0 < 3:
+        return None
+    feats = _extract_40ms_logmel(audio_pcm, f0, f1, frame_step=frame_step, sample_rate=sample_rate)
+    if feats is None or len(feats) < 3:
+        return None
+    nf40 = len(feats)
+
+    # Skip past an initial pre-vowel consonant closure so 2-segment split targets vowel -> consonant hold
+    lo = 0
+    search_k = min(5, nf40 - 3)
+    if search_k >= 2:
+        v_score = feats[:, 3:18].mean(axis=1)
+        k_peak = int(np.argmax(v_score[:search_k]))
+        if k_peak > 0 and v_score[k_peak] - v_score[0] > 0.6:
+            pre_min = float(v_score[:k_peak].min())
+            post_min = float(v_score[k_peak + 1 : min(nf40, k_peak + 5)].min())
+            if pre_min >= float(v_score[0]) - 0.15 and v_score[k_peak] - post_min > 0.4:
+                lo = k_peak
+
+    # Bound horizon to 360ms post-vowel so slow drift in long nasal murmurs cannot bias the split
+    hi = min(nf40, lo + 9)
+    if hi - lo < 3:
+        hi = nf40
+
+    best_t = _solve_2seg_sse(feats[lo:hi])
+    return round((f0 + lo + best_t) * frame_step, 3)
+
+
+def find_idgham_release_boundary(
+    audio_pcm: Optional[np.ndarray],
+    c0_start_s: float,
+    c0_end_s: float,
+    max_horizon_s: float = 0.16,
+    frame_step: float = FRAME_STEP,
+    sample_rate: int = SAMPLE_RATE,
+) -> Optional[float]:
+    """Finds the 2-segment 40ms log-mel hold-to-release split inside an assimilated geminate token."""
+    hi_t = min(c0_end_s, c0_start_s + max_horizon_s)
+    f0 = max(0, int(round(c0_start_s / frame_step)))
+    f1 = int(round(hi_t / frame_step))
+    feats = _extract_40ms_logmel(audio_pcm, f0, f1, frame_step=frame_step, sample_rate=sample_rate)
+    if feats is None or len(feats) < 2:
+        return None
+    best_t = _solve_2seg_sse(feats)
+    return round((f0 + best_t) * frame_step, 3)
+
+
+def _compute_frame_rms_db(
+    audio_pcm: np.ndarray,
+    frame_step: float = FRAME_STEP,
+    sample_rate: int = SAMPLE_RATE,
+) -> np.ndarray:
+    """Computes 40ms frame-aligned RMS energy in dBFS."""
+    step = int(round(frame_step * sample_rate))
+    nf = len(audio_pcm) // step if step > 0 else 0
+    if nf <= 0:
+        return np.zeros(0, dtype=np.float32)
+    x = np.asarray(audio_pcm[: nf * step], dtype=np.float32).reshape(nf, step)
+    return (20.0 * np.log10(np.sqrt(np.mean(x * x, axis=1) + 1e-12) + 1e-12)).astype(np.float32)
+
+
+def _apply_acoustic_held_blank_refinement(
+    raw_starts: np.ndarray,
+    raw_ends: np.ndarray,
+    total_frames: int,
+    lookahead: float,
+    frame_step: float,
+    audio_pcm: Optional[np.ndarray],
+    pause_intervals: Optional[List[Any]],
+) -> None:
+    """Applies acoustic silence gating inside blank attribution and final-Waqf tail extension."""
+    n = len(raw_starts)
+    if n == 0:
+        return
+
+    rms = _compute_frame_rms_db(audio_pcm, frame_step=frame_step) if (audio_pcm is not None and len(audio_pcm) > 0) else np.zeros(0, dtype=np.float32)
+    n_rms = len(rms)
+    la_i = int(round(lookahead))
+    global_p01 = float(np.percentile(rms, 1)) if n_rms > 0 else -55.0
+
+    pause_mask = np.zeros(n_rms, dtype=bool)
+    if n_rms > 0 and pause_intervals:
+        for p_int in pause_intervals:
+            ps = float(getattr(p_int, "start_sec", 0.0) if not isinstance(p_int, dict) else p_int.get("start", 0.0))
+            pe = float(getattr(p_int, "end_sec", 0.0) if not isinstance(p_int, dict) else p_int.get("end", 0.0))
+            pf0 = max(0, int(round(ps / frame_step)))
+            pf1 = min(n_rms, int(round(pe / frame_step)))
+            if pf1 > pf0:
+                pause_mask[pf0:pf1] = True
+
+    # Interior phoneme transitions: gate held blanks at genuine un-VADed silence valleys
+    for k in range(n - 1):
+        if raw_ends[k] < 0 or raw_starts[k + 1] < 0:
+            continue
+        limit = int(min(raw_starts[k + 1], total_frames))
+        if limit <= raw_ends[k]:
+            continue
+
+        if n_rms > 0:
+            pa = max(0, raw_ends[k] - la_i)
+            pb = min(n_rms, limit - la_i)
+            if pb - pa >= 3:
+                l0 = max(0, raw_starts[k] - la_i)
+                l1 = min(n_rms, max(pa + 1, l0 + 1))
+                r0 = min(n_rms - 1, max(0, raw_starts[k + 1] - la_i))
+                r1 = min(n_rms, max(r0 + 3, min(n_rms, raw_ends[k + 1] - la_i + 2)))
+                left_db = float(np.max(rms[l0:l1])) if l1 > l0 else -20.0
+                right_db = float(np.max(rms[r0:r1])) if r1 > r0 else -20.0
+                quiet_cut = min(left_db - 11.0, right_db - 11.0, global_p01 + 6.0)
+                is_sil = pause_mask[pa:pb] | (rms[pa:pb] <= quiet_cut)
+
+                # Locate contiguous silence valleys >= 3 frames (120 ms), or >= 2 frames overlapping a VAD pause
+                valleys: List[Tuple[int, int]] = []
+                run_start = -1
+                for j in range(pb - pa):
+                    if is_sil[j]:
+                        if run_start == -1:
+                            run_start = j
+                    elif run_start != -1:
+                        rlen = j - run_start
+                        if rlen >= 3 or (rlen >= 2 and bool(np.any(pause_mask[pa + run_start : pa + j]))):
+                            valleys.append((pa + run_start, pa + j))
+                        run_start = -1
+                if run_start != -1:
+                    rlen = (pb - pa) - run_start
+                    if rlen >= 3 or (rlen >= 2 and bool(np.any(pause_mask[pa + run_start : pb]))):
+                        valleys.append((pa + run_start, pb))
+
+                if valleys:
+                    v_start, v_end = valleys[-1]
+                    # Leave 1 frame (40 ms) decay overhang before stopping phoneme k at silence
+                    stop_pcm = min(v_end, v_start + 1)
+                    raw_ends[k] = min(limit, max(raw_ends[k], stop_pcm + la_i))
+
+                    # Pull k+1 onset back only when >= 3 frames (120 ms) of sustained loud speech precede limit
+                    resume_cut = max(quiet_cut + 5.0, right_db - 8.0)
+                    rec_start = -1
+                    for j in range(v_end - pa, pb - pa):
+                        if not is_sil[j] and rms[pa + j] >= resume_cut:
+                            if (pa + j + 1 >= pb) or (rms[pa + j + 1] >= quiet_cut + 2.0):
+                                rec_start = pa + j
+                                break
+                    if rec_start != -1 and (pb - rec_start) >= 3 and (rec_start + la_i) > raw_ends[k]:
+                        raw_starts[k + 1] = rec_start + la_i
+                    continue
+
+        raw_ends[k] = limit
+
+    # Terminal phoneme (end-of-chunk / final Waqf): extend through trailing sustained voiced energy
+    if n_rms > 0 and raw_ends[n - 1] >= 0:
+        pa = max(0, int(round(raw_ends[n - 1] - lookahead)))
+        if pa < n_rms:
+            w_start = max(0, min(pa, int(round(raw_starts[max(0, n - 5)] - lookahead))))
+            local_speech_db = float(np.percentile(rms[w_start : max(w_start + 1, pa + 1)], 75))
+            tail_seg = rms[pa:]
+            tail_min_db = float(np.percentile(tail_seg, 5)) if len(tail_seg) >= 8 else global_p01
+            quiet_floor = min(global_p01, tail_min_db)
+            stop_db = min(local_speech_db - 8.0, max(quiet_floor + 6.0, local_speech_db - 12.0))
+
+            last_voiced = pa
+            miss = 0
+            for f in range(pa, n_rms):
+                if rms[f] >= stop_db:
+                    last_voiced = f + 1
+                    miss = 0
+                else:
+                    miss += 1
+                    if miss >= 4:
+                        break
+            if last_voiced > pa:
+                ext_end = min(total_frames, int(round(last_voiced + lookahead)))
+                if ext_end > raw_ends[n - 1]:
+                    raw_ends[n - 1] = ext_end
+
+
 class CtcViterbiAligner:
     """Exact dynamic programming Viterbi Trellis alignment over acoustic emission logprobs."""
     default_blank_id: int = BLANK_ID   # from tokens.txt ("<blank>")
@@ -197,6 +474,8 @@ class CtcViterbiAligner:
         logprobs_matrix: Optional[np.ndarray],
         num_frames: Optional[int] = None,
         custom_blank_id: Optional[int] = None,
+        audio_pcm: Optional[np.ndarray] = None,
+        pause_intervals: Optional[List[Any]] = None,
     ) -> List[PhonemeToken]:
         """Performs exact DP Viterbi forced alignment over emission logprobs."""
         if not target_phonemes:
@@ -301,14 +580,18 @@ class CtcViterbiAligner:
                 raw_ends[k] = min(total_frames, peak_frames[k] + 1)
 
         # Blank attribution: assign blanks following each phoneme to that preceding
-        # phoneme, stopping at the next phoneme's start.
-        if held_attr and n > 1:
-            for k in range(n - 1):
-                if raw_ends[k] < 0 or raw_starts[k + 1] < 0:
-                    continue
-                limit = int(min(raw_starts[k + 1], total_frames))
-                if limit > raw_ends[k]:
-                    raw_ends[k] = limit
+        # phoneme, stopping at any genuine un-VADed silence valley or the next phoneme's start,
+        # and extending the terminal phoneme through sustained trailing voiced energy.
+        if held_attr and n > 0:
+            _apply_acoustic_held_blank_refinement(
+                raw_starts=raw_starts,
+                raw_ends=raw_ends,
+                total_frames=total_frames,
+                lookahead=lookahead,
+                frame_step=actual_frame_step,
+                audio_pcm=audio_pcm,
+                pause_intervals=pause_intervals,
+            )
 
         s_secs = np.maximum(0.0, (raw_starts - lookahead) * actual_frame_step)
         e_secs = np.maximum(s_secs, (raw_ends - lookahead) * actual_frame_step)

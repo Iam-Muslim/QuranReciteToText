@@ -223,7 +223,14 @@ def _suppress_sandwich_clusters(
                     c_start = current[i][0][0]
                     prev_end = current[i - 1][-1][0]
                     has_bas = any(prev_end <= b[0] <= c_start + 16 for b in inter_basmalah_hits)
-                    if not has_bas and (ayah_span <= 2 or len(current[i]) <= 3):
+                    prev_ayahs = [h[2] for h in current[i - 1] if h[1] == prev_s]
+                    next_ayahs = [h[2] for h in current[i + 1] if h[1] == next_s]
+                    sequential_resume = (
+                        bool(prev_ayahs)
+                        and bool(next_ayahs)
+                        and 0 < (min(next_ayahs) - max(prev_ayahs)) <= ayah_span + 2
+                    )
+                    if not has_bas and (ayah_span <= 2 or len(current[i]) <= 3 or sequential_resume):
                         # Suppress sandwich glitch: merge prev and next
                         new_clusters[-1].extend(current[i + 1])
                         i += 2  # skip current and next
@@ -418,6 +425,8 @@ class SurahDetector:
         # Dense step=16 guarantees reliable hits for short 3-ayah Surahs (103, 106, 108, 112)
         effective_step = 16 if step == 16 else (step or 16)
         probe_hits: List[Tuple[int, int, int, float]] = []  # (offset, surah, ayah, norm_dist)
+        active_surah: Optional[int] = None
+        active_ayah: Optional[int] = None
         for offset in range(0, max(1, total_toks - 12), effective_step):
             slice_tokens = aligned_phonemes[offset : offset + sample_length]
             q = "".join(p.phoneme for p in slice_tokens)
@@ -430,9 +439,23 @@ class SurahDetector:
             res = self._phonetic_search.search(q, error_ratio=ratio)
             if res:
                 top = res[0]
-                norm_d = top.distance / max(1, q_len)
+                chosen = top
+                if active_surah is not None:
+                    # Break Mutashabihat ties in favor of the active Surah when continuing monotonically
+                    for cand in res:
+                        if cand.surah_number == active_surah:
+                            if cand.distance == top.distance or (
+                                cand.distance <= top.distance + 1
+                                and active_ayah is not None
+                                and 0 <= cand.ayah_number - active_ayah <= 4
+                            ):
+                                chosen = cand
+                                break
+                norm_d = chosen.distance / max(1, q_len)
                 if norm_d <= 0.22:
-                    probe_hits.append((offset, top.surah_number, top.ayah_number, norm_d))
+                    probe_hits.append((offset, chosen.surah_number, chosen.ayah_number, norm_d))
+                    active_surah = chosen.surah_number
+                    active_ayah = chosen.ayah_number
 
         if not probe_hits:
             single = self.detect_single_surah(aligned_phonemes)

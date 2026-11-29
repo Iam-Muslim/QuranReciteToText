@@ -35,6 +35,7 @@ from src.matching.phonetics import (
     TASMEE_PH,
     PRAYER_EXCLUDED_VERSES,
 )
+from src.aligner.ctc_aligner import FRAME_STEP, _compute_frame_rms_db, find_idgham_release_boundary, find_wasl_spectral_boundary
 from src.matching.kernels import _global_viterbi_fast
 from src.matching.reference import RefWord, SurahReferenceData
 from src.matching.detector import SurahDetector, SurahDetectionResult, find_near_matches
@@ -537,6 +538,432 @@ def _extract_opening_preamble(
 # 4. CONSOLIDATED QURAN RECITATION MATCHER FACADE
 # ═══════════════════════════════════════════════════════════════════════════════
 
+# ═══════════════════════════════════════════════════════════════════════════════
+# 2B. ACOUSTIC WASL / GEMINATE BOUNDARY REFINEMENT
+# ═══════════════════════════════════════════════════════════════════════════════
+
+_AR_DIACRITICS = set("\u064b\u064c\u064d\u064e\u064f\u0650\u0651\u0652\u0653\u0654\u0655\u0656\u0657\u0670\u06df\u06e1\u06e2\u06ed\u06e5\u06e6")
+_AR_SHORT_VOWELS = {"\u064e", "\u064f", "\u0650"}
+_TANWEEN = {"\u064b", "\u064c", "\u064d"}
+_HAMZAT_WASL = "\u0671"
+_PURE_MADD_BASE = set("اويى\u0670ۥۦـ")
+
+
+def _strip_ar_marks(text: str) -> str:
+    return "".join(c for c in text if c not in _AR_DIACRITICS)
+
+
+def _ends_sakin_letter(word: str, letter: str) -> bool:
+    """True when `word`'s final base consonant is `letter` with no trailing short vowel."""
+    base = _strip_ar_marks(word)
+    if not base.endswith(letter):
+        return False
+    pos = word.rfind(letter)
+    trailing = word[pos + 1 :]
+    return not any(c in _AR_SHORT_VOWELS or c in _TANWEEN for c in trailing)
+
+
+def _is_geminate_consonant_token(phoneme: str) -> bool:
+    """True for CTC geminate/lengthened consonant tokens (e.g. 'للَ', 'ررَ', 'ننننَ', 'ںںں')."""
+    if len(phoneme) < 2 or phoneme.startswith("<"):
+        return False
+    if phoneme[0] in _PURE_MADD_BASE and len(set(phoneme)) == 1:
+        return False
+    return phoneme[0] == phoneme[1] or ("ں" in phoneme) or ("۾" in phoneme)
+
+
+def _should_refine_wasl_geminate(prev_word: QuranWord, curr_word: QuranWord) -> bool:
+    """Determines when `curr_word` owns a cross-word geminate consonant hold at its onset.
+
+    Refines the vowel->hold transition when:
+      1. `curr_word` starts with elided Hamzat-al-Wasl and `prev_word` does not bridge
+         a nasal Idgham into it; OR
+      2. Complete non-identical Idgham without ghunnah (`Tanween`/Sakin-`ن` -> `ل`/`ر`,
+         or Sakin-`ل` -> `ر`) assimilates `prev_word`'s ending completely into `curr_word`'s
+         geminate onset.
+    Excludes identical-consonant Idgham Mithlayn (`بَل لَّجُّوا`, `أَقُل لَّكَ`, `قُل لَّوْ`),
+    where ground truth assigns the absorbed hold duration to `prev_word`.
+    """
+    pphs = prev_word.phonemes or []
+    cphs = curr_word.phonemes or []
+    if not pphs or not cphs:
+        return False
+
+    cph0 = str(cphs[0].get("phoneme", ""))
+    if not _is_geminate_consonant_token(cph0):
+        return False
+
+    left_uth = prev_word.word or ""
+    right_uth = curr_word.word or ""
+    right_ref = curr_word.ref or ""
+    if not left_uth or not right_uth:
+        return False
+
+    l_base = _strip_ar_marks(left_uth)
+    r_base = _strip_ar_marks(right_uth)
+    if not l_base or not r_base:
+        return False
+
+    l_ends_tanween = any(c in _TANWEEN for c in left_uth[-4:])
+    l_ends_sakin_nun = _ends_sakin_letter(left_uth, "ن")
+    l_ends_sakin_lam = _ends_sakin_letter(left_uth, "ل")
+    l_ends_sakin_mim = _ends_sakin_letter(left_uth, "م")
+
+    has_hamzat_wasl = right_uth.startswith(_HAMZAT_WASL) or (
+        len(r_base) >= 2 and r_base[0] == "ا" and bool(right_ref) and not right_ref.startswith("ء")
+    )
+
+    if has_hamzat_wasl:
+        if l_ends_tanween or l_ends_sakin_nun:
+            return False
+        if l_ends_sakin_mim and r_base[0] in ("م", "ب"):
+            return False
+        return True
+
+    # Identical-consonant Idgham Mithlayn: absorbed hold belongs to prev_word
+    first_r_cons = r_base[0] if r_base[0] != _HAMZAT_WASL else (r_base[1] if len(r_base) > 1 else "")
+    if first_r_cons and _ends_sakin_letter(left_uth, first_r_cons):
+        return False
+
+    # Complete Idgham Bila Ghunnah (Tanween/Sakin-ن -> ل/ر) & Mutaqaribayn (Sakin-ل -> ر)
+    if cph0[0] in ("ل", "ر") and first_r_cons in ("ل", "ر"):
+        if l_ends_tanween or l_ends_sakin_nun:
+            return True
+        if l_ends_sakin_lam and first_r_cons == "ر":
+            return True
+
+    return False
+
+
+def _is_cross_ayah_boundary(prev_word: QuranWord, curr_word: QuranWord) -> bool:
+    """True when `curr_word` begins a new ayah immediately after `prev_word` from another ayah."""
+    ploc = (prev_word.location or "").split(":")
+    cloc = (curr_word.location or "").split(":")
+    if len(ploc) < 3 or len(cloc) < 3 or cloc[2] != "1":
+        return False
+    return ploc[:2] != cloc[:2]
+
+
+def _has_pause_dip_between(
+    rms_db: np.ndarray,
+    global_p01: float,
+    peak_time_s: float,
+    curr_start_s: float,
+    left_window_only: bool = False,
+) -> bool:
+    """True when >= 120ms of silence indicates an ayah-end Waqf pause rather than continuous Wasl."""
+    n_rms = len(rms_db)
+    if n_rms == 0:
+        return False
+    f0 = max(0, int(round(peak_time_s / FRAME_STEP)) + 1)
+    f1 = min(n_rms, int(curr_start_s / FRAME_STEP + 1e-6))
+    if f1 - f0 < 4:
+        return False
+    seg = rms_db[f0 : (min(f1, f0 + 10) if left_window_only else f1)]
+    if len(seg) < 4:
+        return False
+
+    kp = min(4, len(seg) - 3)
+    lv = int(np.argmax(seg[: kp + 1])) if kp >= 0 else 0
+    left_db = float(seg[: lv + 1].max())
+    thresh = left_db - 10.5
+    noise_thresh = global_p01 + 5.0
+    run = 0
+    for val in seg[lv + 1 :]:
+        if float(val) <= thresh or float(val) <= noise_thresh:
+            run += 1
+            if run >= 3:
+                return True
+        else:
+            run = 0
+    return False
+
+
+def _classify_wasl_refinement(prev_word: QuranWord, curr_word: QuranWord) -> Optional[str]:
+    """Classifies whether `(prev_word, curr_word)` qualifies for direct or cross-ayah Wasl refinement."""
+    if _should_refine_wasl_geminate(prev_word, curr_word):
+        return "direct"
+    if not _is_cross_ayah_boundary(prev_word, curr_word):
+        return None
+
+    pphs = prev_word.phonemes or []
+    cphs = curr_word.phonemes or []
+    left_uth = prev_word.word or ""
+    right_uth = curr_word.word or ""
+    if not pphs or not cphs or not left_uth or not right_uth:
+        return None
+    if not any(c in _TANWEEN for c in left_uth[-4:]):
+        return None
+
+    cph0 = str(cphs[0].get("phoneme", ""))
+    if not _is_geminate_consonant_token(cph0):
+        return None
+
+    r_base = _strip_ar_marks(right_uth)
+    if not r_base:
+        return None
+    first_r_cons = r_base[0] if r_base[0] != _HAMZAT_WASL else (r_base[1] if len(r_base) > 1 else "")
+
+    # Cross-ayah Tanween -> و/م Idgham Bi-Ghunnah when prev ref is in Waqf form (without trailing و/م)
+    if (
+        first_r_cons in ("و", "م")
+        and cph0[0] == first_r_cons
+        and not (prev_word.ref or "").endswith(("وو", "مم"))
+    ):
+        return "cross_ayah_wm"
+
+    # Cross-ayah Tanween -> لِّ Idgham Bila Ghunnah when CTC absorbed initial لِ into prev's held tail
+    curr_ref = curr_word.ref or ""
+    if r_base.startswith("ل") and curr_ref.startswith("ل") and cph0[0] != "ل":
+        ref_after_lam = curr_ref[1:].lstrip("\u064e\u064f\u0650")
+        if ref_after_lam.startswith(cph0[0]):
+            return "cross_ayah_dropped_lam"
+
+    return None
+
+
+def _resolve_wasl_peak_time(prev_word: QuranWord, mode: str) -> float:
+    """Returns effective final-syllable peak time, stepping past spurious Waqf اا on continuous Tanween+ا."""
+    pphs = prev_word.phonemes or []
+    pk = float(pphs[-1].get("peak_timestamp") if pphs[-1].get("peak_timestamp") is not None else prev_word.start)
+    if mode != "direct" and len(pphs) >= 2:
+        l_base = _strip_ar_marks(prev_word.word or "")
+        last_tok = str(pphs[-1].get("phoneme", ""))
+        if l_base.endswith("ا") and last_tok in ("ا", "اا") and pphs[-2].get("peak_timestamp") is not None:
+            return float(pphs[-2]["peak_timestamp"])
+    return pk
+
+
+_IDGHAM_DIAC = frozenset(
+    "\u064B\u064C\u064D\u064E\u064F\u0650\u0651\u0652\u0653\u0654\u0655\u0656\u0657\u0658"
+    "\u0659\u065A\u065B\u065C\u065D\u065E\u065F\u0670\u0640"
+    + "".join(chr(c) for c in range(0x06D6, 0x06EE))
+)
+_TANWEEN_MARKS = frozenset("\u064B\u064C\u064D")
+_VOWEL_MARKS = frozenset("\u064E\u064F\u0650\u064B\u064C\u064D\u0670")
+_SUKUN_MARKS = frozenset("\u0652\u06E1")
+
+
+def _parse_word_location(loc: Optional[str]) -> Optional[Tuple[int, int, int]]:
+    if not loc:
+        return None
+    parts = loc.split(":")
+    if len(parts) != 3:
+        return None
+    try:
+        return int(parts[0]), int(parts[1]), int(parts[2])
+    except ValueError:
+        return None
+
+
+def _is_sequential_word_pair(
+    seg_p: QuranSegment,
+    sub_p: Optional[AyahSubSegment],
+    pw: QuranWord,
+    seg_c: QuranSegment,
+    sub_c: Optional[AyahSubSegment],
+    cw: QuranWord,
+    same_ayah_only: bool = False,
+) -> bool:
+    """True only when (pw, cw) are sequential in reading order without intervening repetitions."""
+    lp = _parse_word_location(pw.location)
+    lc = _parse_word_location(cw.location)
+    if lp is None or lc is None or lp[0] != lc[0]:
+        return False
+    if lp[1] == lc[1] and lc[2] == lp[2] + 1:
+        return (sub_p is None and sub_c is None) or (sub_p is sub_c)
+    if not same_ayah_only and lc[1] == lp[1] + 1 and lc[2] == 1:
+        p_is_seg_end = (
+            (seg_p.words[-1] is pw if seg_p.words else False)
+            if sub_p is None
+            else (bool(seg_p.sub_segments) and seg_p.sub_segments[-1] is sub_p and bool(sub_p.words) and sub_p.words[-1] is pw)
+        )
+        c_is_seg_start = (
+            (seg_c.words[0] is cw if seg_c.words else False)
+            if sub_c is None
+            else (bool(seg_c.sub_segments) and seg_c.sub_segments[0] is sub_c and bool(sub_c.words) and sub_c.words[0] is cw)
+        )
+        return p_is_seg_end and c_is_seg_start
+    return False
+
+
+def _is_intra_idgham_hold(pw: QuranWord, cw: QuranWord) -> bool:
+    """True for intra-ayah Idgham (Bi-Ghunnah / Shafawi / Mithlayn!=ل) with geminated c0."""
+    cphs = cw.phonemes or []
+    pphs = pw.phonemes or []
+    if not cphs or not pphs:
+        return False
+    c0_ph = str(cphs[0].get("phoneme", ""))
+    if len(c0_ph) < 2 or c0_ph[0] != c0_ph[1]:
+        return False
+
+    w1 = pw.word or ""
+    w2 = cw.word or ""
+    if not w1 or not w2:
+        return False
+
+    c2 = ""
+    for ch in w2:
+        if ch not in _IDGHAM_DIAC:
+            c2 = ch
+            break
+    if not c2 or c2 == "\u0671":
+        return False
+
+    if any(t in w1[-4:] for t in _TANWEEN_MARKS):
+        return c2 in ("و", "ي", "م", "ن")
+
+    i = len(w1) - 1
+    trailing: List[str] = []
+    while i >= 0 and w1[i] in _IDGHAM_DIAC:
+        trailing.append(w1[i])
+        i -= 1
+    if i < 0:
+        return False
+    c1 = w1[i]
+    is_sakin = any(m in _SUKUN_MARKS for m in trailing) or not any(m in _VOWEL_MARKS for m in trailing)
+    if not is_sakin:
+        return False
+
+    if c1 == "ن" and c2 in ("و", "ي", "م", "ن"):
+        return True
+    if c1 == "م" and c2 == "م":
+        return True
+    return c1 == c2 and c1 not in ("ا", "ى", "و", "ي", "ل")
+
+
+def _update_adjacent_segment_ends(
+    seg_p: QuranSegment,
+    sub_p: Optional[AyahSubSegment],
+    pw: QuranWord,
+    seg_c: QuranSegment,
+    sub_c: Optional[AyahSubSegment],
+    cw: QuranWord,
+    new_t: float,
+) -> None:
+    if sub_p is not None and sub_p.words and sub_p.words[-1] is pw:
+        sub_p.end_time = new_t
+        if seg_p.sub_segments and seg_p.sub_segments[-1] is sub_p:
+            seg_p.end_time = new_t
+    elif sub_p is None and seg_p.words and seg_p.words[-1] is pw:
+        seg_p.end_time = new_t
+
+    if sub_c is not None and sub_c.words and sub_c.words[0] is cw:
+        sub_c.start_time = new_t
+        if seg_c.sub_segments and seg_c.sub_segments[0] is sub_c:
+            seg_c.start_time = new_t
+    elif sub_c is None and seg_c.words and seg_c.words[0] is cw:
+        seg_c.start_time = new_t
+
+
+def _refine_wasl_geminate_boundaries(
+    segments: List[QuranSegment],
+    audio_pcm: Optional[np.ndarray],
+) -> None:
+    """Refines merged word boundaries on continuous Wasl and Idgham geminate pairs."""
+    if audio_pcm is None or len(audio_pcm) == 0 or not segments:
+        return
+
+    linear: List[Tuple[QuranSegment, Optional[AyahSubSegment], QuranWord]] = []
+    for seg in segments:
+        if seg.sub_segments:
+            for sub in seg.sub_segments:
+                for w in sub.words:
+                    linear.append((seg, sub, w))
+        else:
+            for w in seg.words:
+                linear.append((seg, None, w))
+
+    rms_db: Optional[np.ndarray] = None
+    global_p01: float = -55.0
+
+    def _ensure_rms() -> Tuple[np.ndarray, float]:
+        nonlocal rms_db, global_p01
+        if rms_db is None:
+            rms_db = _compute_frame_rms_db(audio_pcm, frame_step=FRAME_STEP)
+            global_p01 = float(np.percentile(rms_db, 1)) if len(rms_db) > 0 else -55.0
+        return rms_db, global_p01
+
+    for i in range(1, len(linear)):
+        seg_p, sub_p, pw = linear[i - 1]
+        seg_c, sub_c, cw = linear[i]
+        if abs(cw.start - pw.end) > 0.02:
+            continue
+
+        mode = _classify_wasl_refinement(pw, cw)
+        if mode is not None:
+            if not _is_sequential_word_pair(seg_p, sub_p, pw, seg_c, sub_c, cw, same_ayah_only=False):
+                continue
+
+            pphs = pw.phonemes or []
+            cphs = cw.phonemes or []
+            pk_prev = _resolve_wasl_peak_time(pw, mode)
+
+            # Voiceless geminate closures inside an ayah (e.g. سّ / شّ) naturally dip in RMS,
+            # so only apply the RMS pause-dip guard across cross-ayah boundaries.
+            if mode != "direct":
+                r_db, p01 = _ensure_rms()
+                if mode == "cross_ayah_wm":
+                    if _has_pause_dip_between(r_db, p01, pk_prev, cw.start, left_window_only=False):
+                        continue
+                elif mode == "cross_ayah_dropped_lam":
+                    if (cw.start - pk_prev) < 0.20 or _has_pause_dip_between(
+                        r_db, p01, pk_prev, cw.start, left_window_only=True
+                    ):
+                        continue
+
+            if (
+                mode == "cross_ayah_dropped_lam"
+                and not _strip_ar_marks(pw.word or "").endswith("ا")
+                and str(pphs[-1].get("phoneme", "")) in ("م", "ن")
+            ):
+                new_t = round((int(round(pk_prev / FRAME_STEP)) + 1) * FRAME_STEP, 3)
+            else:
+                new_t = find_wasl_spectral_boundary(
+                    audio_pcm=audio_pcm,
+                    peak_time_s=pk_prev,
+                    curr_start_s=cw.start,
+                )
+            if new_t is None or not (pw.start < new_t < cw.end) or new_t >= cw.start:
+                continue
+
+            pw.end = new_t
+            for tok in pphs:
+                if float(tok.get("start", 0.0)) > new_t:
+                    tok["start"] = new_t
+                if float(tok.get("end", 0.0)) > new_t:
+                    tok["end"] = new_t
+            pphs[-1]["end"] = new_t
+            cw.start = new_t
+            cphs[0]["start"] = new_t
+            _update_adjacent_segment_ends(seg_p, sub_p, pw, seg_c, sub_c, cw, new_t)
+        elif _is_intra_idgham_hold(pw, cw) and _is_sequential_word_pair(
+            seg_p, sub_p, pw, seg_c, sub_c, cw, same_ayah_only=True
+        ):
+            pphs = pw.phonemes or []
+            cphs = cw.phonemes or []
+            c0_s = float(cphs[0].get("start", cw.start))
+            c0_e = float(cphs[0].get("end", cw.end))
+            r_db, p01 = _ensure_rms()
+            if _has_pause_dip_between(r_db, p01, c0_s, min(c0_e, c0_s + 0.16), left_window_only=False):
+                continue
+            new_t = find_idgham_release_boundary(
+                audio_pcm=audio_pcm,
+                c0_start_s=c0_s,
+                c0_end_s=c0_e,
+            )
+            if new_t is None or not (pw.start < new_t < c0_e) or not (pw.start < new_t < cw.end):
+                continue
+
+            pw.end = new_t
+            pphs[-1]["end"] = new_t
+            cw.start = new_t
+            cphs[0]["start"] = new_t
+            if float(cphs[0].get("peak_timestamp", new_t)) < new_t:
+                cphs[0]["peak_timestamp"] = new_t
+            _update_adjacent_segment_ends(seg_p, sub_p, pw, seg_c, sub_c, cw, new_t)
+
+
 class QuranMatcher:
     """Unified Quran Recitation Alignment Engine."""
 
@@ -582,6 +1009,7 @@ class QuranMatcher:
         audio_duration: float = 0.0,
         target_surah: Optional[int] = None,
         start_ayah: Optional[int] = None,
+        audio_pcm: Optional[np.ndarray] = None,
     ) -> List[QuranSegment]:
         if not self._is_initialized:
             self.initialize_from_file()
@@ -621,12 +1049,14 @@ class QuranMatcher:
                 detected_start_ayah,
                 det_res.confidence,
             )
-            return self._align_surah_section(
+            segs = self._align_surah_section(
                 tokens=aligned_phonemes,
                 surah=detected_surah,
                 start_ayah=detected_start_ayah or 1,
                 end_ayah=detected_end_ayah,
             )
+            _refine_wasl_geminate_boundaries(segs, audio_pcm)
+            return segs
 
         # Multi-Surah Recitation Sequential Alignment
         logger.info("Multi-Surah recitation detected: %d distinct Surah sections found", len(sections))
@@ -664,6 +1094,7 @@ class QuranMatcher:
                 global_seg_idx += 1
                 all_segments.append(seg)
 
+        _refine_wasl_geminate_boundaries(all_segments, audio_pcm)
         return all_segments
 
     def _align_surah_section(

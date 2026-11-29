@@ -434,8 +434,9 @@ class AudioPipeline:
             logprobs_matrix=raw_result.logprobs_matrix,
             num_frames=raw_result.num_frames,
             custom_blank_id=BLANK_ID,
+            audio_pcm=audio_pcm,
+            pause_intervals=raw_result.pause_intervals,
         )
-        audio_pcm = None
         align_time = time.time() - align_start
         if live_profile:
             print(f"Phase 2 CTC Align   : {align_time:.2f}s", flush=True)
@@ -473,7 +474,9 @@ class AudioPipeline:
             audio_duration=audio_duration,
             target_surah=target_surah,
             start_ayah=start_ayah,
+            audio_pcm=audio_pcm,
         )
+        audio_pcm = None
         match_time = time.time() - match_start
         if live_profile:
             print(f"Phase 3 Text Match  : {match_time:.2f}s", flush=True)

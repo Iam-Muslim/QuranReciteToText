@@ -101,8 +101,9 @@ DETECTOR_MIN_PHONEMES: int = 12             # Minimum phonemes required to trigg
 # ==============================================================================
 # 5. PHASE 2 CTC FORCED ALIGNMENT TUNING
 # ==============================================================================
-# Blank prior in the trellis (0.0 = unbiased raw model log-probabilities).
-CTC_BLANK_PENALTY: float = float(os.environ.get("QC_BLANK_PENALTY", 0.0))
+# Blank prior in the trellis (measured 9-surah / 3,821-word sweep: 4.0 paired with
+# 6.375-frame lookahead and held-blank attribution gives lowest overall MAE of 82.6 ms).
+CTC_BLANK_PENALTY: float = float(os.environ.get("QC_BLANK_PENALTY", 4.0))
 
 # Acoustic anchor of an emitted CTC frame (the "lookahead delay").
 # The engine pushes a T_LEN window (61 fbank = 610 ms) every CHUNK_LEN step (48 fbank),
@@ -114,10 +115,10 @@ CTC_BLANK_PENALTY: float = float(os.environ.get("QC_BLANK_PENALTY", 0.0))
 # starts 58 ms BEFORE it -> 178 ms of delay missing == T_LEN/2 == 175 ms.
 ENCODER_WINDOW_ANCHOR_FBANK_FRAMES: float = T_LEN / 2.0
 # The conv front-end shifts the emission one 40 ms frame earlier than the pure window
-# centre. Measured, not guessed: benchmark/timing_audit.py --lookahead sweep on surah 78
-# (78 interior words) gave 6.625 frames / 265 ms as the zero-bias anchor (interior word
-# dStart p50 0.0 ms, dEnd p50 0.0 ms) against 7.625 frames (dStart p50 -38.5 ms).
-ENCODER_ANCHOR_MEASURED_CORRECTION_FRAMES: float = -1.0
+# centre. Measured on the 9-surah / 3,821-word GT benchmark: -1.25 frames (giving
+# 6.375 frames / 255 ms lookahead) paired with CTC_BLANK_PENALTY=4.0 and held-blank
+# attribution achieves lowest combined Start+End MAE (82.6 ms; dStart +8.8 ms, dEnd +9.9 ms).
+ENCODER_ANCHOR_MEASURED_CORRECTION_FRAMES: float = -1.25
 LOOKAHEAD_OFFSET_FRAMES: float = (
     ENCODER_WINDOW_ANCHOR_FBANK_FRAMES * FBANK_SHIFT_S / FRAME_STEP
     + ENCODER_ANCHOR_MEASURED_CORRECTION_FRAMES
@@ -129,10 +130,11 @@ LOOKAHEAD_OFFSET_OVERRIDE_FRAMES: Optional[float] = (
     float(os.environ["QC_LOOKAHEAD_FRAMES"]) if os.environ.get("QC_LOOKAHEAD_FRAMES") else None
 )
 
-# Blank attribution inside the CTC trellis path (off by default to preserve raw emitted
-# phoneme end times; set QC_HELD_ATTR=1 to attribute trailing blanks to preceding phoneme).
+# Blank attribution inside the CTC trellis path (on by default so trailing blanks belong
+# to the preceding phoneme until the next phoneme onset, preventing ~175 ms early word ends;
+# set QC_HELD_ATTR=0 to preserve raw emitted phoneme end times).
 CTC_HELD_BLANK_ATTRIBUTION: bool = (
-    os.environ.get("QC_HELD_ATTR", "0") != "0"
+    os.environ.get("QC_HELD_ATTR", "1") != "0"
 )
 
 PAUSE_OVERLAP_MIN_S: float = 0.06            # minimum overlap to bind a gap to a VAD pause
