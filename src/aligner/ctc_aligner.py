@@ -327,7 +327,15 @@ def find_idgham_release_boundary(
     feats = _extract_40ms_logmel(audio_pcm, f0, f1, frame_step=frame_step, sample_rate=sample_rate)
     if feats is None or len(feats) < 2:
         return None
-    best_t = _solve_2seg_sse(feats)
+
+    # Cap trailing vowel->next-consonant drop so 2-segment SSE targets the hold->release transition
+    vs = feats[:, 3:18].mean(axis=1)
+    hi_f = len(feats)
+    kp = int(np.argmax(vs))
+    if 1 <= kp < len(vs) - 1 and float(vs[kp] - vs[-1]) >= 1.2:
+        hi_f = max(2, kp + 1)
+    sub = feats[:hi_f]
+    best_t = _solve_2seg_sse(sub)
 
     # For nasal Idgham (مممم*/نننن*), if mid-band vowel energy already surged right before
     # c0_start_s and the right segment does not show a clear further vowel rise, c0_start_s
@@ -336,11 +344,12 @@ def find_idgham_release_boundary(
         fpre = _extract_40ms_logmel(audio_pcm, f0 - 2, f0 + 1, frame_step=frame_step, sample_rate=sample_rate)
         if fpre is not None and len(fpre) >= 3:
             pre_rise = float(fpre[2, 3:18].mean() - fpre[0, 3:18].mean())
-            vd_mid = float(feats[best_t:, 3:18].mean() - feats[:best_t, 3:18].mean())
+            vd_mid = float(sub[best_t:, 3:18].mean() - sub[:best_t, 3:18].mean())
             if pre_rise >= 0.60 and vd_mid <= 0.30:
                 return None
 
-    return round((f0 + best_t) * frame_step, 3)
+    # Centered +20ms past frame best_t*40ms to match the perceptual transition on continuous Idgham ramps.
+    return round((f0 + best_t) * frame_step + 0.020, 3)
 
 
 def _compute_frame_rms_db(
@@ -412,7 +421,12 @@ def _apply_acoustic_held_blank_refinement(
     rms = _compute_frame_rms_db(audio_pcm, frame_step=frame_step) if (audio_pcm is not None and len(audio_pcm) > 0) else np.zeros(0, dtype=np.float32)
     n_rms = len(rms)
     la_i = int(round(lookahead))
-    global_p01 = float(np.percentile(rms, 1)) if n_rms > 0 else -55.0
+    valid_rms = rms[rms > -65.0] if n_rms > 0 else np.zeros(0, dtype=np.float32)
+    global_p01 = (
+        float(np.percentile(valid_rms, 2))
+        if len(valid_rms) > 50
+        else (float(np.percentile(rms, 5)) if n_rms > 0 else -55.0)
+    )
 
     pause_mask = np.zeros(n_rms, dtype=bool)
     if n_rms > 0 and pause_intervals:
@@ -445,27 +459,44 @@ def _apply_acoustic_held_blank_refinement(
                 quiet_cut = min(left_db - 11.0, right_db - 11.0, global_p01 + 6.0)
                 is_sil = pause_mask[pa:pb] | (rms[pa:pb] <= quiet_cut)
 
+                def _find_valleys(mask: np.ndarray, min_run: int) -> List[Tuple[int, int]]:
+                    found: List[Tuple[int, int]] = []
+                    r_start = -1
+                    for j in range(len(mask)):
+                        if mask[j]:
+                            if r_start == -1:
+                                r_start = j
+                        elif r_start != -1:
+                            rlen = j - r_start
+                            if rlen >= min_run or (rlen >= 2 and bool(np.any(pause_mask[pa + r_start : pa + j]))):
+                                found.append((pa + r_start, pa + j))
+                            r_start = -1
+                    if r_start != -1:
+                        rlen = len(mask) - r_start
+                        if rlen >= min_run or (rlen >= 2 and bool(np.any(pause_mask[pa + r_start : pb]))):
+                            found.append((pa + r_start, pb))
+                    return found
+
                 # Locate contiguous silence valleys >= 3 frames (120 ms), or >= 2 frames overlapping a VAD pause
-                valleys: List[Tuple[int, int]] = []
-                run_start = -1
-                for j in range(pb - pa):
-                    if is_sil[j]:
-                        if run_start == -1:
-                            run_start = j
-                    elif run_start != -1:
-                        rlen = j - run_start
-                        if rlen >= 3 or (rlen >= 2 and bool(np.any(pause_mask[pa + run_start : pa + j]))):
-                            valleys.append((pa + run_start, pa + j))
-                        run_start = -1
-                if run_start != -1:
-                    rlen = (pb - pa) - run_start
-                    if rlen >= 3 or (rlen >= 2 and bool(np.any(pause_mask[pa + run_start : pb]))):
-                        valleys.append((pa + run_start, pb))
+                valleys = _find_valleys(is_sil, 3)
+
+                # Fallback for un-VADed pauses with room tone/reverb above global_p01 + 6 dB:
+                # require >= 4 frames (160 ms, exceeding VAD_CLOSURE_MAX_S) and >= 12 dB drop from both sides.
+                deep_fallback = False
+                if not valleys and (pb - pa) >= 4:
+                    rel_cut = min(left_db - 11.0, right_db - 11.0)
+                    rel_sil = rms[pa:pb] <= rel_cut
+                    rel_valleys = _find_valleys(rel_sil, 4)
+                    if rel_valleys and (min(left_db, right_db) - float(np.min(rms[rel_valleys[-1][0]:rel_valleys[-1][1]]))) >= 12.0:
+                        valleys = rel_valleys
+                        is_sil = rel_sil
+                        quiet_cut = rel_cut
+                        deep_fallback = True
 
                 if valleys:
                     v_start, v_end = valleys[-1]
                     v_min_db = float(np.min(rms[v_start:v_end]))
-                    if v_min_db > global_p01 + 5.5 and (min(left_db, right_db) - v_min_db) < 5.5:
+                    if not deep_fallback and v_min_db > global_p01 + 5.5 and (min(left_db, right_db) - v_min_db) < 5.5:
                         raw_ends[k] = limit
                         continue
                     # Leave 1 frame (40 ms) decay overhang before stopping phoneme k at silence
@@ -513,22 +544,28 @@ def _apply_acoustic_held_blank_refinement(
                     raw_ends[n - 1] = ext_end
 
 
+_POST_PAUSE_FRICATIVES = frozenset("فسشصثحخ")
+
+
 def _apply_post_pause_10ms_onset_pullback(
     s_secs: np.ndarray,
     e_secs: np.ndarray,
     audio_pcm: Optional[np.ndarray],
+    target_phonemes: Optional[List[PhonemeToken]] = None,
 ) -> None:
     """Refines post-pause phoneme onsets to 10ms acoustic speech onset out of silence."""
     rms10 = compute_10ms_rms_db(audio_pcm)
     n10 = len(rms10)
     if n10 == 0 or len(s_secs) == 0:
         return
-    p01_10 = float(np.percentile(rms10, 1))
+    valid10 = rms10[rms10 > -65.0]
+    p01_10 = float(np.percentile(valid10, 2)) if len(valid10) > 50 else float(np.percentile(rms10, 5))
 
     for k in range(len(s_secs)):
         ps = float(s_secs[k])
         pe = float(e_secs[k])
-        gap_prev = ps if k == 0 else (ps - float(e_secs[k - 1]))
+        prev_e = 0.0 if k == 0 else float(e_secs[k - 1])
+        gap_prev = ps if k == 0 else (ps - prev_e)
         if gap_prev <= 0.040:
             continue
         look_back = min(gap_prev - 0.020, 0.140)
@@ -544,16 +581,62 @@ def _apply_post_pause_10ms_onset_pullback(
         if cw_b <= cw_a:
             continue
         speech_db = float(np.percentile(rms10[cw_a:cw_b], 75))
-        if speech_db - sil_db < 6.0:
-            continue
+        pulled = False
+        if speech_db - sil_db >= 6.0:
+            onset_cut = max(sil_db + 4.0, min(speech_db - 10.0, sil_db + 7.0))
+            s_a = max(0, int(round((ps - look_back) / 0.010)))
+            s_b = min(n10 - 1, int(round(ps / 0.010)))
+            for j in range(s_a, s_b):
+                if rms10[j] >= onset_cut and rms10[j + 1] >= onset_cut:
+                    s_secs[k] = round(j * 0.010, 3)
+                    pulled = True
+                    break
 
-        onset_cut = max(sil_db + 4.0, min(speech_db - 10.0, sil_db + 7.0))
-        s_a = max(0, int(round((ps - look_back) / 0.010)))
-        s_b = min(n10 - 1, int(round(ps / 0.010)))
-        for j in range(s_a, s_b):
-            if rms10[j] >= onset_cut and rms10[j + 1] >= onset_cut:
-                s_secs[k] = round(j * 0.010, 3)
-                break
+        # High-frequency energy captures soft aspiration, frication, and glottal releases before broadband RMS rises
+        ps_cur = float(s_secs[k])
+        gap_cur = ps_cur if k == 0 else (ps_cur - prev_e)
+        if gap_cur >= 0.080:
+            lb_hi = min(gap_cur - 0.020, 0.180)
+            win_s = max(0.0, ps_cur - min(gap_cur - 0.010, 0.280))
+            win_e = min(pe, ps_cur + 0.080)
+            i0, mel_hi = compute_10ms_mel_band(audio_pcm, win_s, win_e, band_lo=12, band_hi=23)
+            if mel_hi is not None and len(mel_hi) >= 10:
+                sil_k_end = max(3, int(round((ps_cur - lb_hi) / 0.010)) - i0)
+                ps_k = min(len(mel_hi) - 1, int(round(ps_cur / 0.010)) - i0)
+                if sil_k_end < ps_k - 2:
+                    hi_sil = float(np.percentile(mel_hi[:sil_k_end], 50))
+                    hi_sp = float(np.percentile(mel_hi[max(sil_k_end, ps_k - 4) :], 80))
+                    if hi_sp - hi_sil >= 2.0:
+                        hi_cut = hi_sil + max(1.0, min(2.0, 0.25 * (hi_sp - hi_sil)))
+                        cur = ps_k
+                        while cur > sil_k_end and mel_hi[cur - 1] >= hi_cut:
+                            cur -= 1
+                        if cur < ps_k and (ps_k - cur) >= 2:
+                            cand = round((i0 + cur) * 0.010, 3)
+                            if (k == 0 or cand > prev_e + 0.020) and cand < ps_cur:
+                                s_secs[k] = cand
+                                pulled = True
+        if not pulled and target_phonemes is not None and k < len(target_phonemes):
+            ph_s = target_phonemes[k].phoneme or ""
+            if ph_s[:1] in _POST_PAUSE_FRICATIVES:
+                win_s = max(0.0, ps - min(gap_prev - 0.010, 0.220))
+                win_e = min(pe, ps + 0.080)
+                i0, mel_hi = compute_10ms_mel_band(audio_pcm, win_s, win_e, band_lo=14, band_hi=23)
+                if mel_hi is not None and len(mel_hi) >= 10:
+                    sil_k_end = max(3, int(round((ps - look_back) / 0.010)) - i0)
+                    ps_k = min(len(mel_hi) - 1, int(round(ps / 0.010)) - i0)
+                    if sil_k_end < ps_k - 2:
+                        hi_sil = float(np.percentile(mel_hi[:sil_k_end], 50))
+                        hi_sp = float(np.percentile(mel_hi[max(sil_k_end, ps_k - 4) :], 80))
+                        if hi_sp - hi_sil >= 2.0:
+                            hi_cut = hi_sil + max(1.4, min(2.4, 0.45 * (hi_sp - hi_sil)))
+                            cur = ps_k
+                            while cur > sil_k_end and mel_hi[cur - 1] >= hi_cut:
+                                cur -= 1
+                            if cur < ps_k and (ps_k - cur) >= 3:
+                                cand = round((i0 + cur) * 0.010, 3)
+                                if (k == 0 or cand > prev_e + 0.020) and cand < ps - 0.020:
+                                    s_secs[k] = cand
 
 
 class CtcViterbiAligner:
@@ -696,7 +779,12 @@ class CtcViterbiAligner:
         pk_secs = np.maximum(0.0, (peak_frames.astype(np.float64) - lookahead) * actual_frame_step)
 
         if held_attr and n > 0:
-            _apply_post_pause_10ms_onset_pullback(s_secs=s_secs, e_secs=e_secs, audio_pcm=audio_pcm)
+            _apply_post_pause_10ms_onset_pullback(
+                s_secs=s_secs,
+                e_secs=e_secs,
+                audio_pcm=audio_pcm,
+                target_phonemes=target_phonemes,
+            )
 
         # Strict forward and backward monotonicity (Zero Overlap Guaranteed!)
         for k in range(1, n):
