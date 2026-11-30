@@ -496,7 +496,11 @@ def _apply_acoustic_held_blank_refinement(
                 if valleys:
                     v_start, v_end = valleys[-1]
                     v_min_db = float(np.min(rms[v_start:v_end]))
-                    if not deep_fallback and v_min_db > global_p01 + 5.5 and (min(left_db, right_db) - v_min_db) < 5.5:
+                    loc_l0 = max(l0, v_start - 12)
+                    loc_left_db = float(np.max(rms[loc_l0:v_start])) if v_start > loc_l0 else left_db
+                    loc_r1 = min(n_rms, max(v_end + 12, r1))
+                    loc_right_db = float(np.max(rms[v_end:loc_r1])) if loc_r1 > v_end else right_db
+                    if not deep_fallback and v_min_db > global_p01 + 4.0 and (min(loc_left_db, loc_right_db) - v_min_db) < 5.5:
                         raw_ends[k] = limit
                         continue
                     # Leave 1 frame (40 ms) decay overhang before stopping phoneme k at silence
