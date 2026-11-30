@@ -60,66 +60,6 @@ async fn run_align(app_handle: AppHandle, request: AlignRequest) -> Result<(), S
     .map_err(|e| format!("Alignment task failed: {}", e))?
 }
 
-/// Direct execution matching QuranCaption command `segment_quran_audio_local_word_timing`.
-#[tauri::command]
-async fn segment_quran_audio_local_word_timing(
-    app_handle: AppHandle,
-    audio_path: Option<String>,
-    audio_clips: Option<Vec<engine_manager::SegmentationAudioClip>>,
-    min_silence_ms: Option<u32>,
-    min_speech_ms: Option<u32>,
-    pad_ms: Option<u32>,
-    qiraat: Option<String>,
-) -> Result<serde_json::Value, String> {
-    engine_manager::execute_word_timing_segmentation(
-        app_handle,
-        audio_path,
-        audio_clips,
-        min_silence_ms,
-        min_speech_ms,
-        pad_ms,
-        qiraat,
-    )
-    .await
-}
-
-/// Matches QuranCaption's `check_local_segmentation_ready` command.
-#[tauri::command]
-async fn check_local_segmentation_ready(
-    app_handle: AppHandle,
-    _hf_token: Option<String>,
-) -> Result<serde_json::Value, String> {
-    let installed = engine_manager::is_environment_fully_installed(&app_handle);
-    let status = engine_manager::get_engine_status();
-    Ok(serde_json::json!({
-        "ready": status.ready || installed,
-        "pythonInstalled": true,
-        "packagesInstalled": installed,
-        "message": if installed { "Local segmentation is ready" } else { "WordTiming offline engine needs installation" },
-        "engines": {
-            "quranwordtiming": {
-                "ready": installed,
-                "venvExists": installed,
-                "packagesInstalled": installed,
-                "usable": installed,
-                "message": if installed { "WordTiming offline engine is ready" } else { "WordTiming offline engine not installed" }
-            }
-        }
-    }))
-}
-
-/// Matches QuranCaption's `install_local_segmentation_deps` command.
-#[tauri::command]
-async fn install_local_segmentation_deps(
-    app_handle: AppHandle,
-    _engine: String,
-    _hf_token: Option<String>,
-) -> Result<String, String> {
-    // Explicit install/repair request: force the full dependency audit.
-    engine_manager::start_engine(app_handle, true).await?;
-    Ok("Installation completed successfully".to_string())
-}
-
 /// Stops the active alignment process.
 #[tauri::command]
 fn stop_align() {
@@ -596,9 +536,6 @@ pub fn run() {
             // Alignment
             run_align,
             stop_align,
-            segment_quran_audio_local_word_timing,
-            check_local_segmentation_ready,
-            install_local_segmentation_deps,
             // Projects
             list_projects,
             load_project,

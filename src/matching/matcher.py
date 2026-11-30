@@ -25,6 +25,7 @@ from src.models import (
 )
 from src.matching.phonetics import (
     get_sub_cost_table,
+    normalize_phoneme_query,
     _compute_insertion_costs_fast,
     _compute_deletion_costs_fast,
     ISTIAADHA_TEXT,
@@ -1656,8 +1657,20 @@ class QuranMatcher:
 
         ref_data = self._get_surah_ref(surah)
         effective_start_ayah = start_ayah
-        if intro_dict and any(w.get("location", "").startswith("1:1:") for w in intro_dict.get("words", [])):
+        has_basmalah = bool(intro_dict and any(w.get("location", "").startswith("1:1:") for w in intro_dict.get("words", [])))
+        if has_basmalah:
             effective_start_ayah = 1
+        elif len(remaining_tokens) < len(tokens) and len(remaining_tokens) >= 10 and self.detector.is_initialized:
+            # Re-probe post-preamble head when non-Basmalah preamble (Takbeer/Tasmee'/Isti'adha) shifted the first probe
+            probe_q = "".join(t.phoneme for t in remaining_tokens[:35])
+            norm_q = normalize_phoneme_query(probe_q)
+            if len(norm_q) >= 10:
+                res = self.detector._phonetic_search.search(probe_q, error_ratio=0.25)
+                q_len = min(len(norm_q), 64)
+                for r in res:
+                    if r.surah_number == surah and (r.distance / max(1, q_len)) <= 0.25:
+                        effective_start_ayah = r.ayah_number
+                        break
         start_word_idx = ref_data.ayah_start_word_index.get(effective_start_ayah, 0)
 
         segs = _align_and_package_ayahs(

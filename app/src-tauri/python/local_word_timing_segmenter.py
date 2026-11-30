@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
-Local WordTiming segmenter wrapper for QuranCaption & Quran Recite Studio.
+Local WordTiming segmenter wrapper (Quran Recite2Text aligner connection).
 
-Runs the offline Zipformer-v3 Quran Recitation alignment engine
-and outputs normalized JSON with relative word timings and canonical Surahs to stdout.
-Pure in-memory streaming over stdout with zero disk search or temporary file hunting.
+Runs the offline Zipformer-v3 Quran Recitation alignment engine and outputs
+normalized JSON with canonical Surahs and word timings to stdout. Structured
+progress is emitted to stderr as `STATUS:<json>`.
 """
 
 from __future__ import annotations
@@ -18,22 +18,30 @@ from typing import Any, Dict, List, Optional, Tuple
 
 SCRIPT_DIR = Path(__file__).parent.absolute()
 
-# Resolve engine root (contains src/, data/, config.py)
-candidates = [
-    SCRIPT_DIR / "quran_recite_to_text",
-    SCRIPT_DIR.parent.parent.parent,
-    SCRIPT_DIR.parent.parent,
-    Path(os.environ.get("QURAN_PROJECT_ROOT", "")),
+# Resolve engine root (contains src/, data/, config.py). The app passes
+# QURAN_PROJECT_ROOT; development and bundled layouts are derived from the
+# script location. No silent fallback to the script directory itself.
+_env_root = os.environ.get("QURAN_PROJECT_ROOT")
+_engine_candidates = [
+    Path(_env_root) if _env_root else None,
+    SCRIPT_DIR.parent.parent.parent,  # source tree: app/src-tauri/python -> project root
+    SCRIPT_DIR.parent,                # bundled resource: <resource>/python -> <resource>
 ]
-ENGINE_DIR = SCRIPT_DIR
-for c in candidates:
-    if c and (c / "src").is_dir():
-        ENGINE_DIR = c.resolve()
+ENGINE_DIR: Optional[Path] = None
+for _candidate in _engine_candidates:
+    if _candidate and (_candidate / "src").is_dir():
+        ENGINE_DIR = _candidate.resolve()
         break
 
-for p in [str(ENGINE_DIR), str(ENGINE_DIR / "src")]:
-    if p not in sys.path:
-        sys.path.insert(0, p)
+if ENGINE_DIR is None:
+    raise SystemExit(
+        "Could not locate the QuranReciteToText engine root (no `src/` package found); "
+        "set QURAN_PROJECT_ROOT to the engine directory."
+    )
+
+for _p in (str(ENGINE_DIR), str(ENGINE_DIR / "src")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 
 # Bootstrap environment: Windows console and MSVC runtime DLLs
@@ -99,9 +107,6 @@ def _bootstrap_environment() -> None:
 
 _bootstrap_environment()
 
-import numpy as np
-
-
 def get_hardware_topology() -> Tuple[int, int]:
     """Detects physical and logical CPU cores for optimal parallel execution."""
     try:
@@ -131,53 +136,6 @@ def resolve_concurrency(
         workers = user_workers if user_workers is not None else 1
         threads = user_threads if user_threads is not None else (2 if workers <= 4 else 1)
     return workers, threads
-
-
-def load_audio_slice(
-    file_path: str,
-    start_s: float = 0.0,
-    duration_s: Optional[float] = None,
-    sample_rate: int = 16000,
-) -> np.ndarray:
-    """Fast-seek audio decoding for timeline slices without decoding entire file."""
-    if not os.path.exists(file_path):
-        raise FileNotFoundError(f"Audio file not found: {file_path}")
-
-    # 1. Primary: Streaming FFmpeg sub-range decode (~0.05s)
-    try:
-        import subprocess
-        from src.audio import _resolve_ffmpeg_bin
-
-        cmd = [_resolve_ffmpeg_bin(), "-hide_banner", "-loglevel", "error"]
-        if start_s > 0:
-            cmd.extend(["-ss", f"{start_s:.3f}"])
-        if duration_s is not None and duration_s > 0:
-            cmd.extend(["-t", f"{duration_s:.3f}"])
-        cmd.extend([
-            "-i", file_path,
-            "-vn", "-sn", "-dn",
-            "-f", "f32le", "-ac", "1", "-ar", str(sample_rate), "-",
-        ])
-        popen_kwargs = {}
-        if sys.platform == "win32":
-            popen_kwargs["creationflags"] = 0x08000000
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, **popen_kwargs)
-        out, _ = proc.communicate()
-        if proc.returncode == 0 and len(out) > 0:
-            return np.frombuffer(out, dtype=np.float32)
-    except Exception:
-        pass
-
-    # 2. Fallback: In-process full decode with numpy slice
-    from src.audio import AudioDecoder
-
-    full_audio = AudioDecoder.load_audio_file(file_path, sample_rate=sample_rate)
-    start_sample = max(0, int(round(start_s * sample_rate)))
-    if duration_s is not None and duration_s > 0:
-        end_sample = min(len(full_audio), start_sample + int(round(duration_s * sample_rate)))
-    else:
-        end_sample = len(full_audio)
-    return full_audio[start_sample:end_sample]
 
 
 def emit_status_to_stderr(
@@ -260,23 +218,15 @@ def adapt_pipeline_result_to_qurancaption(
 def main() -> int:
     parser = argparse.ArgumentParser(description="Local WordTiming Quran Segmenter & Aligner")
     parser.add_argument("audio_path", nargs="?", default=None, help="Path to the input audio file")
-    parser.add_argument("--audio", type=str, default=None, help="Path to input audio file")
     parser.add_argument("--dir", type=str, default=None, help="Path to audio directory for batch processing")
-    parser.add_argument("--fast", action="store_true", default=True, help="Auto-configure top-speed parallel workers and threads for this CPU (default: True)")
+    parser.add_argument("--fast", action="store_true", default=False, help="Auto-configure top-speed parallel workers and threads for this CPU")
     parser.add_argument("--no-fast", dest="fast", action="store_false", help="Disable fast parallel mode")
     parser.add_argument("--threads", type=int, default=None, help="ONNX execution threads (default: auto/2)")
     parser.add_argument("--workers", type=int, default=None, help="Parallel CPU workers count (default: auto in fast mode)")
-    parser.add_argument("--min-silence-ms", type=int, default=200, help="Minimum silence pause threshold in ms")
-    parser.add_argument("--min-speech-ms", type=int, default=1000, help="Minimum speech duration in ms")
-    parser.add_argument("--pad-ms", type=int, default=100, help="Padding in ms")
-    parser.add_argument("--timeline-clips-json", help="JSON array of timeline audio clips for in-memory slicing")
-    parser.add_argument("--audio-regions-ms", help="JSON timeline regions to align independently")
     parser.add_argument("--qiraat", type=str, default="hafs", help="Canonical recitation tradition")
-    parser.add_argument("--mfa", action="store_true", default=False)
-    parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args()
 
-    effective_audio = args.audio_path or args.audio
+    effective_audio = args.audio_path
     if not effective_audio and not args.dir:
         print(json.dumps({"error": "Either audio file or --dir must be provided."}))
         return 1
@@ -408,96 +358,9 @@ def main() -> int:
                 input_dir=args.dir,
                 output_dir=output_dir,
                 on_progress_event=cb,
-                enable_mfa=args.mfa,
                 qiraat=args.qiraat,
             )
             result = batch_res
-        elif args.timeline_clips_json:
-            timeline_clips = json.loads(args.timeline_clips_json)
-            total_clips = len(timeline_clips)
-
-            for clip_idx, clip in enumerate(timeline_clips):
-                source_start_ms = clip.get("sourceStartMs", clip.get("source_start_ms", 0))
-                start_ms = clip.get("startMs", clip.get("start_ms", 0))
-                end_ms = clip.get("endMs", clip.get("end_ms", 0))
-                duration_ms = end_ms - start_ms
-
-                source_start_s = max(0.0, float(source_start_ms) / 1000.0)
-                duration_s = max(0.0, float(duration_ms) / 1000.0)
-                timeline_offset_s = max(0.0, float(start_ms) / 1000.0)
-
-                clip_path = clip.get("path") or effective_audio
-                emit_status_to_stderr(
-                    original_stderr_file,
-                    step="preparing",
-                    message=f"Decoding audio clip {clip_idx + 1}/{total_clips}...",
-                    progress=last_progress[0],
-                    stage="vad",
-                )
-                clip_pcm = load_audio_slice(
-                    clip_path,
-                    start_s=source_start_s,
-                    duration_s=duration_s if duration_s > 0 else None,
-                    sample_rate=sample_rate,
-                )
-                if len(clip_pcm) == 0:
-                    continue
-
-                cb = make_progress_cb(clip_idx, total_clips)
-                pipeline_res = pipeline.process_pcm(
-                    audio_pcm=clip_pcm,
-                    export_json_files=False,
-                    on_progress_event=cb,
-                    enable_mfa=args.mfa,
-                    qiraat=args.qiraat,
-                )
-                if pipeline_res and hasattr(pipeline_res, "segments") and pipeline_res.segments:
-                    all_pipeline_segments.extend(pipeline_res.segments)
-                clip_segs = adapt_pipeline_result_to_qurancaption(
-                    pipeline_res,
-                    offset_s=timeline_offset_s,
-                    start_segment_idx=len(all_segments) + 1,
-                )
-                all_segments.extend(clip_segs)
-        elif args.audio_regions_ms:
-            regions = sorted(json.loads(args.audio_regions_ms), key=lambda region: region[0])
-            for region_index, (start_ms, end_ms) in enumerate(regions):
-                start_s = max(0.0, float(start_ms) / 1000.0)
-                duration_s = max(0.0, float(end_ms - start_ms) / 1000.0)
-                if duration_s <= 0:
-                    continue
-                emit_status_to_stderr(
-                    original_stderr_file,
-                    step="preparing",
-                    message=f"Decoding audio region {region_index + 1}/{len(regions)}...",
-                    progress=last_progress[0],
-                    stage="vad",
-                )
-                region_pcm = load_audio_slice(
-                    effective_audio,
-                    start_s=start_s,
-                    duration_s=duration_s,
-                    sample_rate=sample_rate,
-                )
-                if len(region_pcm) == 0:
-                    continue
-                cb = make_progress_cb(region_index, len(regions))
-                pipeline_res = pipeline.process_pcm(
-                    audio_pcm=region_pcm,
-                    export_json_files=False,
-                    on_progress_event=cb,
-                    enable_mfa=args.mfa,
-                    qiraat=args.qiraat,
-                )
-                if pipeline_res and hasattr(pipeline_res, "segments") and pipeline_res.segments:
-                    all_pipeline_segments.extend(pipeline_res.segments)
-                offset_s = start_ms / 1000.0
-                region_segs = adapt_pipeline_result_to_qurancaption(
-                    pipeline_res,
-                    offset_s=offset_s,
-                    start_segment_idx=len(all_segments) + 1,
-                )
-                all_segments.extend(region_segs)
         else:
             emit_status_to_stderr(
                 original_stderr_file,
@@ -512,7 +375,6 @@ def main() -> int:
                 audio_pcm=audio_pcm,
                 export_json_files=False,
                 on_progress_event=cb,
-                enable_mfa=args.mfa,
                 qiraat=args.qiraat,
             )
             if pipeline_res and hasattr(pipeline_res, "segments") and pipeline_res.segments:

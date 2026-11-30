@@ -7,7 +7,7 @@ import json
 from collections import defaultdict
 from enum import Enum
 from dataclasses import dataclass, field
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Tuple
 import numpy as np
 
 
@@ -531,20 +531,23 @@ class PipelineResult:
         return raw_segments
 
     def to_output_dict(self) -> Dict[str, Any]:
-        """Returns the canonical output dictionary containing surahs, ayahs, and word timings."""
-        by_surah: Dict[int, List[QuranSegment]] = defaultdict(list)
+        """Returns the canonical output dictionary containing chronological surah blocks, ayahs, and word timings."""
+        surah_blocks: List[Tuple[int, List[QuranSegment]]] = []
         for s in self.segments:
-            by_surah[s.surah_number].append(s)
+            if surah_blocks and surah_blocks[-1][0] == s.surah_number:
+                surah_blocks[-1][1].append(s)
+            else:
+                surah_blocks.append((s.surah_number, [s]))
 
         return {
-            "total_surahs": len(by_surah),
+            "total_surahs": len(surah_blocks),
             "surahs": [
                 {
                     "surah": k,
-                    **({"intro": v[0].intro} if v and getattr(v[0], "intro", None) else {}),
+                    **({"intro": intro} if (intro := next((s.intro for s in v if getattr(s, "intro", None)), None)) else {}),
                     "ayahs": [s.to_dict() for s in v],
                 }
-                for k, v in by_surah.items()
+                for k, v in surah_blocks
             ],
         }
 

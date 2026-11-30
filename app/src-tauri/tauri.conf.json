@@ -99,7 +99,6 @@
       "../../src/matching/**/*": "src/matching/",
       "../../src/*": "src/",
       "../../data/bin/**/*": "data/bin/",
-      "../../data/mfa/**/*": "data/mfa/",
       "../../data/onnx/**/*": "data/onnx/",
       "../../data/*": "data/",
       "../../run.py": "run.py",

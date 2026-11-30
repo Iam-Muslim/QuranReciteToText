@@ -1,12 +1,13 @@
-//! Engine Manager — QuranCaption-style direct process execution.
+//! Engine Manager â€” direct process execution of the local aligner script.
 //!
 //! NO FastAPI server. NO ports. NO HTTP.
 //!
 //! Rust owns:
-//!   - Python env resolution (system → portable download → venv)
+//!   - Python env resolution (system â†’ portable download â†’ venv)
 //!   - pip streaming install
 //!   - Model downloads
-//!   - Spawning run.py directly and forwarding stdout/stderr as Tauri events
+//!   - Spawning the aligner script (`local_word_timing_segmenter.py`) directly
+//!     and forwarding stdout/stderr as Tauri events
 
 use std::fs;
 use std::io::{BufRead, BufReader};
@@ -18,6 +19,7 @@ use std::time::{Duration, Instant};
 
 use lazy_static::lazy_static;
 use serde::{Deserialize, Serialize};
+use tauri::path::BaseDirectory;
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::process_utils::{configure_command_no_window, sanitize_cmd_error};
@@ -26,7 +28,7 @@ pub const MIN_PYTHON_MAJOR: u8 = 3;
 pub const MIN_PYTHON_MINOR: u8 = 10;
 pub const MAX_PYTHON_MINOR: u8 = 12;
 
-// ── Global state ─────────────────────────────────────────────────────────────
+// â”€â”€ Global state â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 struct EngineGlobalState {
     /// The active alignment child process (if any).
@@ -47,7 +49,7 @@ lazy_static! {
     };
 }
 
-// ── Status helpers ────────────────────────────────────────────────────────────
+// â”€â”€ Status helpers â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EngineStatus {
@@ -119,13 +121,48 @@ pub fn set_status_error(app: &AppHandle, err_msg: &str) {
     );
 }
 
-#[allow(dead_code)]
-pub fn set_status(app: Option<&AppHandle>, msg: &str, ready: bool) {
-    let p = if ready { 100 } else { *STATE.progress.lock().unwrap() };
-    set_status_progress(app, msg, p, ready);
+// â”€â”€ Aligner script resolution â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+
+/// File name of the local aligner script shipped with the app.
+const ALIGNER_SCRIPT_NAME: &str = "local_word_timing_segmenter.py";
+/// Location of the aligner script inside the Tauri resource directory.
+const ALIGNER_SCRIPT_RESOURCE: &str = "python/local_word_timing_segmenter.py";
+/// pip requirements for the aligner runtime, shipped next to the script.
+const WORD_TIMING_REQUIREMENTS_NAME: &str = "word_timing_requirements.txt";
+const WORD_TIMING_REQUIREMENTS_RESOURCE: &str = "python/word_timing_requirements.txt";
+
+/// Resolves the absolute path to the aligner script.
+///
+/// Order: bundled Tauri resource (production builds) â†’ source-tree checkout
+/// next to this crate (development). No other fallbacks are assumed.
+fn resolve_aligner_script(app_handle: &AppHandle) -> Result<PathBuf, String> {
+    if let Ok(resource) = app_handle.path().resolve(ALIGNER_SCRIPT_RESOURCE, BaseDirectory::Resource) {
+        if resource.is_file() {
+            return Ok(resource);
+        }
+    }
+    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("python").join(ALIGNER_SCRIPT_NAME);
+    if source.is_file() {
+        return Ok(source);
+    }
+    Err(format!("Could not locate aligner script `{}`", ALIGNER_SCRIPT_NAME))
 }
 
-// ── Python resolution ─────────────────────────────────────────────────────────
+/// Resolves the pip requirements file for the aligner runtime.
+fn resolve_word_timing_requirements(app_handle: &AppHandle) -> Result<PathBuf, String> {
+    if let Ok(resource) = app_handle.path().resolve(WORD_TIMING_REQUIREMENTS_RESOURCE, BaseDirectory::Resource) {
+        if resource.is_file() {
+            return Ok(resource);
+        }
+    }
+    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("python").join(WORD_TIMING_REQUIREMENTS_NAME);
+    if source.is_file() {
+        return Ok(source);
+    }
+    Err(format!("Could not locate `{}`", WORD_TIMING_REQUIREMENTS_NAME))
+}
+
+// â”€â”€ Python resolution â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 /// Runs a command with a hard timeout, capturing stdout/stderr.
 ///
@@ -309,7 +346,7 @@ pub fn get_portable_python_download_info() -> Result<(&'static str, &'static str
     }
 }
 
-// ── Download helper ───────────────────────────────────────────────────────────
+// â”€â”€ Download helper â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 async fn download_binary_file<F>(
     url: &str,
@@ -375,7 +412,7 @@ where
     Ok(())
 }
 
-// ── Portable Python runtime ───────────────────────────────────────────────────
+// â”€â”€ Portable Python runtime â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 pub async fn ensure_portable_python_runtime(app_handle: &AppHandle) -> Result<PathBuf, String> {
     let portable_root = get_portable_python_root(app_handle)?;
@@ -466,7 +503,7 @@ pub async fn ensure_portable_python_runtime(app_handle: &AppHandle) -> Result<Pa
     Ok(portable_exe)
 }
 
-// ── Venv ──────────────────────────────────────────────────────────────────────
+// â”€â”€ Venv â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 pub fn get_engine_venv_path(app_handle: &AppHandle) -> Result<PathBuf, String> {
     let app_data = app_handle
@@ -527,7 +564,7 @@ pub fn create_venv_if_missing(app_handle: &AppHandle, base_python: &Path) -> Res
     Ok(venv_dir)
 }
 
-// ── pip streaming install ─────────────────────────────────────────────────────
+// â”€â”€ pip streaming install â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 fn run_pip_install_streaming<F>(
     python_exe: &Path,
@@ -637,19 +674,38 @@ where
     Ok(())
 }
 
+/// Reads a pip requirements file into a list of requirement specifiers,
+/// ignoring blank lines and comments.
+fn read_requirements(path: &Path) -> Result<Vec<String>, String> {
+    let text = fs::read_to_string(path)
+        .map_err(|e| format!("Failed to read requirements file '{}': {}", path.display(), e))?;
+    let mut requirements = Vec::new();
+    for raw_line in text.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if !line.is_empty() {
+            requirements.push(line.to_string());
+        }
+    }
+    if requirements.is_empty() {
+        return Err(format!("Requirements file '{}' is empty", path.display()));
+    }
+    Ok(requirements)
+}
+
 pub fn ensure_dependencies(app_handle: &AppHandle, python_exe: &Path) -> Result<(), String> {
+    let requirements_path = resolve_word_timing_requirements(app_handle)?;
+    let requirements = read_requirements(&requirements_path)?;
+
+    // Import names match the distribution names in `word_timing_requirements.txt`.
+    let modules_json = serde_json::to_string(&requirements).map_err(|e| e.to_string())?;
+    let check_script = format!(
+        "import sys\nfor mod in {}:\n    try:\n        __import__(mod)\n    except ImportError:\n        sys.exit(1)\nsys.exit(0)\n",
+        modules_json
+    );
+
     // Check if core packages are already installed
-    let check_script = r#"
-import sys
-for mod in ["numpy", "onnxruntime", "numba", "scipy", "miniaudio"]:
-    try:
-        __import__(mod)
-    except ImportError:
-        sys.exit(1)
-sys.exit(0)
-"#;
     let mut check_cmd = Command::new(python_exe);
-    check_cmd.args(["-c", check_script]);
+    check_cmd.args(["-c", check_script.as_str()]);
     configure_command_no_window(&mut check_cmd);
     if let Ok(out) = check_cmd.output() {
         if out.status.success() {
@@ -659,14 +715,8 @@ sys.exit(0)
 
     set_status_progress(Some(app_handle), "Resolving dependencies via pip...", 30, false);
 
-    let packages = [
-        "numpy",
-        "onnxruntime",
-        "numba",
-        "miniaudio",
-        "scipy",
-        "requests",
-    ];
+    let requirements_str = requirements_path.to_string_lossy().to_string();
+    let pip_args = ["-r".to_string(), requirements_str];
 
     let emit = |msg: &str, pct: u8| {
         set_status_progress(Some(app_handle), msg, pct, false);
@@ -674,7 +724,7 @@ sys.exit(0)
 
     run_pip_install_streaming(
         python_exe,
-        &packages,
+        &pip_args.iter().map(|s| s.as_str()).collect::<Vec<&str>>(),
         &emit,
         30,
         85,
@@ -685,7 +735,7 @@ sys.exit(0)
     Ok(())
 }
 
-// ── Project root resolution ───────────────────────────────────────────────────
+// â”€â”€ Project root resolution â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 /// Locates the repository root containing `run.py`.
 pub fn resolve_project_root(app_handle: &AppHandle) -> Result<PathBuf, String> {
@@ -729,7 +779,7 @@ pub fn resolve_project_root(app_handle: &AppHandle) -> Result<PathBuf, String> {
     Err("Could not locate run.py (QuranReciteToText project root)".to_string())
 }
 
-// ── Model downloads ───────────────────────────────────────────────────────────
+// â”€â”€ Model downloads â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 pub async fn ensure_engine_models(app_handle: &AppHandle) -> Result<(), String> {
     let project_root = resolve_project_root(app_handle)?;
@@ -780,7 +830,7 @@ pub async fn ensure_engine_models(app_handle: &AppHandle) -> Result<(), String> 
     Ok(())
 }
 
-// ── Environment check ─────────────────────────────────────────────────────────
+// â”€â”€ Environment check â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 pub fn is_environment_fully_installed(app_handle: &AppHandle) -> bool {
     let project_root = match resolve_project_root(app_handle) {
@@ -803,10 +853,10 @@ pub fn is_environment_fully_installed(app_handle: &AppHandle) -> bool {
     vad_ok && zipformer_ok && venv_python.exists()
 }
 
-// ── Engine initialization (QuranCaption pattern) ──────────────────────────────
+// â”€â”€ Engine initialization (QuranCaption pattern) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 /// Initializes the Python environment. No server is started.
-/// After this, the engine is "ready" — the UI can invoke `run_align`.
+/// After this, the engine is "ready" â€” the UI can invoke `run_align`.
 ///
 /// `force = false` (normal app boot) takes a fast path when the environment
 /// is already installed: no interpreter probing, no pip audit, no bootstrap
@@ -815,7 +865,7 @@ pub fn is_environment_fully_installed(app_handle: &AppHandle) -> bool {
 pub async fn start_engine(app_handle: AppHandle, force: bool) -> Result<(), String> {
     let already_installed = is_environment_fully_installed(&app_handle);
 
-    // ── Fast path: everything is in place — zero subprocess work ──────────────
+    // â”€â”€ Fast path: everything is in place â€” zero subprocess work â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     if !force && already_installed {
         let venv_dir = get_engine_venv_path(&app_handle)?;
         let venv_exe = get_venv_python_exe(&venv_dir);
@@ -830,7 +880,7 @@ pub async fn start_engine(app_handle: AppHandle, force: bool) -> Result<(), Stri
         set_status_progress(Some(&app_handle), "Resolving Python environment...", 5, false);
     }
 
-    // 1. Resolve base Python (system → portable download)
+    // 1. Resolve base Python (system â†’ portable download)
     let base_python = match resolve_system_python() {
         Some(sys) => sys,
         None => ensure_portable_python_runtime(&app_handle).await?,
@@ -861,16 +911,20 @@ pub async fn start_engine(app_handle: AppHandle, force: bool) -> Result<(), Stri
     // 5. Download ONNX models
     ensure_engine_models(&app_handle).await?;
 
-    // 6. Mark ready — no server needed
+    // 6. Mark ready â€” no server needed
     set_status_progress(Some(&app_handle), "Alignment Engine Ready", 100, true);
     Ok(())
 }
 
-// ── Alignment — direct process execution (QuranCaption pattern) ───────────────
+// â”€â”€ Alignment â€” direct process execution â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
-/// Robustly extracts the final JSON payload from stdout, ignoring any leading prints or warnings.
+/// Extracts the final JSON payload from stdout.
+///
+/// The aligner prints exactly one JSON object as its last line on stdout
+/// (progress goes to stderr); any earlier diagnostics are ignored. The payload
+/// must carry an `error`, or aligned data (`surahs`/`segments`), or a batch
+/// summary (`total_files`).
 fn extract_json_payload(stdout_buffer: &str) -> Result<serde_json::Value, String> {
-    // 1. Try reverse line-by-line parsing to locate the final JSON payload
     for line in stdout_buffer.lines().rev() {
         let trimmed = line.trim();
         if (trimmed.starts_with('{') && trimmed.ends_with('}'))
@@ -887,33 +941,15 @@ fn extract_json_payload(stdout_buffer: &str) -> Result<serde_json::Value, String
             }
         }
     }
-
-    // 2. Fallback: stream-deserialize any valid JSON objects found anywhere in buffer
-    let mut last_val: Option<serde_json::Value> = None;
-    for res in serde_json::Deserializer::from_str(stdout_buffer).into_iter::<serde_json::Value>() {
-        if let Ok(val) = res {
-            if val.get("surahs").is_some()
-                || val.get("segments").is_some()
-                || val.get("total_files").is_some()
-                || val.get("error").is_some()
-            {
-                return Ok(val);
-            }
-            last_val = Some(val);
-        }
-    }
-
-    if let Some(val) = last_val {
-        return Ok(val);
-    }
-
-    Err("Python script returned no JSON output".to_string())
+    Err("Aligner script returned no JSON output".to_string())
 }
 
-/// Spawns `run.py` directly and streams stdout/stderr as Tauri events.
-/// stdout lines are forwarded as `align-event` with `{type: "progress", data: <json>}`.
-/// stderr lines are forwarded as `align-event` with `{type: "stderr", text: <str>}`.
-/// On completion or error an `align-event` with `type: "complete"` or `"error"` is emitted.
+/// Spawns the local aligner script directly and streams output as Tauri events.
+///
+/// Progress lines on stderr prefixed `STATUS:<json>` are forwarded as
+/// `align-event` `{type: "progress", data: <json>}`; other stderr lines are
+/// forwarded as `align-event` `{type: "stderr", text: <str>}`. On completion an
+/// `align-event` `{type: "complete"}` or `{type: "error"}` is emitted.
 pub fn run_alignment(
     app_handle: AppHandle,
     audio_path: Option<String>,
@@ -950,19 +986,8 @@ pub fn run_alignment(
 
     let project_root = resolve_project_root(&app_handle)?;
 
-    // Resolve local_word_timing_segmenter.py script path (QuranCaption pattern)
-    let script_py = {
-        let candidates = [
-            app_handle.path().resolve("python/local_word_timing_segmenter.py", tauri::path::BaseDirectory::Resource).unwrap_or_default(),
-            app_handle.path().resolve("python/align_bridge.py", tauri::path::BaseDirectory::Resource).unwrap_or_default(),
-            project_root.join("app").join("src-tauri").join("python").join("local_word_timing_segmenter.py"),
-            project_root.join("app").join("src-tauri").join("python").join("align_bridge.py"),
-            project_root.join("src-tauri").join("python").join("local_word_timing_segmenter.py"),
-        ];
-        candidates.into_iter().find(|p| p.is_file()).ok_or_else(|| {
-            format!("Could not locate local_word_timing_segmenter.py in project: {}", project_root.display())
-        })?
-    };
+    // Resolve the local aligner script path.
+    let script_py = resolve_aligner_script(&app_handle)?;
 
     let mut cmd_args: Vec<String> = vec![script_py.to_string_lossy().to_string()];
 
@@ -975,9 +1000,8 @@ pub fn run_alignment(
         return Err("Either audio_path or dir_path must be provided.".to_string());
     }
 
-    if fast {
-        cmd_args.push("--fast".to_string());
-    }
+    // Be explicit; the script must not infer mode from its own defaults.
+    cmd_args.push(if fast { "--fast".to_string() } else { "--no-fast".to_string() });
 
     if let Some(ref q) = qiraat {
         let q_trimmed = q.trim();
@@ -987,7 +1011,7 @@ pub fn run_alignment(
         }
     }
 
-    // Environment matching QuranCaption
+    // Environment
     let path_var = std::env::var("PATH").unwrap_or_default();
     let sep = if cfg!(target_os = "windows") { ";" } else { ":" };
     let data_bin_dir = project_root.join("data").join("bin");
@@ -1027,8 +1051,13 @@ pub fn run_alignment(
         .or_else(|| audio_path.as_deref().map(|a| PathBuf::from(a).file_name().unwrap_or_default().to_string_lossy().to_string()))
         .unwrap_or_default();
 
-    let is_batch_dir = dir_path.is_some();
-    let target_path = dir_path.clone().or_else(|| audio_path.clone()).unwrap_or_default();
+    // Target forwarded to the frontend so it can resolve playback audio.
+    // `dir_path`/`audio_path` are guaranteed present by the checks above.
+    let target_path = match (dir_path.as_ref(), audio_path.as_ref()) {
+        (Some(dir), _) => dir.clone(),
+        (None, Some(audio)) => audio.clone(),
+        (None, None) => return Err("Either audio_path or dir_path must be provided.".to_string()),
+    };
 
     let _ = app_handle.emit(
         "align-event",
@@ -1048,7 +1077,7 @@ pub fn run_alignment(
             "data": {
                 "stage": "loading",
                 "progress": 4,
-                "message": "Starting Python alignment engine…",
+                "message": "Starting Python alignment engineâ€¦",
             },
         }),
     );
@@ -1072,7 +1101,6 @@ pub fn run_alignment(
                 if trimmed.starts_with("STATUS:") {
                     let json_str = trimmed.trim_start_matches("STATUS:");
                     if let Ok(status_data) = serde_json::from_str::<serde_json::Value>(json_str) {
-                        let _ = app_clone_stderr.emit("segmentation-status", &status_data);
                         let _ = app_clone_stderr.emit(
                             "align-event",
                             serde_json::json!({"type": "progress", "data": status_data}),
@@ -1143,9 +1171,7 @@ pub fn run_alignment(
                             serde_json::json!({
                                 "type": "complete",
                                 "code": exit_code,
-                                "audio_url": serde_json::Value::Null,
                                 "audio_path": target_path_for_thread,
-                                "is_batch": is_batch_dir,
                                 "result": result_data,
                             }),
                         );
@@ -1189,23 +1215,6 @@ pub fn run_alignment(
     Ok(())
 }
 
-/// Simple URL-encoding for path strings (no external crate needed).
-#[allow(dead_code)]
-fn urlencoding_simple(s: &str) -> String {
-    let mut encoded = String::new();
-    for byte in s.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9'
-            | b'-' | b'_' | b'.' | b'~' | b'/' | b':' => {
-                encoded.push(byte as char);
-            }
-            b' ' => encoded.push_str("%20"),
-            b => encoded.push_str(&format!("%{:02X}", b)),
-        }
-    }
-    encoded
-}
-
 // ── Stop / cleanup ────────────────────────────────────────────────────────────
 
 pub fn stop_engine() {
@@ -1222,192 +1231,3 @@ pub fn stop_engine() {
         }
     }
 }
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SegmentationAudioClip {
-    pub path: String,
-    pub start_ms: i64,
-    pub end_ms: i64,
-    #[serde(default)]
-    pub source_start_ms: i64,
-}
-
-/// Executes local WordTiming segmentation directly, identical to QuranCaption's
-/// `segment_quran_audio_local_word_timing` command.
-pub async fn execute_word_timing_segmentation(
-    app_handle: AppHandle,
-    audio_path: Option<String>,
-    audio_clips: Option<Vec<SegmentationAudioClip>>,
-    min_silence_ms: Option<u32>,
-    min_speech_ms: Option<u32>,
-    pad_ms: Option<u32>,
-    qiraat: Option<String>,
-) -> Result<serde_json::Value, String> {
-    let mut python_exe_str = STATE.python_exe.lock().unwrap().clone();
-    if python_exe_str.is_empty() {
-        if let Ok(venv_dir) = get_engine_venv_path(&app_handle) {
-            let venv_exe = get_venv_python_exe(&venv_dir);
-            if venv_exe.exists() {
-                python_exe_str = venv_exe.to_string_lossy().to_string();
-                *STATE.python_exe.lock().unwrap() = python_exe_str.clone();
-            }
-        }
-        if python_exe_str.is_empty() {
-            if let Some(sys_exe) = resolve_system_python() {
-                python_exe_str = sys_exe.to_string_lossy().to_string();
-                *STATE.python_exe.lock().unwrap() = python_exe_str.clone();
-            }
-        }
-    }
-    if python_exe_str.is_empty() {
-        return Err("Python environment not ready.".to_string());
-    }
-    let python_exe = PathBuf::from(&python_exe_str);
-    let project_root = resolve_project_root(&app_handle)?;
-    let script_py = {
-        let candidates = [
-            app_handle.path().resolve("python/local_word_timing_segmenter.py", tauri::path::BaseDirectory::Resource).unwrap_or_default(),
-            app_handle.path().resolve("python/align_bridge.py", tauri::path::BaseDirectory::Resource).unwrap_or_default(),
-            project_root.join("app").join("src-tauri").join("python").join("local_word_timing_segmenter.py"),
-            project_root.join("app").join("src-tauri").join("python").join("align_bridge.py"),
-            project_root.join("src-tauri").join("python").join("local_word_timing_segmenter.py"),
-        ];
-        candidates.into_iter().find(|p| p.is_file()).ok_or_else(|| {
-            format!("Could not locate local_word_timing_segmenter.py in project: {}", project_root.display())
-        })?
-    };
-
-    let target_audio = if let Some(clips) = audio_clips.as_ref().filter(|c| !c.is_empty()) {
-        clips[0].path.clone()
-    } else if let Some(path) = audio_path.as_ref() {
-        path.clone()
-    } else {
-        return Err("Audio file not found: missing audio_path/audio_clips".to_string());
-    };
-
-    let mut cmd_args: Vec<String> = vec![
-        script_py.to_string_lossy().to_string(),
-        target_audio,
-        "--fast".to_string(),
-    ];
-    if let Some(clips) = audio_clips.as_ref().filter(|c| !c.is_empty()) {
-        cmd_args.push("--timeline-clips-json".to_string());
-        cmd_args.push(serde_json::to_string(clips).map_err(|e| e.to_string())?);
-    }
-    if let Some(ms) = min_silence_ms {
-        cmd_args.push("--min-silence-ms".to_string());
-        cmd_args.push(ms.to_string());
-    }
-    if let Some(ms) = min_speech_ms {
-        cmd_args.push("--min-speech-ms".to_string());
-        cmd_args.push(ms.to_string());
-    }
-    if let Some(ms) = pad_ms {
-        cmd_args.push("--pad-ms".to_string());
-        cmd_args.push(ms.to_string());
-    }
-    if let Some(ref q) = qiraat {
-        let q_trimmed = q.trim();
-        if !q_trimmed.is_empty() {
-            cmd_args.push("--qiraat".to_string());
-            cmd_args.push(q_trimmed.to_lowercase());
-        }
-    }
-
-    let mut cmd = Command::new(&python_exe);
-    cmd.args(&cmd_args);
-    cmd.current_dir(&project_root);
-    cmd.env("PYTHONUNBUFFERED", "1");
-    cmd.env("PYTHONIOENCODING", "utf-8");
-    cmd.env("PYTHONUTF8", "1");
-    cmd.env("PYTHONFAULTHANDLER", "1");
-    cmd.env("QURAN_PROJECT_ROOT", project_root.to_string_lossy().as_ref());
-    cmd.stdout(std::process::Stdio::piped());
-    cmd.stderr(std::process::Stdio::piped());
-    configure_command_no_window(&mut cmd);
-
-    let mut child = cmd.spawn().map_err(|e| format!("Failed to execute Python segmenter: {}", e))?;
-    let stdout_stream = child.stdout.take().ok_or("Failed to capture stdout from segmenter")?;
-    let stderr_stream = child.stderr.take().ok_or("Failed to capture stderr from segmenter")?;
-
-    // Store child for cancellation support via stop_engine() / stop_align()
-    *STATE.child.lock().unwrap() = Some(child);
-
-    let app_clone_stderr = app_handle.clone();
-    let stderr_lines = Arc::new(Mutex::new(Vec::<String>::new()));
-    let stderr_lines_clone = Arc::clone(&stderr_lines);
-
-    let stderr_handle = std::thread::spawn(move || {
-        let reader = BufReader::new(stderr_stream);
-        for line in reader.lines() {
-            if let Ok(line) = line {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                if trimmed.starts_with("STATUS:") {
-                    let json_str = trimmed.trim_start_matches("STATUS:");
-                    if let Ok(status_data) = serde_json::from_str::<serde_json::Value>(json_str) {
-                        let _ = app_clone_stderr.emit("segmentation-status", &status_data);
-                        let _ = app_clone_stderr.emit(
-                            "align-event",
-                            serde_json::json!({ "type": "progress", "data": status_data }),
-                        );
-                    }
-                } else {
-                    let _ = app_clone_stderr.emit(
-                        "align-event",
-                        serde_json::json!({ "type": "stderr", "text": trimmed }),
-                    );
-                    if let Ok(mut l) = stderr_lines_clone.lock() {
-                        l.push(trimmed.to_string());
-                        if l.len() > 120 {
-                            let drain = l.len() - 120;
-                            l.drain(0..drain);
-                        }
-                    }
-                }
-            }
-        }
-    });
-
-    let mut stdout_buffer = String::new();
-    let reader = BufReader::new(stdout_stream);
-    for line in reader.lines() {
-        let Ok(line) = line else { break };
-        stdout_buffer.push_str(&line);
-        stdout_buffer.push('\n');
-    }
-
-    let exit_code = {
-        let mut lock = STATE.child.lock().unwrap();
-        if let Some(ref mut child) = *lock {
-            child.wait().map(|s| s.code().unwrap_or(-1)).unwrap_or(-1)
-        } else {
-            -1
-        }
-    };
-    *STATE.child.lock().unwrap() = None;
-    let _ = stderr_handle.join();
-
-    if exit_code == 0 {
-        let result = extract_json_payload(&stdout_buffer)
-            .map_err(|e| {
-                let stderr_text = stderr_lines.lock().map(|l| l.join("\n")).unwrap_or_default();
-                if stderr_text.trim().is_empty() {
-                    format!("Failed to parse Python JSON output: {}", e)
-                } else {
-                    format!("Failed to parse Python JSON output: {} (stderr: {})", e, stderr_text.trim())
-                }
-            })?;
-        if let Some(error) = result.get("error").and_then(|e| e.as_str()) {
-            return Err(error.to_string());
-        }
-        Ok(result)
-    } else {
-        let stderr_text = stderr_lines.lock().map(|l| l.join("\n")).unwrap_or_default();
-        Err(format!("Python segmenter failed with code {}. {}", exit_code, stderr_text.trim()))
-    }
-}
-

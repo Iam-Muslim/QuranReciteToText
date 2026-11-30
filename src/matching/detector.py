@@ -108,6 +108,7 @@ class PhoneticSearch:
         self._index_array: Optional[np.ndarray] = None
         self._ref_ph_norm: Optional[str] = None
         self._ref_codes: Optional[np.ndarray] = None
+        self._ayah_starts: Dict[Tuple[int, int], int] = {}
         self._is_loaded: bool = False
 
     @property
@@ -132,7 +133,30 @@ class PhoneticSearch:
             arr = arr.reshape(-1, 7)
         # Store only Surah (col 0) and Ayah (col 1) to conserve RAM
         self._index_array = arr[:, :2].astype(np.uint16)
+        if len(self._index_array) > 0:
+            # First index where (surah, ayah) changes gives O(1) prefix lookup
+            changed = np.empty(len(self._index_array), dtype=np.bool_)
+            changed[0] = True
+            changed[1:] = (self._index_array[1:, 0] != self._index_array[:-1, 0]) | (
+                self._index_array[1:, 1] != self._index_array[:-1, 1]
+            )
+            for idx in np.flatnonzero(changed):
+                key = (int(self._index_array[idx, 0]), int(self._index_array[idx, 1]))
+                self._ayah_starts.setdefault(key, int(idx))
         self._is_loaded = True
+
+    def get_ayah_norm_prefix(self, surah: int, ayah: int, max_chars: int = 24) -> str:
+        """Returns up to `max_chars` normalized reference phonemes starting at `(surah, ayah)`."""
+        if not self._is_loaded or self._ref_ph_norm is None or self._index_array is None:
+            return ""
+        start = self._ayah_starts.get((surah, ayah))
+        if start is None:
+            return ""
+        end = min(len(self._ref_ph_norm), start + max_chars)
+        # Keep prefix strictly inside the same Surah
+        while end > start and int(self._index_array[end - 1, 0]) != surah:
+            end -= 1
+        return self._ref_ph_norm[start:end]
 
     def search(self, query: str, error_ratio: Optional[float] = None) -> List[SurahSearchResult]:
         if not self._is_loaded or self._ref_codes is None or self._index_array is None:
@@ -261,6 +285,91 @@ def _filter_spurious_edge_clusters(
             continue
         filtered.append(c)
     return filtered if filtered else cluster_list
+
+
+def _split_intra_surah_resets(
+    cluster_list: List[List[Tuple[int, int, int, float]]],
+    aligned_phonemes: List[PhonemeToken],
+    inter_basmalah_hits: List[Tuple[int, int, int, float]],
+    sample_length: int,
+) -> List[List[Tuple[int, int, int, float]]]:
+    """Splits a same-surah cluster on teaser resets, Basmalah resets, or inter-rak'ah prayer phrases."""
+    if not cluster_list:
+        return cluster_list
+
+    total_toks = len(aligned_phonemes)
+    result: List[List[Tuple[int, int, int, float]]] = []
+    for c in cluster_list:
+        if len(c) < 2:
+            result.append(c)
+            continue
+
+        cur = list(c)
+        while len(cur) >= 2:
+            surah = cur[0][1]
+            split_idx: Optional[int] = None
+
+            # Condition 1: explicit Basmalah probe inside cluster (excluding 27:30 internal Basmalah)
+            for b in inter_basmalah_hits:
+                b_off = b[0]
+                if cur[0][0] < b_off < cur[-1][0]:
+                    k = next((idx for idx, h in enumerate(cur) if h[0] >= b_off), None)
+                    if k is not None and 0 < k < len(cur):
+                        prev_ay = cur[k - 1][2]
+                        next_ay = cur[k][2]
+                        is_naml_internal = surah == 27 and prev_ay <= 31 and next_ay >= 29 and next_ay >= prev_ay
+                        if not is_naml_internal:
+                            split_idx = k
+                            break
+
+            # Condition 2: strong backward jump back to opening ayahs with forward confirmation
+            if split_idx is None:
+                for k in range(1, len(cur)):
+                    ay_prev = cur[k - 1][2]
+                    ay_curr = cur[k][2]
+                    if ay_curr <= 3 and (ay_prev - ay_curr) >= 5:
+                        rem = len(cur) - k
+                        lookahead = cur[k : k + min(3, rem)]
+                        if rem >= 2 and all(h[2] < ay_prev - 2 for h in lookahead):
+                            split_idx = k
+                            break
+
+            # Condition 3: unprobed inter-rak'ah gap (>= 20 tokens) containing Takbeer / Tasmee' / Isti'adha
+            if split_idx is None:
+                for k in range(1, len(cur)):
+                    off_prev, _, ay_prev, _ = cur[k - 1]
+                    off_curr, _, ay_curr, _ = cur[k]
+                    if off_curr - off_prev < 20:
+                        continue
+                    lo_ay = max(1, min(ay_prev, ay_curr) - 1)
+                    hi_ay = max(ay_prev, ay_curr) + 1
+                    excluded = any((surah, a) in PRAYER_EXCLUDED_VERSES for a in range(lo_ay, min(hi_ay + 1, lo_ay + 10)))
+                    if excluded:
+                        continue
+                    g_toks = aligned_phonemes[off_prev : min(total_toks, off_curr + sample_length)]
+                    g_str = "".join(t.phoneme for t in g_toks)
+                    found_prayer = False
+                    if len(g_str) >= len(TAKBEER_PH) - 4 and find_near_matches(TAKBEER_PH, g_str, max_l_dist=3):
+                        found_prayer = True
+                    elif len(g_str) >= len(TASMEE_PH) - 6 and find_near_matches(TASMEE_PH, g_str, max_l_dist=5):
+                        found_prayer = True
+                    elif surah != 16 and len(g_str) >= len(ISTIAADHA_PH) - 6:
+                        max_d_ist = max(3, int(len(ISTIAADHA_PH) * 0.28))
+                        if find_near_matches(ISTIAADHA_PH, g_str, max_l_dist=max_d_ist):
+                            found_prayer = True
+                    if found_prayer:
+                        split_idx = k
+                        break
+
+            if split_idx is None:
+                break
+            result.append(cur[:split_idx])
+            cur = cur[split_idx:]
+
+        if cur:
+            result.append(cur)
+
+    return result
 
 
 class SurahDetector:
@@ -463,15 +572,21 @@ class SurahDetector:
             single.token_end_idx = total_toks
             return [single]
 
-        # 2. Inter-surah Basmalah disambiguation
-        # If Surah Al-Fatiha is genuinely recited, we will see hits for Ayah 2, 3, etc.
-        # Otherwise, any (1:1) hit is an inter-surah Basmalah and must not declare Surah 1.
-        has_fatiha = any(h[1] == 1 and h[2] >= 2 for h in probe_hits)
+        # 2. Local inter-surah Basmalah disambiguation
+        # A (1:1) hit is genuine Al-Fatiha Ayah 1 only when locally followed by (1:2+);
+        # otherwise (even if Al-Fatiha is recited elsewhere in a Taraweeh recording) it is an inter-surah Basmalah.
         inter_basmalah_hits: List[Tuple[int, int, int, float]] = []
         filtered_hits: List[Tuple[int, int, int, float]] = []
         for h in probe_hits:
-            if h[1] == 1 and h[2] == 1 and not has_fatiha:
-                inter_basmalah_hits.append(h)
+            if h[1] == 1 and h[2] == 1:
+                is_local_fatiha = any(
+                    other[1] == 1 and other[2] >= 2 and h[0] < other[0] <= h[0] + 64
+                    for other in probe_hits
+                )
+                if not is_local_fatiha:
+                    inter_basmalah_hits.append(h)
+                else:
+                    filtered_hits.append(h)
             else:
                 filtered_hits.append(h)
 
@@ -508,6 +623,9 @@ class SurahDetector:
 
         # Merge adjacent clusters if any same-surah neighbors remain
         clusters = _merge_same_surah_clusters(clusters)
+
+        # 5.3 Split intra-surah restarts / teaser intros / inter-rak'ah prayer boundaries
+        clusters = _split_intra_surah_resets(clusters, aligned_phonemes, inter_basmalah_hits, sample_length)
 
         # If filtered to empty or single cluster, fallback to proven single-surah detector
         if not clusters or len(clusters) == 1:
@@ -584,11 +702,10 @@ class SurahDetector:
                                 preamble_candidates.append(gap_tok_start + g_i)
                                 break
 
-                # D. Basmalah check in transition gap
+                # D. Basmalah check in transition gap (prefer exact start offset over coarse probe window offset)
                 gap_bas_probes = [h for h in inter_basmalah_hits if gap_tok_start <= h[0] <= off_next]
-                if gap_bas_probes:
-                    preamble_candidates.append(gap_bas_probes[0][0])
-                elif len(gap_str) >= len(BASMALAH_PH) - 6:
+                bas_found = False
+                if len(gap_str) >= len(BASMALAH_PH) - 6:
                     max_d_bas = max(3, int(len(BASMALAH_PH) * 0.28))
                     bas_m = find_near_matches(BASMALAH_PH, gap_str, max_l_dist=max_d_bas)
                     if bas_m:
@@ -597,7 +714,10 @@ class SurahDetector:
                             consumed += len(tok.phoneme)
                             if consumed > bas_m[0].start:
                                 preamble_candidates.append(gap_tok_start + g_i)
+                                bas_found = True
                                 break
+                if not bas_found and gap_bas_probes:
+                    preamble_candidates.append(gap_bas_probes[0][0])
 
                 preamble_tok_idx = min(preamble_candidates) if preamble_candidates else None
 
@@ -606,8 +726,30 @@ class SurahDetector:
                     # Place boundary before the preamble so Surah B receives all preamble tokens
                     tok_end = preamble_tok_idx
                 else:
-                    mid = (off_last + sample_length + off_next) // 2
-                    tok_end = max(off_last + 1, min(mid, off_next))
+                    # No preamble detected: pinpoint where next_surah's opening ayah actually begins
+                    # so trailing phonemes of Cluster A aren't truncated at coarse probe step `off_next`.
+                    next_s_ayah = min(c[2] for c in next_hits) if next_hits else clusters[i + 1][0][2]
+                    target_prefix = self._phonetic_search.get_ayah_norm_prefix(next_surah, next_s_ayah, max_chars=20)
+                    tok_end = None
+                    if len(target_prefix) >= 10:
+                        pfx_end = min(total_toks, off_next + max(sample_length, 48))
+                        pfx_tokens = aligned_phonemes[gap_tok_start:pfx_end]
+                        tok_norm_lens = [len(normalize_phoneme_query(t.phoneme)) for t in pfx_tokens]
+                        norm_gap = "".join(normalize_phoneme_query(t.phoneme) for t in pfx_tokens)
+                        max_d_pfx = max(2, int(len(target_prefix) * 0.25))
+                        pfx_m = find_near_matches(target_prefix, norm_gap, max_l_dist=max_d_pfx)
+                        if pfx_m:
+                            consumed = 0
+                            for g_i, n_len in enumerate(tok_norm_lens):
+                                consumed += n_len
+                                if consumed > pfx_m[0].start and n_len > 0:
+                                    cand_end = gap_tok_start + g_i
+                                    if off_last < cand_end < pfx_end:
+                                        tok_end = cand_end
+                                    break
+                    if tok_end is None:
+                        mid = (off_last + sample_length + off_next) // 2
+                        tok_end = max(off_last + 1, min(mid, off_next))
             else:
                 tok_end = total_toks
 
