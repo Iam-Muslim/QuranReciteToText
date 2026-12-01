@@ -179,7 +179,6 @@
               </div>
 
               <span class="word-uthmani-text">{{ formatTimelineWord(w.word) }}</span>
-              <span v-if="w.score !== undefined && w.score < 0.85 && !w.is_verified" class="word-low-conf-dot" :title="w.score !== undefined ? `شك صوتي (${(w.score * 100).toFixed(0)}%)` : ''"></span>
 
               <!-- Phoneme Timing Layer (Every phoneme has its exact acoustic time directly from the Aligner) -->
               <div v-if="w.phonemes && w.phonemes.length > 0 && zoomLevel >= 80" class="word-phonemes-layer">

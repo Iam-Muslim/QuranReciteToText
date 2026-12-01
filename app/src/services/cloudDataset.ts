@@ -480,7 +480,6 @@ export async function openAndImportHfProject(
     updated_at: new Date().toISOString(),
     settings: {
       snapping_tolerance_ms: 25,
-      confidence_warning_threshold: 0.85,
       auto_save_interval_s: 30,
       reciter_name: project.reciter_english ?? reciter,
       riwayah,
@@ -758,7 +757,6 @@ export async function uploadProjectToHfDataset(
     if (!project.settings) {
       project.settings = {
         snapping_tolerance_ms: 25,
-        confidence_warning_threshold: 0.85,
         auto_save_interval_s: 30,
         riwayah,
       };

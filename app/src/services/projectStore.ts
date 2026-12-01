@@ -20,7 +20,6 @@ const EMPTY_PROJECT: AlignerProject = {
   updated_at: new Date().toISOString(),
   settings: {
     snapping_tolerance_ms: 25,
-    confidence_warning_threshold: 0.85,
     auto_save_interval_s: 30,
   },
   surahs: [],
@@ -316,13 +315,12 @@ class ProjectStore {
           if (iss.location && segWordLocations.has(iss.location)) return true;
           if (iss.ayah_number === a.ayah) {
             if (iss.timestamp >= start - 0.25 && iss.timestamp <= end + 0.25) return true;
-            if (iss.type === 'coverage_gap') return true;
+            if (iss.type === 'missing_word') return true;
           }
           return false;
         });
 
-        const hasIssues = matchingIssues.length > 0
-          || segWords.some(w => w.score !== undefined && w.score < 0.85);
+        const hasIssues = matchingIssues.length > 0;
         const issueCount = matchingIssues.length;
         const hasCritical = matchingIssues.some(i => i.severity === 'critical');
         const issueSeverity: 'critical' | 'warning' | 'info' = hasCritical ? 'critical' : (hasIssues ? 'warning' : 'info');
@@ -331,27 +329,20 @@ class ProjectStore {
         if (matchingIssues.length > 0) {
           const first = matchingIssues[0];
           switch (first.type) {
-            case 'tajweed_bridge': issueBadgeLabel = 'تجويد'; break;
-            case 'interleaved_twin': issueBadgeLabel = 'قفز توأم'; break;
-            case 'sequence_inversion': issueBadgeLabel = 'انقلاب ترتيب'; break;
-            case 'coverage_gap': issueBadgeLabel = 'كلمة ناقصة'; break;
-            case 'truncated_phonemes': issueBadgeLabel = 'بتر صوتي'; break;
-            case 'large_gap': issueBadgeLabel = 'فجوة صمت'; break;
-            case 'low_confidence': issueBadgeLabel = 'شك صوتي'; break;
-            case 'duration_collapse': issueBadgeLabel = 'قصر مدة'; break;
-            case 'abnormally_short': issueBadgeLabel = 'مدة خاطفة'; break;
-            default: issueBadgeLabel = 'تنبيه'; break;
+            case 'missing_word': issueBadgeLabel = 'كلمة ناقصة'; break;
+            case 'timing_drift': issueBadgeLabel = 'انحراف توقيت'; break;
+            case 'coverage_shortfall': issueBadgeLabel = 'فونيمات ناقصة'; break;
+            case 'reference_mismatch': issueBadgeLabel = 'مخالفة المرجع'; break;
+            case 'extra_segment': issueBadgeLabel = 'جزء زائد'; break;
           }
           if (matchingIssues.length > 1) {
             issueBadgeLabel += ` (+${matchingIssues.length - 1})`;
           }
-        } else if (hasIssues) {
-          issueBadgeLabel = 'شك صوتي';
         }
 
         const issueTooltip = matchingIssues.length > 0
           ? matchingIssues.map(i => `• ${i.message}`).join('\n')
-          : (hasIssues ? 'دقة المحاذاة أقل من 85%' : undefined);
+          : undefined;
 
         list.push({
           id: `seg_${surah.surah_number}_${a.ayah}_${seg.segment || sIdx}`,
@@ -468,8 +459,7 @@ class ProjectStore {
   // Automated Confidence Auditor Issues (Pure-TS Engine)
   public issues = computed<ConfidenceIssue[]>(() => {
     if (!this.activeSurah.value || !this.activeSurah.value.ayahs || this.activeSurah.value.ayahs.length === 0) return [];
-    const threshold = this.project.settings?.confidence_warning_threshold || 0.85;
-    return auditSurah(this.activeSurah.value, this.resolvedIssueIds.value, threshold);
+    return auditSurah(this.activeSurah.value, this.resolvedIssueIds.value);
   });
 
   // Manual Verification & Auditor Actions
@@ -1532,7 +1522,6 @@ class ProjectStore {
         updated_at: new Date().toISOString(),
         settings: {
           snapping_tolerance_ms: 25,
-          confidence_warning_threshold: 0.85,
           auto_save_interval_s: 30,
           riwayah: trimmedRiwayah,
         },

@@ -162,7 +162,7 @@ function buildCommands(): Command[] {
       label: 'Toggle Revise Panel',
       section: 'Review',
       icon: AlertCircle,
-      keywords: 'revise check auditor issues drawer confidence panel review verify toggle',
+      keywords: 'revise check auditor issues drawer timing missing panel review verify toggle',
       action: () => { projectStore.issuesDrawerOpen.value = !projectStore.issuesDrawerOpen.value; },
     },
     {

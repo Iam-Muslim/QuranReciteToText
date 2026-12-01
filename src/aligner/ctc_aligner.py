@@ -548,6 +548,160 @@ def _apply_acoustic_held_blank_refinement(
                     raw_ends[n - 1] = ext_end
 
 
+def _find_held_onset_split(
+    sub_logmel: np.ndarray,
+    sub_rms: np.ndarray,
+    speech_p85: float,
+) -> Optional[int]:
+    """Finds an early onset->plateau split inside an active inter-peak span.
+
+    When the CTC model suppresses a sustained letter (e.g. Madd, Ghunnah, Shaddah,
+    Madd Leen, or any held consonant/vowel) until its release peak, the preceding
+    token's peak marks a short onset (`sub_logmel[0]`), after which the audio
+    transitions early into a cohesive plateau matching the pre-release frames
+    (`sub_logmel[-2:]`). Returns the split offset in frames, or ``None`` if the
+    span instead belongs to the preceding token up to the next onset.
+    """
+    n_frames = len(sub_logmel)
+    if n_frames < 7:
+        return None
+
+    pause_thresh = speech_p85 - 14.0
+    if float(np.min(sub_rms)) < pause_thresh - 4.0 and float(np.mean(sub_rms < pause_thresh)) > 0.15:
+        return None
+
+    left_proto = sub_logmel[0]
+    right_proto = np.mean(sub_logmel[-2:], axis=0)
+    if float(np.linalg.norm(left_proto - right_proto)) <= 2.5:
+        return None
+
+    d_left = np.linalg.norm(sub_logmel - left_proto, axis=1)
+    d_right = np.linalg.norm(sub_logmel - right_proto, axis=1)
+    pref = np.cumsum(d_left - d_right, dtype=np.float64)
+
+    min_split = 1 if n_frames >= 8 else 2
+    max_split = int(0.45 * n_frames)
+    hi_search = min(n_frames - 4, max_split - 1)
+    if hi_search < min_split - 1:
+        return None
+
+    # Maximize (diff[s:].sum() - diff[:s].sum()) == total_sum - 2 * pref[s - 1].
+    window = pref[min_split - 1 : hi_search + 1]
+    best_s = min_split + int(np.argmin(window))
+    if (n_frames - best_s) < 5:
+        return None
+
+    seg_right = sub_logmel[best_s : max(best_s + 1, n_frames - 1)]
+    med_d_right = float(np.median(np.linalg.norm(seg_right - right_proto, axis=1)))
+    med_d_left = float(np.median(np.linalg.norm(seg_right - left_proto, axis=1)))
+    med_self = float(np.median(np.linalg.norm(seg_right - np.median(seg_right, axis=0), axis=1)))
+    right_win_frac = float(np.mean(d_right[best_s:] < d_left[best_s:]))
+
+    if n_frames < 10:
+        max_med_right, min_ratio = 5.5, 1.85
+    elif n_frames < 14:
+        max_med_right, min_ratio = 5.5, 1.40
+    else:
+        max_med_right, min_ratio = 7.0, 1.20
+
+    ratio = med_d_left / max(med_d_right, 0.5)
+    if (
+        right_win_frac >= 0.70
+        and med_d_right <= max_med_right
+        and (med_d_left - med_d_right) > 1.0
+        and ratio >= min_ratio
+        and med_self <= 4.5
+    ):
+        return best_s
+    return None
+
+
+def _apply_held_blank_attribution(
+    raw_starts: np.ndarray,
+    raw_ends: np.ndarray,
+    audio_pcm: Optional[np.ndarray],
+    total_frames: int,
+    lookahead: float,
+    frame_step: float = FRAME_STEP,
+) -> None:
+    """Reassigns sustained pre-release `<blank>` plateaus from token `k` to held token `k+1`."""
+    n = len(raw_starts)
+    if n < 2 or audio_pcm is None or len(audio_pcm) == 0:
+        return
+
+    logmel = _extract_40ms_logmel(audio_pcm, 0, total_frames, frame_step=frame_step, sample_rate=SAMPLE_RATE)
+    if logmel is None or len(logmel) < 7:
+        return
+    rms_db = _compute_frame_rms_db(audio_pcm, frame_step=frame_step, sample_rate=SAMPLE_RATE)
+    if len(rms_db) < 7:
+        return
+
+    n_ac = min(len(logmel), len(rms_db))
+    speech_p85 = float(np.percentile(rms_db[:n_ac], 85))
+    orig_starts = raw_starts.copy()
+
+    for k in range(n - 1):
+        rs0 = int(orig_starts[k])
+        rs1 = int(orig_starts[k + 1])
+        if rs0 < 0 or raw_ends[k] < 0 or rs1 <= rs0:
+            continue
+        limit = int(min(rs1, total_frames))
+        if int(raw_ends[k]) != limit:
+            # Stopped at an acoustic pause/silence valley; keep the pause trim intact.
+            continue
+
+        a0 = max(0, min(n_ac - 1, int(round(rs0 - lookahead))))
+        a1 = max(a0 + 1, min(n_ac, int(round(rs1 - lookahead))))
+        if (a1 - a0) < 7:
+            continue
+
+        split = _find_held_onset_split(logmel[a0:a1], rms_db[a0:a1], speech_p85)
+        if split is None:
+            continue
+
+        split_lpf = int(round(a0 + split + lookahead))
+        if (rs0 + 1) <= split_lpf <= (limit - 1):
+            raw_ends[k] = split_lpf
+            raw_starts[k + 1] = split_lpf
+
+
+def _finalize_aligned_times(
+    raw_starts: np.ndarray,
+    raw_ends: np.ndarray,
+    lookahead: float,
+    frame_step: float,
+    held_attr: bool,
+    audio_pcm: Optional[np.ndarray],
+    target_phonemes: List[PhonemeToken],
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Converts trellis frame bounds to monotonic seconds with optional post-pause onset pullback."""
+    n = len(raw_starts)
+    s_secs = np.maximum(0.0, (raw_starts - lookahead) * frame_step)
+    e_secs = np.maximum(s_secs, (raw_ends - lookahead) * frame_step)
+
+    if held_attr and n > 0:
+        _apply_post_pause_10ms_onset_pullback(
+            s_secs=s_secs,
+            e_secs=e_secs,
+            audio_pcm=audio_pcm,
+            target_phonemes=target_phonemes,
+        )
+
+    for k in range(1, n):
+        if s_secs[k] < e_secs[k - 1]:
+            s_secs[k] = e_secs[k - 1]
+        if e_secs[k] < s_secs[k]:
+            e_secs[k] = s_secs[k]
+
+    for k in range(n - 2, -1, -1):
+        if e_secs[k] > s_secs[k + 1]:
+            e_secs[k] = s_secs[k + 1]
+        if s_secs[k] > e_secs[k]:
+            s_secs[k] = max(0.0, e_secs[k])
+
+    return s_secs, e_secs
+
+
 _POST_PAUSE_FRICATIVES = frozenset("فسشصثحخ")
 
 
@@ -778,36 +932,43 @@ class CtcViterbiAligner:
                 pause_intervals=pause_intervals,
             )
 
-        s_secs = np.maximum(0.0, (raw_starts - lookahead) * actual_frame_step)
-        e_secs = np.maximum(s_secs, (raw_ends - lookahead) * actual_frame_step)
-        pk_secs = np.maximum(0.0, (peak_frames.astype(np.float64) - lookahead) * actual_frame_step)
+        base_s_secs, _ = _finalize_aligned_times(
+            raw_starts=raw_starts,
+            raw_ends=raw_ends,
+            lookahead=lookahead,
+            frame_step=actual_frame_step,
+            held_attr=held_attr,
+            audio_pcm=audio_pcm,
+            target_phonemes=target_phonemes,
+        )
 
         if held_attr and n > 0:
-            _apply_post_pause_10ms_onset_pullback(
-                s_secs=s_secs,
-                e_secs=e_secs,
+            _apply_held_blank_attribution(
+                raw_starts=raw_starts,
+                raw_ends=raw_ends,
                 audio_pcm=audio_pcm,
-                target_phonemes=target_phonemes,
+                total_frames=total_frames,
+                lookahead=lookahead,
+                frame_step=actual_frame_step,
             )
 
-        # Strict forward and backward monotonicity (Zero Overlap Guaranteed!)
-        for k in range(1, n):
-            if s_secs[k] < e_secs[k - 1]:
-                s_secs[k] = e_secs[k - 1]
-            if e_secs[k] < s_secs[k]:
-                e_secs[k] = s_secs[k]
-
-        for k in range(n - 2, -1, -1):
-            if e_secs[k] > s_secs[k + 1]:
-                e_secs[k] = s_secs[k + 1]
-            if s_secs[k] > e_secs[k]:
-                s_secs[k] = max(0.0, e_secs[k])
+        s_secs, e_secs = _finalize_aligned_times(
+            raw_starts=raw_starts,
+            raw_ends=raw_ends,
+            lookahead=lookahead,
+            frame_step=actual_frame_step,
+            held_attr=held_attr,
+            audio_pcm=audio_pcm,
+            target_phonemes=target_phonemes,
+        )
+        pk_secs = np.maximum(0.0, (peak_frames.astype(np.float64) - lookahead) * actual_frame_step)
 
         # Output PhonemeToken construction
         aligned: List[PhonemeToken] = []
         for i in range(n):
             s_final = float(min(audio_duration, max(0.0, s_secs[i])))
             e_final = float(min(audio_duration, max(s_final, e_secs[i])))
+            bs_final = float(min(audio_duration, max(0.0, base_s_secs[i])))
             pk_final = float(min(audio_duration, max(s_final, min(e_final, pk_secs[i]))))
             p_orig = target_phonemes[i]
 
@@ -824,6 +985,7 @@ class CtcViterbiAligner:
                     peak_timestamp=round(pk_final, 3),
                     raw_start=p_orig.raw_start if p_orig.raw_start is not None else p_orig.start,
                     raw_end=p_orig.raw_end if p_orig.raw_end is not None else p_orig.end,
+                    baseline_start=round(bs_final, 3) if abs(bs_final - s_final) > 1e-4 else None,
                 )
             )
 

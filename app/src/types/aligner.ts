@@ -106,7 +106,6 @@ export interface CloudReciterProject {
 
 export interface ProjectSettings {
   snapping_tolerance_ms: number;
-  confidence_warning_threshold: number;
   auto_save_interval_s: number;
   reciter_name?: string;
   riwayah?: string;
@@ -150,19 +149,12 @@ export interface ProjectSummary {
 }
 
 export type IssueSeverity = 'critical' | 'warning' | 'info';
-export type IssueType = 
-  | 'low_confidence'
-  | 'sequence_inversion'
-  | 'interleaved_twin'
-  | 'coverage_gap'
-  | 'duration_collapse'
-  | 'abnormally_short'
-  | 'truncated_phonemes'
-  | 'vad_boundary_cut'
-  | 'absorbed_silence'
-  | 'large_gap'
-  | 'tajweed_bridge'
-  | 'repetition_pass';
+export type IssueType =
+  | 'missing_word'
+  | 'timing_drift'
+  | 'coverage_shortfall'
+  | 'reference_mismatch'
+  | 'extra_segment';
 
 export interface ConfidenceIssue {
   id: string;
@@ -171,15 +163,29 @@ export interface ConfidenceIssue {
   location: string;
   word: string;
   timestamp: number;
-  score?: number;
   type: IssueType;
   message: string;
   severity: IssueSeverity;
   resolved: boolean;
-  coverage?: number;
   duration?: number;
   expected_duration?: number;
+  ms_per_phoneme?: number;
   ref?: string;
+  timing_drift?: {
+    duration_ratio: number;
+    last_phoneme_ms: number;
+    last_phoneme_ratio: number;
+  };
+  coverage_shortfall?: {
+    attached_phoneme_count: number;
+    reference_phoneme_count: number;
+    deficit: number;
+  };
+  reference_mismatch?: {
+    edit_distance: number;
+    reference: string;
+    attached: string;
+  };
 }
 
 export interface HistoryAction {

@@ -515,17 +515,6 @@ html[data-theme='light'] .badge-issue.critical {
   color: var(--ruby-primary);
 }
 
-.word-low-conf-dot {
-  position: absolute;
-  top: 2px;
-  right: 2px;
-  width: 5px;
-  height: 5px;
-  border-radius: 50%;
-  background-color: var(--amber-primary);
-  pointer-events: auto;
-}
-
 .ayah-duration-badge {
   font-size: 9px;
   font-family: var(--font-mono);

@@ -48,7 +48,6 @@ describe('Canonical JSON Exporter & Cloud Helpers', () => {
     settings: {
       riwayah: 'Hafs',
       snapping_tolerance_ms: 25,
-      confidence_warning_threshold: 0.85,
       auto_save_interval_s: 30,
       cloud_origin: true,
       cloud_folder: 'reciters/Mishary_Rashid_Alafasy',
