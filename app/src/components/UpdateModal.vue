@@ -262,7 +262,7 @@ async function startAppInitListening() {
           setupStatusMessage.value = 'Setup encountered an error. Please check internet connection.';
           return;
         }
-        setupStatusMessage.value = event.payload.message || 'Installing...';
+        setupStatusMessage.value = typeof event.payload.message === 'string' && event.payload.message.length > 0 ? event.payload.message : 'Installing...';
         if (typeof event.payload.progress === 'number') {
           // Strictly monotonic: progress only increases, never goes backward
           setupProgress.value = Math.max(setupProgress.value, event.payload.progress);
@@ -285,8 +285,8 @@ async function startAppInitListening() {
       setupStatusMessage.value = 'Environment active in dev mode';
       setTimeout(() => close(), 800);
     }
-  } catch (err: any) {
-    errorMessage.value = err.message || 'Setup listener failed';
+  } catch (err) {
+    errorMessage.value = err instanceof Error && err.message.length > 0 ? err.message : 'Setup listener failed';
   }
 }
 
@@ -297,8 +297,8 @@ async function retryAppInit() {
   try {
     const { invoke } = await import('@tauri-apps/api/core');
     await invoke('ensure_engine');
-  } catch (err: any) {
-    errorMessage.value = err?.message || String(err);
+  } catch (err) {
+    errorMessage.value = err instanceof Error && err.message.length > 0 ? err.message : String(err);
   }
 }
 

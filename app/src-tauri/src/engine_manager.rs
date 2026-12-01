@@ -1,9 +1,9 @@
-//! Engine Manager â€” direct process execution of the local aligner script.
+//! Engine Manager — direct process execution of the local aligner script.
 //!
 //! NO FastAPI server. NO ports. NO HTTP.
 //!
 //! Rust owns:
-//!   - Python env resolution (system â†’ portable download â†’ venv)
+//!   - Python env resolution (system → portable download → venv)
 //!   - pip streaming install
 //!   - Model downloads
 //!   - Spawning the aligner script (`local_word_timing_segmenter.py`) directly
@@ -28,7 +28,11 @@ pub const MIN_PYTHON_MAJOR: u8 = 3;
 pub const MIN_PYTHON_MINOR: u8 = 10;
 pub const MAX_PYTHON_MINOR: u8 = 12;
 
-// â”€â”€ Global state â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+/// Written inside the engine venv after `word_timing_requirements.txt` is
+/// successfully installed, so readiness checks never report a half-built env.
+const DEPENDENCIES_MARKER: &str = ".word_timing_deps_ready";
+
+// ── Global state ─────────────────────────────────────────────────────────────
 
 struct EngineGlobalState {
     /// The active alignment child process (if any).
@@ -49,7 +53,7 @@ lazy_static! {
     };
 }
 
-// â”€â”€ Status helpers â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── Status helpers ────────────────────────────────────────────────────────────
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EngineStatus {
@@ -121,7 +125,7 @@ pub fn set_status_error(app: &AppHandle, err_msg: &str) {
     );
 }
 
-// â”€â”€ Aligner script resolution â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── Aligner script resolution ────────────────────────────────────────────────
 
 /// File name of the local aligner script shipped with the app.
 const ALIGNER_SCRIPT_NAME: &str = "local_word_timing_segmenter.py";
@@ -133,7 +137,7 @@ const WORD_TIMING_REQUIREMENTS_RESOURCE: &str = "python/word_timing_requirements
 
 /// Resolves the absolute path to the aligner script.
 ///
-/// Order: bundled Tauri resource (production builds) â†’ source-tree checkout
+/// Order: bundled Tauri resource (production builds) → source-tree checkout
 /// next to this crate (development). No other fallbacks are assumed.
 fn resolve_aligner_script(app_handle: &AppHandle) -> Result<PathBuf, String> {
     if let Ok(resource) = app_handle.path().resolve(ALIGNER_SCRIPT_RESOURCE, BaseDirectory::Resource) {
@@ -162,7 +166,7 @@ fn resolve_word_timing_requirements(app_handle: &AppHandle) -> Result<PathBuf, S
     Err(format!("Could not locate `{}`", WORD_TIMING_REQUIREMENTS_NAME))
 }
 
-// â”€â”€ Python resolution â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── Python resolution ─────────────────────────────────────────────────────────
 
 /// Runs a command with a hard timeout, capturing stdout/stderr.
 ///
@@ -346,7 +350,7 @@ pub fn get_portable_python_download_info() -> Result<(&'static str, &'static str
     }
 }
 
-// â”€â”€ Download helper â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── Download helper ───────────────────────────────────────────────────────────
 
 async fn download_binary_file<F>(
     url: &str,
@@ -412,7 +416,7 @@ where
     Ok(())
 }
 
-// â”€â”€ Portable Python runtime â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── Portable Python runtime ───────────────────────────────────────────────────
 
 pub async fn ensure_portable_python_runtime(app_handle: &AppHandle) -> Result<PathBuf, String> {
     let portable_root = get_portable_python_root(app_handle)?;
@@ -503,7 +507,7 @@ pub async fn ensure_portable_python_runtime(app_handle: &AppHandle) -> Result<Pa
     Ok(portable_exe)
 }
 
-// â”€â”€ Venv â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── Venv ──────────────────────────────────────────────────────────────────────
 
 pub fn get_engine_venv_path(app_handle: &AppHandle) -> Result<PathBuf, String> {
     let app_data = app_handle
@@ -564,7 +568,7 @@ pub fn create_venv_if_missing(app_handle: &AppHandle, base_python: &Path) -> Res
     Ok(venv_dir)
 }
 
-// â”€â”€ pip streaming install â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── pip streaming install ─────────────────────────────────────────────────────
 
 fn run_pip_install_streaming<F>(
     python_exe: &Path,
@@ -735,7 +739,7 @@ pub fn ensure_dependencies(app_handle: &AppHandle, python_exe: &Path) -> Result<
     Ok(())
 }
 
-// â”€â”€ Project root resolution â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── Project root resolution ───────────────────────────────────────────────────
 
 /// Locates the repository root containing `run.py`.
 pub fn resolve_project_root(app_handle: &AppHandle) -> Result<PathBuf, String> {
@@ -779,7 +783,7 @@ pub fn resolve_project_root(app_handle: &AppHandle) -> Result<PathBuf, String> {
     Err("Could not locate run.py (QuranReciteToText project root)".to_string())
 }
 
-// â”€â”€ Model downloads â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── Model downloads ───────────────────────────────────────────────────────────
 
 pub async fn ensure_engine_models(app_handle: &AppHandle) -> Result<(), String> {
     let project_root = resolve_project_root(app_handle)?;
@@ -830,7 +834,7 @@ pub async fn ensure_engine_models(app_handle: &AppHandle) -> Result<(), String> 
     Ok(())
 }
 
-// â”€â”€ Environment check â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── Environment check ─────────────────────────────────────────────────────────
 
 pub fn is_environment_fully_installed(app_handle: &AppHandle) -> bool {
     let project_root = match resolve_project_root(app_handle) {
@@ -849,14 +853,17 @@ pub fn is_environment_fully_installed(app_handle: &AppHandle) -> bool {
         Err(_) => return false,
     };
     let venv_python = get_venv_python_exe(&venv_dir);
+    // The marker is written only after `ensure_dependencies` completes, so a
+    // half-installed venv is never reported as ready.
+    let deps_ok = venv_dir.join(DEPENDENCIES_MARKER).is_file();
 
-    vad_ok && zipformer_ok && venv_python.exists()
+    vad_ok && zipformer_ok && venv_python.exists() && deps_ok
 }
 
-// â”€â”€ Engine initialization (QuranCaption pattern) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── Engine initialization (QuranCaption pattern) ──────────────────────────────
 
 /// Initializes the Python environment. No server is started.
-/// After this, the engine is "ready" â€” the UI can invoke `run_align`.
+/// After this, the engine is "ready" — the UI can invoke `run_align`.
 ///
 /// `force = false` (normal app boot) takes a fast path when the environment
 /// is already installed: no interpreter probing, no pip audit, no bootstrap
@@ -865,7 +872,7 @@ pub fn is_environment_fully_installed(app_handle: &AppHandle) -> bool {
 pub async fn start_engine(app_handle: AppHandle, force: bool) -> Result<(), String> {
     let already_installed = is_environment_fully_installed(&app_handle);
 
-    // â”€â”€ Fast path: everything is in place â€” zero subprocess work â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    // ── Fast path: everything is in place — zero subprocess work ──────────────
     if !force && already_installed {
         let venv_dir = get_engine_venv_path(&app_handle)?;
         let venv_exe = get_venv_python_exe(&venv_dir);
@@ -880,7 +887,7 @@ pub async fn start_engine(app_handle: AppHandle, force: bool) -> Result<(), Stri
         set_status_progress(Some(&app_handle), "Resolving Python environment...", 5, false);
     }
 
-    // 1. Resolve base Python (system â†’ portable download)
+    // 1. Resolve base Python (system → portable download)
     let base_python = match resolve_system_python() {
         Some(sys) => sys,
         None => ensure_portable_python_runtime(&app_handle).await?,
@@ -893,6 +900,8 @@ pub async fn start_engine(app_handle: AppHandle, force: bool) -> Result<(), Stri
 
     // 3. pip install with streaming progress
     ensure_dependencies(&app_handle, &venv_python_exe)?;
+    fs::write(venv_dir.join(DEPENDENCIES_MARKER), b"ok")
+        .map_err(|e| format!("Failed to write dependency marker: {}", e))?;
 
     let project_root = resolve_project_root(&app_handle)?;
 
@@ -911,19 +920,18 @@ pub async fn start_engine(app_handle: AppHandle, force: bool) -> Result<(), Stri
     // 5. Download ONNX models
     ensure_engine_models(&app_handle).await?;
 
-    // 6. Mark ready â€” no server needed
+    // 6. Mark ready — no server needed
     set_status_progress(Some(&app_handle), "Alignment Engine Ready", 100, true);
     Ok(())
 }
 
-// â”€â”€ Alignment â€” direct process execution â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── Alignment — direct process execution ──────────────────────────────────────
 
 /// Extracts the final JSON payload from stdout.
 ///
 /// The aligner prints exactly one JSON object as its last line on stdout
 /// (progress goes to stderr); any earlier diagnostics are ignored. The payload
-/// must carry an `error`, or aligned data (`surahs`/`segments`), or a batch
-/// summary (`total_files`).
+/// must carry an `error` or aligned data (`surahs`/`segments`).
 fn extract_json_payload(stdout_buffer: &str) -> Result<serde_json::Value, String> {
     for line in stdout_buffer.lines().rev() {
         let trimmed = line.trim();
@@ -933,7 +941,6 @@ fn extract_json_payload(stdout_buffer: &str) -> Result<serde_json::Value, String
             if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
                 if val.get("surahs").is_some()
                     || val.get("segments").is_some()
-                    || val.get("total_files").is_some()
                     || val.get("error").is_some()
                 {
                     return Ok(val);
@@ -953,7 +960,6 @@ fn extract_json_payload(stdout_buffer: &str) -> Result<serde_json::Value, String
 pub fn run_alignment(
     app_handle: AppHandle,
     audio_path: Option<String>,
-    dir_path: Option<String>,
     fast: bool,
     qiraat: Option<String>,
 ) -> Result<(), String> {
@@ -991,14 +997,8 @@ pub fn run_alignment(
 
     let mut cmd_args: Vec<String> = vec![script_py.to_string_lossy().to_string()];
 
-    if let Some(ref dir) = dir_path {
-        cmd_args.push("--dir".to_string());
-        cmd_args.push(dir.clone());
-    } else if let Some(ref audio) = audio_path {
-        cmd_args.push(audio.clone());
-    } else {
-        return Err("Either audio_path or dir_path must be provided.".to_string());
-    }
+    let audio_path = audio_path.ok_or("audio_path must be provided.")?;
+    cmd_args.push(audio_path.clone());
 
     // Be explicit; the script must not infer mode from its own defaults.
     cmd_args.push(if fast { "--fast".to_string() } else { "--no-fast".to_string() });
@@ -1046,18 +1046,14 @@ pub fn run_alignment(
     cmd.stderr(std::process::Stdio::piped());
     configure_command_no_window(&mut cmd);
 
-    let display_target = dir_path.as_deref()
-        .map(|d| format!("Directory: {}", PathBuf::from(d).file_name().unwrap_or_default().to_string_lossy()))
-        .or_else(|| audio_path.as_deref().map(|a| PathBuf::from(a).file_name().unwrap_or_default().to_string_lossy().to_string()))
-        .unwrap_or_default();
+    let display_target = PathBuf::from(&audio_path)
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_string();
 
     // Target forwarded to the frontend so it can resolve playback audio.
-    // `dir_path`/`audio_path` are guaranteed present by the checks above.
-    let target_path = match (dir_path.as_ref(), audio_path.as_ref()) {
-        (Some(dir), _) => dir.clone(),
-        (None, Some(audio)) => audio.clone(),
-        (None, None) => return Err("Either audio_path or dir_path must be provided.".to_string()),
-    };
+    let target_path = audio_path.clone();
 
     let _ = app_handle.emit(
         "align-event",
@@ -1077,7 +1073,7 @@ pub fn run_alignment(
             "data": {
                 "stage": "loading",
                 "progress": 4,
-                "message": "Starting Python alignment engineâ€¦",
+                "message": "Starting Python alignment engine…",
             },
         }),
     );

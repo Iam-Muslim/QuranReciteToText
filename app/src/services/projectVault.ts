@@ -28,7 +28,8 @@ const audioPersisted = new Set<string>();
 function available(): boolean {
   try {
     return typeof indexedDB !== 'undefined' && indexedDB !== null;
-  } catch {
+  } catch (error) {
+    console.warn('IndexedDB availability check failed:', error);
     return false;
   }
 }
@@ -71,7 +72,8 @@ export function safeProjectFileName(name: string): string {
     .trim()
     .replace(/^\.+|\.+$/g, '')
     .trim();
-  const base = stripped.replace(/\.qproj$/i, '').trim() || 'Recitation Project';
+  const base = stripped.replace(/\.qproj$/i, '').trim();
+  if (base.length === 0) throw new Error('Project name is required.');
   return `${base.slice(0, 80)}.qproj`;
 }
 
@@ -85,13 +87,19 @@ function worstStatus(surahs: SurahItem[]): string {
 }
 
 function buildSummary(project: AlignerProject, fileName: string, sizeBytes: number): ProjectSummary {
-  const surahs = project.surahs || [];
+  const surahs = project.surahs ?? [];
+  const rawName = typeof project.project_name === 'string' ? project.project_name.trim() : '';
+  // A legacy/imported project may lack a name or riwayah; it must still be
+  // listed and openable instead of breaking the whole vault listing.
+  const projectName = rawName || String(fileName || '').replace(/\.qproj$/i, '');
+  const riwayah = typeof project.settings?.riwayah === 'string' ? project.settings.riwayah : '';
+
   return {
     file_name: fileName,
-    project_name: project.project_name || fileName.replace(/\.qproj$/i, ''),
-    reciter: project.reciter || project.settings?.reciter_name || '',
-    riwayah: project.settings?.riwayah || 'Hafs',
-    status: (project as any).status || worstStatus(surahs),
+    project_name: projectName,
+    reciter: project.reciter ?? project.settings?.reciter_name ?? '',
+    riwayah,
+    status: worstStatus(surahs),
     surahs_count: surahs.length,
     surah_numbers: surahs.map(s => s.surah_number),
     primary_surah: surahs.length > 0
@@ -101,13 +109,16 @@ function buildSummary(project: AlignerProject, fileName: string, sizeBytes: numb
           surah_name_english: surahs[0].surah_name_english,
         }
       : null,
-    total_ayahs: surahs.reduce((n, s) => n + (s.ayahs?.length || 0), 0),
-    total_duration: surahs.reduce((n, s) => Math.max(n, s.audio_duration_seconds || 0), 0),
-    created_at: project.created_at || new Date().toISOString(),
+    total_ayahs: surahs.reduce((n, s) => n + (s.ayahs?.length ?? 0), 0),
+    total_duration: surahs.reduce(
+      (n, s) => n + (typeof s.audio_duration_seconds === 'number' ? s.audio_duration_seconds : 0),
+      0,
+    ),
+    created_at: project.created_at ?? new Date().toISOString(),
     updated_at: new Date().toISOString(),
     size_bytes: sizeBytes,
-    cloud_origin: !!project.settings?.cloud_origin,
-    cloud_repo: project.settings?.cloud_repo || '',
+    cloud_origin: Boolean(project.settings?.cloud_origin),
+    cloud_repo: project.settings?.cloud_repo ?? '',
   };
 }
 
@@ -139,10 +150,10 @@ export async function persistProjectAudio(file_name: string, surahs: SurahItem[]
       const sig = `${key}:${blob.size}`;
       if (audioPersisted.has(sig)) continue;
       const db = await openDb();
-      await asPromise(tx(db, AUDIO, 'readwrite').put({ key, blob, name: s.audio_file || 'audio', size: blob.size }));
+      await asPromise(tx(db, AUDIO, 'readwrite').put({ key, blob, name: s.audio_file ?? '', size: blob.size }));
       audioPersisted.add(sig);
-    } catch {
-      // quota / fetch failure — timings still persist
+    } catch (error) {
+      console.warn('Could not persist audio for', key, error);
     }
   }
 }
@@ -150,10 +161,22 @@ export async function persistProjectAudio(file_name: string, surahs: SurahItem[]
 export async function vaultList(): Promise<ProjectSummary[]> {
   const db = await openDb();
   const rows = await asPromise<any[]>(tx(db, PROJECTS, 'readonly').getAll());
-  return rows
-    .map(row => ({ row, size: (() => { try { return JSON.stringify(row.data).length; } catch { return 0; } })() }))
-    .map(({ row, size }) => buildSummary(row.data, row.file_name, size))
-    .sort((a, b) => (a.updated_at < b.updated_at ? 1 : -1));
+  const summaries: ProjectSummary[] = [];
+  for (const row of rows) {
+    if (!row?.data) continue;
+    try {
+      let size = 0;
+      try {
+        size = JSON.stringify(row.data).length;
+      } catch (error) {
+        console.warn('Could not measure project size:', error);
+      }
+      summaries.push(buildSummary(row.data, row.file_name, size));
+    } catch (error) {
+      console.warn(`Skipping unreadable vault project "${row.file_name}":`, error);
+    }
+  }
+  return summaries.sort((a, b) => (a.updated_at < b.updated_at ? 1 : -1));
 }
 
 export async function vaultLoad(file_name: string): Promise<{ project: AlignerProject; audio: Map<number, Blob> } | null> {
@@ -170,7 +193,9 @@ export async function vaultLoad(file_name: string): Promise<{ project: AlignerPr
       const num = parseInt(r.key.slice(prefix.length), 10);
       if (num > 0) audio.set(num, r.blob);
     }
-  } catch { /* audio optional */ }
+  } catch (error) {
+      console.warn('Could not read vault audio:', error);
+    }
   return { project: row.data as AlignerProject, audio };
 }
 
@@ -186,11 +211,33 @@ export async function vaultDelete(file_name: string): Promise<void> {
   }
 }
 
+/**
+ * Picks a free vault key. A key is only taken when a DIFFERENT project
+ * (different created_at) owns it, so an ongoing save keeps its own name while
+ * unrelated projects with identical names never clobber each other.
+ */
+export async function uniqueVaultFileName(preferred: string, createdAt?: string): Promise<string> {
+  const base = preferred.replace(/\.qproj$/i, '');
+  let candidate = preferred;
+  let n = 2;
+  for (;;) {
+    let existing: Awaited<ReturnType<typeof vaultLoad>> = null;
+    try {
+      existing = await vaultLoad(candidate);
+    } catch (error) {
+      console.warn('Could not read vault file name:', error);
+      return candidate;
+    }
+    if (!existing || (createdAt && existing.project.created_at === createdAt)) return candidate;
+    candidate = `${base} (${n++}).qproj`;
+  }
+}
+
 export async function vaultDuplicate(file_name: string): Promise<string | null> {
   const db = await openDb();
   const row = await asPromise<any>(tx(db, PROJECTS, 'readonly').get(file_name));
   if (!row?.data) return null;
-  const base = (row.file_name || 'project.qproj').replace(/\.qproj$/i, '');
+  const base = (row.file_name ?? file_name).replace(/\.qproj$/i, '');
   let target = `${base} Copy.qproj`;
   let n = 2;
   const existing = new Set(await asPromise<any[]>(tx(db, PROJECTS, 'readonly').getAllKeys()));
@@ -203,10 +250,6 @@ export async function vaultDuplicate(file_name: string): Promise<string | null> 
   return target;
 }
 
-export function clearAudioPersistenceCache(): void {
-  audioPersisted.clear();
-}
-
 /** Requests persistent storage from browser so mobile OS won't evict local projects. */
 export async function ensurePersistentStorage(): Promise<boolean> {
   if (typeof navigator !== 'undefined' && navigator.storage && navigator.storage.persist) {
@@ -216,7 +259,8 @@ export async function ensurePersistentStorage(): Promise<boolean> {
         return await navigator.storage.persist();
       }
       return true;
-    } catch {
+    } catch (error) {
+      console.warn('Persistent storage request failed:', error);
       return false;
     }
   }

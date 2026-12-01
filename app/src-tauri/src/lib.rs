@@ -36,7 +36,6 @@ async fn ensure_engine(app_handle: AppHandle) -> Result<engine_manager::EngineSt
 #[derive(Debug, Deserialize)]
 struct AlignRequest {
     audio_path: Option<String>,
-    dir_path: Option<String>,
     fast: Option<bool>,
     qiraat: Option<String>,
 }
@@ -51,7 +50,6 @@ async fn run_align(app_handle: AppHandle, request: AlignRequest) -> Result<(), S
         engine_manager::run_alignment(
             app_handle,
             request.audio_path,
-            request.dir_path,
             request.fast.unwrap_or(false),
             request.qiraat,
         )
@@ -86,52 +84,10 @@ fn list_projects(app_handle: AppHandle) -> Result<serde_json::Value, String> {
 
     for entry in fs::read_dir(&projects_dir).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
-        let mut path = entry.path();
+        let path = entry.path();
         if !path.is_file() {
             continue;
         }
-
-        // Auto-migrate extensionless legacy files (e.g. "qproj", "qproj (4)")
-        let is_qproj = path.extension().map(|e| e == "qproj").unwrap_or(false);
-        let is_part = path.extension().map(|e| e == "part").unwrap_or(false);
-        if !is_qproj && !is_part {
-            if let Ok(content) = fs::read_to_string(&path) {
-                if let Ok(mut data) = serde_json::from_str::<serde_json::Value>(&content) {
-                    if data.get("surahs").is_some() || data.get("app_version").is_some() || data.get("project_name").is_some() {
-                        let fname_stem = path.file_name().unwrap_or_default().to_string_lossy().to_string();
-                        let target_name = format!("{}.qproj", fname_stem);
-                        let target_path = projects_dir.join(&target_name);
-                        let final_path = if !target_path.exists() {
-                            let _ = fs::rename(&path, &target_path);
-                            target_path
-                        } else {
-                            path.clone()
-                        };
-
-                        if let Some(obj) = data.as_object_mut() {
-                            let clean_fname = final_path.file_name().unwrap_or_default().to_string_lossy().to_string();
-                            obj.insert("file_name".to_string(), serde_json::json!(clean_fname.clone()));
-                            obj.insert("_file".to_string(), serde_json::json!(clean_fname.clone()));
-                            obj.insert("_path".to_string(), serde_json::json!(final_path.to_string_lossy().to_string()));
-                            let cur_name = obj.get("project_name").and_then(|v| v.as_str()).unwrap_or("");
-                            if cur_name == "." || cur_name.is_empty() {
-                                // Try to extract meaningful name from first surah
-                                let derived_name = obj.get("surahs")
-                                    .and_then(|s| s.as_array())
-                                    .and_then(|arr| arr.first())
-                                    .and_then(|s0| s0.get("surah_name_arabic").or_else(|| s0.get("surah_name_english")))
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or(&fname_stem);
-                                obj.insert("project_name".to_string(), serde_json::json!(derived_name));
-                            }
-                        }
-                        let _ = fs::write(&final_path, serde_json::to_string_pretty(&data).unwrap_or_default());
-                        path = final_path;
-                    }
-                }
-            }
-        }
-
         if path.extension().map(|e| e == "qproj").unwrap_or(false) {
             if let Ok(content) = fs::read_to_string(&path) {
                 if let Ok(mut data) = serde_json::from_str::<serde_json::Value>(&content) {
@@ -139,8 +95,6 @@ fn list_projects(app_handle: AppHandle) -> Result<serde_json::Value, String> {
                     let mtime = fs::metadata(&path).and_then(|m| m.modified()).unwrap_or(std::time::SystemTime::UNIX_EPOCH);
                     if let Some(obj) = data.as_object_mut() {
                         obj.insert("file_name".to_string(), serde_json::json!(fname.clone()));
-                        obj.insert("_file".to_string(), serde_json::json!(fname.clone()));
-                        obj.insert("_path".to_string(), serde_json::json!(path.to_string_lossy().to_string()));
                         let pname = obj.get("project_name").and_then(|v| v.as_str()).unwrap_or("");
                         if pname == "." || pname.is_empty() {
                             let derived = obj.get("surahs")
@@ -189,9 +143,7 @@ fn load_project(app_handle: AppHandle, file: String) -> Result<serde_json::Value
     let mut data: serde_json::Value = serde_json::from_str(&content).map_err(|e| e.to_string())?;
     let fname = path.file_name().unwrap_or_default().to_string_lossy().to_string();
     if let Some(obj) = data.as_object_mut() {
-        obj.insert("file_name".to_string(), serde_json::json!(fname.clone()));
-        obj.insert("_file".to_string(), serde_json::json!(fname.clone()));
-        obj.insert("_path".to_string(), serde_json::json!(path.to_string_lossy().to_string()));
+        obj.insert("file_name".to_string(), serde_json::json!(fname));
     }
     Ok(data)
 }
@@ -215,8 +167,6 @@ fn save_project(app_handle: AppHandle, request: SaveProjectRequest) -> Result<()
     let mut data = request.data;
     if let Some(obj) = data.as_object_mut() {
         obj.insert("file_name".to_string(), serde_json::json!(safe_name.clone()));
-        obj.insert("_file".to_string(), serde_json::json!(safe_name.clone()));
-        obj.insert("_path".to_string(), serde_json::json!(dest.to_string_lossy().to_string()));
     }
 
     let json_str = serde_json::to_string_pretty(&data).map_err(|e| e.to_string())?;
@@ -250,8 +200,6 @@ fn create_project(app_handle: AppHandle, request: CreateProjectRequest) -> Resul
     let mut data = request.data;
     if let Some(obj) = data.as_object_mut() {
         obj.insert("file_name".to_string(), serde_json::json!(fname.clone()));
-        obj.insert("_file".to_string(), serde_json::json!(fname.clone()));
-        obj.insert("_path".to_string(), serde_json::json!(dest.to_string_lossy().to_string()));
         obj.insert("project_name".to_string(), serde_json::json!(clean_project_name));
     }
 
@@ -310,8 +258,6 @@ fn duplicate_project(app_handle: AppHandle, request: DuplicateProjectRequest) ->
         if let Ok(mut data) = serde_json::from_str::<serde_json::Value>(&content) {
             if let Some(obj) = data.as_object_mut() {
                 obj.insert("file_name".to_string(), serde_json::json!(dest_fname.clone()));
-                obj.insert("_file".to_string(), serde_json::json!(dest_fname.clone()));
-                obj.insert("_path".to_string(), serde_json::json!(dest.to_string_lossy().to_string()));
                 obj.insert("project_name".to_string(), serde_json::json!(dest_stem));
             }
             let json_str = serde_json::to_string_pretty(&data).map_err(|e| e.to_string())?;
@@ -344,32 +290,36 @@ fn scan_audio_dir(request: ScanDirRequest) -> Result<serde_json::Value, String> 
     let mut files: Vec<serde_json::Value> = Vec::new();
 
     fn walk(dir: &Path, extensions: &[&str], base: &Path, files: &mut Vec<serde_json::Value>) {
-        if let Ok(entries) = fs::read_dir(dir) {
-            let mut sorted: Vec<_> = entries.flatten().collect();
-            sorted.sort_by_key(|e| e.file_name());
-            for entry in sorted {
-                let path = entry.path();
-                if path.is_dir() {
-                    walk(&path, extensions, base, files);
-                } else if path.is_file() {
-                    let ext = path.extension()
-                        .map(|e| format!(".{}", e.to_string_lossy().to_lowercase()))
-                        .unwrap_or_default();
-                    if extensions.contains(&ext.as_str()) {
-                        let rel = path.strip_prefix(base)
-                            .map(|r| r.to_string_lossy().replace('\\', "/"))
-                            .unwrap_or_default();
-                        let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                        files.push(serde_json::json!({
-                            "name": path.file_name().unwrap_or_default().to_string_lossy(),
-                            "rel_path": rel,
-                            "path": path.to_string_lossy().replace('\\', "/"),
-                            "size": size,
-                            "size_bytes": size,
-                        }));
-                    }
-                }
+        let Ok(entries) = fs::read_dir(dir) else { return };
+        let mut sorted: Vec<_> = entries.flatten().collect();
+        sorted.sort_by_key(|entry| entry.file_name());
+
+        for entry in sorted {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, extensions, base, files);
+                continue;
             }
+            if !path.is_file() {
+                continue;
+            }
+
+            let Some(extension) = path.extension() else { continue };
+            let extension = format!(".{}", extension.to_string_lossy().to_lowercase());
+            if !extensions.contains(&extension.as_str()) {
+                continue;
+            }
+
+            let Some(name) = path.file_name() else { continue };
+            let Ok(relative) = path.strip_prefix(base) else { continue };
+            let Ok(metadata) = fs::metadata(&path) else { continue };
+
+            files.push(serde_json::json!({
+                "name": name.to_string_lossy(),
+                "rel_path": relative.to_string_lossy().replace('\\', "/"),
+                "path": path.to_string_lossy().replace('\\', "/"),
+                "size": metadata.len(),
+            }));
         }
     }
 
@@ -378,7 +328,6 @@ fn scan_audio_dir(request: ScanDirRequest) -> Result<serde_json::Value, String> 
     Ok(serde_json::json!({
         "directory": p.to_string_lossy().replace('\\', "/"),
         "total_files": files.len(),
-        "files": files,
         "audio_files": files,
     }))
 }
@@ -438,6 +387,21 @@ fn reveal_in_explorer(app_handle: AppHandle, request: RevealRequest) -> Result<(
             .spawn();
     }
     Ok(())
+}
+
+#[derive(Debug, Deserialize)]
+struct ReadTextFileRequest {
+    path: String,
+}
+
+/// Reads a user-selected UTF-8 text file (timings JSON) from an explicit path.
+#[tauri::command]
+fn read_text_file(request: ReadTextFileRequest) -> Result<String, String> {
+    let path = PathBuf::from(&request.path);
+    if !path.is_file() {
+        return Err(format!("File not found: {}", request.path));
+    }
+    fs::read_to_string(&path).map_err(|e| format!("Failed to read file: {}", e))
 }
 
 #[derive(Debug, Deserialize)]
@@ -547,13 +511,11 @@ pub fn run() {
             scan_audio_dir,
             waveform::get_audio_waveform,
             waveform::get_duration,
-            waveform::cut_audio,
-            waveform::diagnose_media_binaries,
             waveform::audio_timestamp_stretch_ms,
             waveform::normalize_audio_timestamps,
             // System
             reveal_in_explorer,
-            waveform::open_explorer_with_file_selected,
+            read_text_file,
             save_file_to_path,
         ])
         .build(tauri::generate_context!())

@@ -779,11 +779,8 @@
   }
 
   .status-tabs {
-    overflow-x: auto;
-    scrollbar-width: none;
-  }
-  .status-tabs::-webkit-scrollbar {
-    display: none;
+    flex-wrap: wrap;
+    overflow: visible;
   }
 
   .hub-hero-banner {
@@ -830,19 +827,26 @@
   .toolbar-right {
     width: 100%;
     justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .status-tabs {
+    width: 100%;
+    justify-content: space-between;
   }
 
   .search-wrap {
-    flex: 1;
+    flex: 1 1 100%;
+    width: 100%;
     min-width: 0;
   }
 
-  .search-input {
-    width: 100%;
-  }
-
+  .search-input,
   .search-input:focus {
     width: 100%;
+    min-width: 0;
+    box-sizing: border-box;
   }
 
   .create-tile {

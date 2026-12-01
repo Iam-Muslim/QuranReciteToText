@@ -173,7 +173,7 @@ defineEmits<{
 }>();
 
 /* ---- Light/dark theme toggle ---- */
-const theme = ref<string>(localStorage.getItem('quran_theme') || 'dark');
+const theme = ref<string>(localStorage.getItem('quran_theme') ?? 'dark');
 
 function applyTheme() {
   document.documentElement.dataset.theme = theme.value;
@@ -182,7 +182,7 @@ function applyTheme() {
 
 function setTheme(mode: string) {
   theme.value = mode;
-  try { localStorage.setItem('quran_theme', mode); } catch {}
+  try { localStorage.setItem('quran_theme', mode); } catch (error) { console.warn('Could not save theme:', error); }
   applyTheme();
 }
 
@@ -223,7 +223,7 @@ async function minimizeWindow() {
     const win = getCurrentWindow();
     await win.minimize();
   } catch (e) {
-    console.debug('Window minimize error', e);
+    console.warn('Window minimize error:', e);
   }
 }
 
@@ -239,7 +239,7 @@ async function toggleMaximizeWindow() {
       isMaximized.value = true;
     }
   } catch (e) {
-    console.debug('Window maximize error', e);
+    console.warn('Window maximize error:', e);
   }
 }
 
@@ -252,7 +252,7 @@ async function closeWindow() {
     }
     await win.close();
   } catch (e) {
-    console.debug('Window close error', e);
+    console.warn('Window close error:', e);
     requestClose();
   }
 }
@@ -263,7 +263,7 @@ function requestClose() {
     try {
       window.close();
     } catch (e) {
-      console.debug('Window close error', e);
+      console.warn('Window close error:', e);
     }
     return;
   }
@@ -633,8 +633,16 @@ function requestClose() {
     padding: 0 10px;
   }
 
-  /* Undo/redo and save button text hide on phones to keep top bar uncluttered */
-  .nav-btn-group,
+  /* Phones: icon-only history and save keep the bar compact but complete */
+  .nav-btn-group {
+    display: inline-flex;
+    padding: 1px;
+    gap: 1px;
+  }
+  .nav-tool-btn {
+    padding: 4px 6px;
+  }
+  .nav-btn-label,
   .save-btn-text {
     display: none;
   }
@@ -648,6 +656,19 @@ function requestClose() {
 
   .update-nav-btn {
     padding: 3px 5px;
+  }
+}
+
+@media (max-width: 420px) {
+  .brand-btn {
+    display: none;
+  }
+  .nav-left,
+  .right-actions {
+    gap: 4px;
+  }
+  .tab-btn {
+    padding: 0 7px;
   }
 }
 </style>

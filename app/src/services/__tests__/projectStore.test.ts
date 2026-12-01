@@ -45,8 +45,8 @@ describe('ProjectStore and AutosaveService verification', () => {
 
     const autosave = new AutosaveService({
       debounceMs: 50,
+      intervalMs: 0,
       saveFn: saveMock,
-      canSavePredicate: () => true,
     });
 
     expect(autosave.isDirty.value).toBe(false);

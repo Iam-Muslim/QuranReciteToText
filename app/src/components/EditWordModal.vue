@@ -122,27 +122,25 @@ const isLoading = ref(false);
 const isValid = ref(true);
 const errorMessage = ref('');
 
-const maxAyahsForSurah = computed(() => {
-  const count = Quran.getVerseCount(surahNum.value);
-  return count > 0 ? count : 286;
-});
+const maxAyahsForSurah = computed(() => Quran.getVerseCount(surahNum.value));
 
 let debounceTimer: ReturnType<typeof setTimeout> | null = null;
 
 function open(word: AlignedWord) {
   targetWord.value = word;
   
-  const parts = word.location.split(':');
-  surahNum.value = parseInt(parts[0] || '1', 10);
-  ayahNum.value = parseInt(parts[1] || '1', 10);
-  wordNum.value = parseInt(parts[2] || '1', 10);
+  const parts = word.location.split(':').map((part) => Number(part));
+  const hasValidLocation = parts.length === 3 && parts.every((part) => Number.isInteger(part) && part > 0);
+  surahNum.value = hasValidLocation ? parts[0] : 0;
+  ayahNum.value = hasValidLocation ? parts[1] : 0;
+  wordNum.value = hasValidLocation ? parts[2] : 0;
   rawLocationInput.value = word.location;
-  
+
   previewWord.value = word.word;
   ayahTextSnippet.value = '';
   surahName.value = '';
-  errorMessage.value = '';
-  isValid.value = true;
+  errorMessage.value = hasValidLocation ? '' : `Invalid word location: ${word.location}`;
+  isValid.value = hasValidLocation;
   visible.value = true;
 
   fetchQuranWord();
@@ -200,6 +198,14 @@ function scheduleFetch() {
 }
 
 async function fetchQuranWord() {
+  if (!Number.isInteger(surahNum.value) || surahNum.value < 1 || surahNum.value > 114
+    || !Number.isInteger(ayahNum.value) || ayahNum.value < 1
+    || !Number.isInteger(wordNum.value) || wordNum.value < 1) {
+    isValid.value = false;
+    errorMessage.value = 'Surah, ayah, and word must all be positive integers.';
+    return;
+  }
+
   const loc = `${surahNum.value}:${ayahNum.value}:${wordNum.value}`;
   isLoading.value = true;
   errorMessage.value = '';
@@ -233,11 +239,14 @@ async function fetchQuranWord() {
       isLoading.value = false;
       return;
     }
-  } catch (err: any) {
-    console.warn('Local Quran lookup failed, falling back to engine:', err);
+  } catch (error) {
+    console.error('Local Quran lookup failed:', error);
+    if (!existingWord) {
+      isValid.value = false;
+      errorMessage.value = error instanceof Error ? error.message : String(error);
+    }
   }
 
-  // No HTTP fallback needed — local Quran data is complete
   if (!isValid.value && !existingWord) {
     isValid.value = false;
     errorMessage.value = errorMessage.value || 'Invalid Quranic Location';

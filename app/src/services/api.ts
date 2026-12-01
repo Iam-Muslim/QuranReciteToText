@@ -1,5 +1,5 @@
 /**
- * Direct Tauri IPC Bridge for Quran Recite Studio.
+ * Direct Tauri IPC Bridge for Quran Recite2Text.
  *
  * All commands are executed directly through native Rust IPC without HTTP or port bindings.
  */
@@ -24,11 +24,23 @@ async function getInvoke() {
   return invoke;
 }
 
+function requireFilePath(path: string): string {
+  const trimmed = path.trim();
+  if (trimmed.length === 0) throw new Error('A file path is required.');
+  return trimmed;
+}
+
+function requireNumber(value: unknown, field: string): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    throw new Error(`Native command returned an invalid ${field}.`);
+  }
+  return value;
+}
+
 // ── Alignment ─────────────────────────────────────────────────────────────────
 
 interface AlignRequest {
   audio_path?: string;
-  dir_path?: string;
   fast?: boolean;
   qiraat?: string;
 }
@@ -75,11 +87,15 @@ export async function saveProject(file: string, data: any): Promise<void> {
 
 export async function createProject(name: string, data: any): Promise<{ file: string; path: string }> {
   const invoke = await getInvoke();
-  const res: any = await invoke('create_project', { request: { name, data } });
-  return {
-    file: res.file || res.file_name || `${name}.qproj`,
-    path: res.path || '',
-  };
+  const result: unknown = await invoke('create_project', { request: { name, data } });
+  if (typeof result !== 'object' || result === null) {
+    throw new Error('create_project returned an invalid response.');
+  }
+  const response = result as Record<string, unknown>;
+  if (typeof response.file !== 'string' || typeof response.path !== 'string') {
+    throw new Error('create_project must return both file and path.');
+  }
+  return { file: response.file, path: response.path };
 }
 
 export async function deleteProject(file: string): Promise<void> {
@@ -97,6 +113,11 @@ export async function saveFileToPath(path: string, content: string): Promise<voi
   await invoke('save_file_to_path', { request: { path, content } });
 }
 
+export async function readTextFile(path: string): Promise<string> {
+  const invoke = await getInvoke();
+  return invoke('read_text_file', { request: { path } });
+}
+
 // ── Audio / Media ─────────────────────────────────────────────────────────────
 
 export async function scanAudioDir(dir_path: string): Promise<any> {
@@ -109,14 +130,12 @@ export async function scanAudioDir(dir_path: string): Promise<any> {
  * Extracts 100 normalized peaks/sec downsampled at 4kHz in ~20ms with 0MB WebAudio RAM.
  */
 export async function getAudioWaveform(filePath: string): Promise<number[]> {
-  if (!isTauriEnvironment() || !filePath) return [];
-  try {
-    const invoke = await getInvoke();
-    return await invoke('get_audio_waveform', { filePath });
-  } catch (err) {
-    console.debug('get_audio_waveform fallback:', err);
-    return [];
+  const invoke = await getInvoke();
+  const peaks: unknown = await invoke('get_audio_waveform', { filePath: requireFilePath(filePath) });
+  if (!Array.isArray(peaks) || peaks.some(peak => typeof peak !== 'number' || !Number.isFinite(peak))) {
+    throw new Error('get_audio_waveform returned invalid peaks.');
   }
+  return peaks as number[];
 }
 
 /**
@@ -124,14 +143,9 @@ export async function getAudioWaveform(filePath: string): Promise<number[]> {
  * Returns stretch in milliseconds. Stretch > 500ms indicates MP3/M4A PTS drift.
  */
 export async function audioTimestampStretchMs(filePath: string): Promise<number> {
-  if (!isTauriEnvironment() || !filePath) return 0;
-  try {
-    const invoke = await getInvoke();
-    return await invoke('audio_timestamp_stretch_ms', { filePath });
-  } catch (err) {
-    console.debug('audioTimestampStretchMs error:', err);
-    return 0;
-  }
+  const invoke = await getInvoke();
+  const result: unknown = await invoke('audio_timestamp_stretch_ms', { filePath: requireFilePath(filePath) });
+  return requireNumber(result, 'audio_timestamp_stretch_ms');
 }
 
 /**
@@ -139,85 +153,52 @@ export async function audioTimestampStretchMs(filePath: string): Promise<number>
  * Fixes cumulative subtitle / word timing drift on long recitations.
  */
 export async function normalizeAudioTimestamps(filePath: string): Promise<void> {
-  if (!isTauriEnvironment() || !filePath) return;
   const invoke = await getInvoke();
-  await invoke('normalize_audio_timestamps', { filePath });
+  await invoke('normalize_audio_timestamps', { filePath: requireFilePath(filePath) });
 }
 
 /**
  * Returns exact duration of audio/video file in milliseconds via ffprobe (matches QuranCaption commands::media::get_duration).
  */
 export async function getDuration(filePath: string): Promise<number> {
-  if (!isTauriEnvironment() || !filePath) return -1;
-  try {
-    const invoke = await getInvoke();
-    return await invoke('get_duration', { filePath });
-  } catch (err) {
-    console.warn('getDuration IPC failed:', err);
-    return -1;
-  }
-}
-
-/**
- * Fast lossless audio cut via FFmpeg stream copy (matches QuranCaption commands::media::cut_audio).
- */
-export async function cutAudio(  sourcePath: string,
-  startMs: number,
-  endMs: number,
-  outputPath: string
-): Promise<void> {
   const invoke = await getInvoke();
-  await invoke('cut_audio', {
-    sourcePath,
-    startMs: Math.round(startMs),
-    endMs: Math.round(endMs),
-    outputPath,
-  });
+  const result: unknown = await invoke('get_duration', { filePath: requireFilePath(filePath) });
+  const duration = requireNumber(result, 'get_duration');
+  if (duration <= 0) throw new Error(`Invalid audio duration: ${duration}ms.`);
+  return duration;
 }
 
-export interface BinaryDiagnosticResult {
-  name: string;
-  resolvedPath?: string | null;
-  available: boolean;
-  versionOutput?: string | null;
-  error?: string | null;
-}
-
-/**
- * Checks system health of media binaries (FFmpeg & FFprobe).
- */
-export async function diagnoseMediaBinaries(): Promise<BinaryDiagnosticResult[]> {
-  if (!isTauriEnvironment()) return [];
-  try {
-    const invoke = await getInvoke();
-    return await invoke('diagnose_media_binaries');
-  } catch (err) {
-    console.warn('diagnoseMediaBinaries IPC failed:', err);
-    return [];
-  }
-}
 
 /**
  * Picks the best playable audio source for a surah-like record.
- * - Session URLs (blob:/data:/https:) win — they already resolve this session.
- * - Real filesystem paths go through the native asset protocol.
- * - A bare "name.ext" is NOT a filesystem path (browser-imported sessions)
- *   and must not shadow a working URL.
+ * - Session URLs (blob:/data:/https:/asset:) win — they already resolve.
+ * - Real filesystem paths go through the native asset protocol (desktop only).
+ * - A bare "name.ext" is NOT a filesystem path (browser-imported sessions).
+ *
+ * Never throws: a project whose audio moved, or a desktop path opened in the
+ * browser, must still open with its timings. Callers treat '' as "no audio".
  */
 export function resolveAudioSourceUrl(source: {
   audio_file?: string | null;
   audio_url?: string | null;
 }): string {
-  const fileRef = source.audio_file || '';
-  const urlRef = source.audio_url || '';
-  const sessionUrl = /^(blob|data|https?):/.test(urlRef) ? urlRef : '';
-  const isRealPath = !!(fileRef && /[\\/:]/.test(fileRef));
-  return (
-    sessionUrl
-    || (isRealPath ? getAudioStreamUrl(fileRef) : '')
-    || (urlRef ? getAudioStreamUrl(urlRef) : '')
-    || ''
-  );
+  const audioUrl = source.audio_url?.trim() ?? '';
+  if (audioUrl.length > 0) {
+    if (/^(blob|data|https?|asset):/.test(audioUrl)) return audioUrl;
+    console.warn(`Ignoring unsupported audio URL: ${audioUrl}`);
+    return '';
+  }
+
+  const audioFile = source.audio_file?.trim() ?? '';
+  if (audioFile.length === 0) return '';
+  if (!/[\\/:]/.test(audioFile)) return '';
+  try {
+    return getAudioStreamUrl(audioFile);
+  } catch (error) {
+    // Desktop path opened in the web build — timings-only until audio is attached.
+    console.warn(error instanceof Error ? error.message : String(error));
+    return '';
+  }
 }
 
 /**
@@ -225,46 +206,13 @@ export function resolveAudioSourceUrl(source: {
  * Conforms 1:1 to QuranCaption asset protocol standards.
  */
 export function getAudioStreamUrl(filePath: string): string {
-  if (!filePath) return '';
-
-  // Already a valid asset.localhost, HTTPS, blob, or data URL?
-  if (
-    filePath.startsWith('http://asset.localhost') ||
-    filePath.startsWith('https://') ||
-    filePath.startsWith('blob:') ||
-    filePath.startsWith('data:')
-  ) {
-    return filePath;
+  const source = filePath.trim();
+  if (source.length === 0) return '';
+  if (/^(https?|blob|data|asset):/.test(source)) return source;
+  if (!isTauriEnvironment()) {
+    throw new Error(`Cannot resolve local audio path "${source}" outside the desktop application.`);
   }
-  if (filePath.startsWith('http://') && !filePath.includes('localhost')) {
-    return filePath;
-  }
-
-  // Strip broken / legacy "asset://localhost/" or "asset://" prefix
-  let rawPath = filePath;
-  if (rawPath.startsWith('asset://localhost/')) {
-    rawPath = decodeURIComponent(rawPath.replace('asset://localhost/', ''));
-  } else if (rawPath.startsWith('asset://')) {
-    rawPath = decodeURIComponent(rawPath.replace('asset://', ''));
-  }
-
-  // In Tauri Desktop: convert via official @tauri-apps/api/core convertFileSrc
-  if (isTauriEnvironment()) {
-    try {
-      return convertFileSrc(rawPath);
-    } catch (err) {
-      console.warn('convertFileSrc direct invocation error, trying fallback:', err);
-      const w = window as any;
-      if (w.__TAURI_INTERNALS__?.convertFileSrc) {
-        return w.__TAURI_INTERNALS__.convertFileSrc(rawPath, 'asset');
-      }
-      if (w.__TAURI__?.core?.convertFileSrc) {
-        return w.__TAURI__.core.convertFileSrc(rawPath, 'asset');
-      }
-    }
-  }
-
-  return rawPath;
+  return convertFileSrc(source);
 }
 
 // ── System ────────────────────────────────────────────────────────────────────
@@ -274,22 +222,3 @@ export async function revealInExplorer(path: string): Promise<void> {
   await invoke('reveal_in_explorer', { request: { path } });
 }
 
-/**
- * Opens native file explorer highlighting the file (matches QuranCaption open_explorer_with_file_selected).
- */
-export async function openExplorerWithFileSelected(filePath: string): Promise<void> {
-  const invoke = await getInvoke();
-  await invoke('open_explorer_with_file_selected', { filePath });
-}
-
-// ── Compatibility Shims ───────────────────────────────────────────────────────
-
-/** @deprecated No-op compatibility shim. */
-export async function initApiRouting(): Promise<string> {
-  return '';
-}
-
-/** @deprecated Compatibility shim. */
-export function getApiBaseUrl(): string {
-  return '';
-}

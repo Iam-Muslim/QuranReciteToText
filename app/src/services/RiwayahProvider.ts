@@ -179,7 +179,9 @@ export function isNonHafsRiwayah(value: unknown): value is NonHafsRiwayah {
 }
 
 export function normalizeRiwayahKey(value: string | undefined): Riwayah {
-  if (!value) return 'Hafs';
+  if (!value || value.trim().length === 0) {
+    throw new Error('A riwayah must be selected before aligning.');
+  }
   const v = value.toLowerCase().trim();
   if (v.includes('warsh') || v.includes('ورش')) return 'Warsh';
   if (v.includes('qalun') || v.includes('qaloon') || v.includes('قالون')) return 'Qaloon';
@@ -188,7 +190,8 @@ export function normalizeRiwayahKey(value: string | undefined): Riwayah {
   if (v.includes('shu') || v.includes('shouba') || v.includes('شعبة')) return 'Shouba';
   if (v.includes('bazzi') || v.includes('بزي')) return 'Bazzi';
   if (v.includes('qumbul') || v.includes('قنبل')) return 'Qumbul';
-  return 'Hafs';
+  if (v.includes('hafs') || v.includes('حفص')) return 'Hafs';
+  throw new Error(`Unsupported riwayah: ${value}`);
 }
 
 export class RiwayahProvider {

@@ -10,7 +10,8 @@ export interface AlignedWord {
   ref?: string;
   start: number;
   end: number;
-  score: number;
+  /** Acoustic confidence (0-1). Absent when the source data carries no score. */
+  score?: number;
   is_edited?: boolean;
   is_phantom?: boolean;
   is_verified?: boolean;
@@ -103,28 +104,6 @@ export interface CloudReciterProject {
   updated_at?: string;
 }
 
-export interface CloudProjectItem {
-  id: string;
-  project_name: string;
-  reciter: string;
-  reciter_english?: string;
-  riwayah: string;
-  surah_number?: number;
-  surah_name_arabic?: string;
-  surah_name_english?: string;
-  duration_seconds?: number;
-  total_ayahs?: number;
-  status?: SurahStatus;
-  folder?: string;
-  audio_format?: string;
-  available_surahs?: number[];
-  project_url?: string;
-  audio_url?: string;
-  waveform_url?: string;
-  description?: string;
-  size_bytes?: number;
-}
-
 export interface ProjectSettings {
   snapping_tolerance_ms: number;
   confidence_warning_threshold: number;
@@ -192,7 +171,7 @@ export interface ConfidenceIssue {
   location: string;
   word: string;
   timestamp: number;
-  score: number;
+  score?: number;
   type: IssueType;
   message: string;
   severity: IssueSeverity;
@@ -210,13 +189,32 @@ export interface HistoryAction {
   redo: () => void;
 }
 
+/** Structured `STATUS:` progress payload emitted by the Python aligner. */
 export interface AlignmentProgressEvent {
-  stage: 'idle' | 'loading' | 'vad' | 'transcribing' | 'recovering' | 'aligning' | 'matching' | 'completed' | 'error';
+  step?: string;
+  stage?: string;
+  message?: string;
+  progress?: number;
   percent?: number;
-  elapsed?: number;
   speed_x?: number;
+  elapsed?: number;
+  real_time_factor?: number;
+}
+
+/** Payload of the `align-prep` event emitted while pre-processing audio. */
+export interface AlignPrepEvent {
+  stage: 'normalize';
+  percent?: number;
   message?: string;
 }
+
+/** Payloads streamed over the `align-event` Tauri channel. */
+export type AlignEvent =
+  | { type: 'start'; audio?: string }
+  | { type: 'progress'; data: AlignmentProgressEvent }
+  | { type: 'stderr'; text: string }
+  | { type: 'complete'; code: number; audio_path: string; result: unknown }
+  | { type: 'error'; code?: number; message: string };
 
 export type StudioViewMode = 'mushaf_page' | 'ayah_studio' | 'phoneme_inspector';
 export type StudioLoopMode = 'none' | 'ayah' | 'word';

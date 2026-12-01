@@ -209,38 +209,44 @@ export async function getQuranWordByLocation(
   ayahParam?: number,
   wordParam?: number
 ): Promise<QuranWordLookupResult> {
-  let surah = 1;
-  let ayah = 1;
-  let wordIdx = 1;
+  let surah: number;
+  let ayah: number;
+  let wordIdx: number;
 
   if (typeof locationOrSurah === 'string') {
     const parts = locationOrSurah.trim().split(':');
-    if (parts.length === 3) {
-      surah = parseInt(parts[0], 10);
-      ayah = parseInt(parts[1], 10);
-      wordIdx = parseInt(parts[2], 10);
-    } else {
+    if (parts.length !== 3) {
       return {
         success: false,
         location: locationOrSurah,
         error: "Invalid location format. Expected 'surah:ayah:word' (e.g. 85:1:1)",
       };
     }
+    surah = Number(parts[0]);
+    ayah = Number(parts[1]);
+    wordIdx = Number(parts[2]);
   } else {
+    if (typeof ayahParam !== 'number' || typeof wordParam !== 'number') {
+      return {
+        success: false,
+        location: String(locationOrSurah),
+        error: 'Ayah and word index are required when a surah number is passed.',
+      };
+    }
     surah = locationOrSurah;
-    ayah = ayahParam || 1;
-    wordIdx = wordParam || 1;
+    ayah = ayahParam;
+    wordIdx = wordParam;
   }
 
   const locKey = `${surah}:${ayah}:${wordIdx}`;
 
-  if (surah < 1 || surah > 114) {
+  if (!Number.isInteger(surah) || surah < 1 || surah > 114) {
     return { success: false, location: locKey, error: `Invalid surah number ${surah}. Must be 1-114.` };
   }
-  if (ayah < 1) {
+  if (!Number.isInteger(ayah) || ayah < 1) {
     return { success: false, location: locKey, error: `Invalid ayah number ${ayah}. Must be >= 1.` };
   }
-  if (wordIdx < 1) {
+  if (!Number.isInteger(wordIdx) || wordIdx < 1) {
     return { success: false, location: locKey, error: `Invalid word index ${wordIdx}. Must be >= 1.` };
   }
 
@@ -280,11 +286,11 @@ export async function getQuranWordByLocation(
       ayah,
       word_index: wordIdx,
     };
-  } catch (err: any) {
+  } catch (err) {
     return {
       success: false,
       location: locKey,
-      error: err?.message || 'Failed to load Quranic data',
+      error: err instanceof Error ? err.message : String(err),
     };
   }
 }

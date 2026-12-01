@@ -5,6 +5,7 @@
  */
 
 import { ref } from 'vue';
+import packageJson from '../../package.json';
 
 export interface UpdateInfo {
   hasUpdate: boolean;
@@ -19,7 +20,7 @@ export type UpdateState = 'idle' | 'checking' | 'available' | 'downloading' | 'i
 
 const REPO_OWNER = 'Iam-Muslim';
 const REPO_NAME = 'QuranReciteToText';
-const APP_VERSION = '1.0.0';
+const APP_VERSION = typeof packageJson.version === 'string' ? packageJson.version : '';
 
 class VersionService {
   public currentVersion = ref(APP_VERSION);
@@ -58,8 +59,8 @@ class VersionService {
           return ver;
         }
       }
-    } catch (e) {
-      console.debug('Tauri app version check fallback:', e);
+    } catch (error) {
+      console.warn('Tauri app version check failed:', error);
     }
     return this.currentVersion.value;
   }
@@ -68,19 +69,14 @@ class VersionService {
    * Normalizes version strings ("v1.2.3" -> "1.2.3").
    */
   private normalizeVersion(v: string): string {
-    if (!v) return '0.0.0';
-    const s = v
+    const parts = v
       .trim()
       .replace(/^v/i, '')
-      .replace(/^qc[-_]?/i, '');
-    const parts = s
-      .split(/[^0-9]+/)
-      .filter(Boolean)
-      .map((p) => p.replace(/^0+(?=\d)|^$/, (m) => m));
-    if (parts.length >= 3) return parts.slice(0, 3).join('.');
-    if (parts.length === 2) return ['0', parts[0], parts[1]].join('.');
-    if (parts.length === 1) return ['0', '0', parts[0]].join('.');
-    return '0.0.0';
+      .split('.')
+      .map(part => Number.parseInt(part, 10))
+      .filter(Number.isFinite);
+    while (parts.length < 3) parts.push(0);
+    return parts.slice(0, 3).join('.');
   }
 
   /**
@@ -128,7 +124,7 @@ class VersionService {
         }
       }
     } catch (err) {
-      console.debug('Tauri native updater check skipped:', err);
+      console.warn('Tauri native updater check skipped:', err);
     }
 
     // 2. Direct GitHub Releases API check (exact QuranCaption approach)
@@ -141,19 +137,19 @@ class VersionService {
         const releasesPayload: any = await res.json();
         if (Array.isArray(releasesPayload) && releasesPayload.length > 0) {
           const releases = releasesPayload.filter((r: any) => !r.prerelease && !r.draft);
-          const newer = releases.filter((r: any) => {
-            const tag = r.tag_name || '';
-            return this.compareSemver(tag, this.currentVersion.value) === 1;
-          }).sort((a: any, b: any) => this.compareSemver(b.tag_name || '0.0.0', a.tag_name || '0.0.0'));
+          const taggedReleases = releases.filter((r: any) => typeof r.tag_name === 'string' && r.tag_name.length > 0);
+          const newer = taggedReleases.filter((r: any) =>
+            this.compareSemver(r.tag_name, this.currentVersion.value) === 1
+          ).sort((a: any, b: any) => this.compareSemver(b.tag_name, a.tag_name));
 
           if (newer.length > 0) {
             const latestRelease = newer[0];
-            const tag = (latestRelease.tag_name || '').trim();
+            const tag = latestRelease.tag_name.trim();
             this.hasUpdate.value = true;
             this.latestVersion.value = tag.replace(/^v/i, '');
-            this.changelog.value = latestRelease.body || 'New improvements and bug fixes.';
-            this.downloadUrl.value = latestRelease.html_url || `https://github.com/${REPO_OWNER}/${REPO_NAME}/releases`;
-            this.releaseDate.value = latestRelease.published_at || '';
+            this.changelog.value = typeof latestRelease.body === 'string' ? latestRelease.body : '';
+            this.downloadUrl.value = typeof latestRelease.html_url === 'string' ? latestRelease.html_url : '';
+            this.releaseDate.value = typeof latestRelease.published_at === 'string' ? latestRelease.published_at : '';
             this.updateState.value = 'available';
 
             return {
@@ -167,8 +163,8 @@ class VersionService {
           }
         }
       }
-    } catch (err: any) {
-      console.warn('GitHub releases poll failed:', err);
+    } catch (error) {
+      console.warn('GitHub releases poll failed:', error);
     }
 
     this.hasUpdate.value = false;
@@ -219,22 +215,26 @@ class VersionService {
           try {
             const { relaunch } = await import('@tauri-apps/plugin-process' as any);
             await relaunch();
-          } catch {
+          } catch (error) {
+            console.warn('Relaunch failed, reloading page:', error);
             window.location.reload();
           }
         }, 1200);
         return;
-      } catch (err: any) {
+      } catch (err) {
         console.error('Tauri download and install error:', err);
         this.updateState.value = 'error';
-        this.updateError.value = err?.message || 'Failed to download update.';
+        this.updateError.value = err instanceof Error ? err.message : String(err);
         return;
       }
     }
 
-    // Fallback: open GitHub Release URL in browser
-    const url = this.downloadUrl.value || `https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/latest`;
-    window.open(url, '_blank');
+    if (!this.downloadUrl.value) {
+      this.updateState.value = 'error';
+      this.updateError.value = 'No download URL is available for this update.';
+      return;
+    }
+    window.open(this.downloadUrl.value, '_blank');
   }
 }
 

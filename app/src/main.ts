@@ -1,25 +1,16 @@
 import { createApp } from 'vue'
 import './style.css'
 import App from './App.vue'
-import { initApiRouting, getApiBaseUrl } from './services/api'
 import { ensurePersistentStorage } from './services/projectVault'
 
 /**
- * Enterprise Application Bootstrap
- * 
- * 1. Initializes dynamic engine port allocation (Tauri production & dev environments).
- * 2. Installs global error handlers to prevent unhandled UI crashes.
- * 3. Mounts the root App component to the DOM.
+ * Application Bootstrap
+ *
+ * 1. Installs global error handlers to prevent unhandled UI crashes.
+ * 2. Mounts the root App component to the DOM.
+ * 3. Registers the offline service worker in browser (PWA) mode.
  */
-async function bootstrap() {
-  try {
-    // Dynamically discover and bind backend engine port
-    await initApiRouting()
-    console.info(`[QuranReciteToText] API routing initialized at: ${getApiBaseUrl()}`)
-  } catch (err) {
-    console.warn('[QuranReciteToText] Running in fallback/dev mode:', err)
-  }
-
+function bootstrap() {
   const app = createApp(App)
 
   // Global Vue runtime error handler
@@ -39,7 +30,7 @@ async function bootstrap() {
   if (typeof window !== 'undefined' && 'serviceWorker' in navigator && !((window as any).__TAURI__ || (window as any).__TAURI_INTERNALS__)) {
     window.addEventListener('load', () => {
       navigator.serviceWorker.register('/sw.js').catch((err) => {
-        console.debug('[QuranReciteToText] Service worker registration bypassed:', err)
+        console.warn('[QuranReciteToText] Service worker registration bypassed:', err)
       })
     })
     void ensurePersistentStorage()

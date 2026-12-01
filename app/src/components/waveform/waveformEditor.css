@@ -13,6 +13,7 @@
    Fixed directly below the multi-track canvas, zero floating, zero dead gap
    ============================================================ */
 .timeline-control-bar {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -434,6 +435,20 @@ html[data-theme='light'] .badge-issue.critical {
 .empty-audio-dropzone:hover {
   border-color: var(--accent-primary);
   background: rgba(59, 130, 246, 0.08);
+}
+
+.attach-audio-cta {
+  width: auto;
+  font: inherit;
+  color: inherit;
+  text-align: center;
+}
+
+.attach-audio-cta.is-compact {
+  flex-direction: row;
+  gap: 8px;
+  padding: 8px 14px;
+  margin: 10px 20px;
 }
 
 .empty-audio-dropzone .drop-icon {
@@ -998,42 +1013,89 @@ html[data-theme='light'] .divider-time-tooltip {
   border-color: #0284c7;
 }
 
-/* Mobile & Touch Viewport Rules — Anti-Bloat, High-Density Fluid Bar */
+/* Mobile-only entry point for the secondary view / font controls */
+.view-menu-btn {
+  display: none;
+}
+.view-menu-btn.active {
+  background: var(--bg-surface-elevated);
+  border-color: var(--border-medium);
+  color: var(--text-main);
+}
+
+/* Mobile & Touch: one compact row; secondary controls open in a popover */
 @media (max-width: 768px) {
   .timeline-control-bar {
-    height: 36px;
-    overflow-x: auto;
-    scrollbar-width: none;
-    -webkit-overflow-scrolling: touch;
-    padding: 3px 8px;
-    gap: 6px;
-  }
-  .timeline-control-bar::-webkit-scrollbar {
-    display: none;
-  }
-  .control-bar-left,
-  .control-bar-center,
-  .control-bar-right {
-    flex-shrink: 0;
+    height: 44px;
+    min-height: 44px;
+    flex-wrap: nowrap;
+    overflow: visible;
+    padding: 4px 8px;
     gap: 4px;
   }
-  .zoom-cluster,
-  .bar-divider:has(+ .zoom-cluster),
-  .zoom-cluster + .bar-divider {
+  .control-bar-left {
+    order: 1;
+    flex: 1 1 auto;
+    min-width: 0;
+    gap: 2px;
+  }
+  .control-bar-right {
+    order: 2;
+    flex: 0 0 auto;
+    gap: 3px;
+  }
+  .control-bar-center {
+    order: 3;
+    position: absolute;
+    right: 8px;
+    bottom: calc(100% + 8px);
+    display: none;
+    padding: 8px;
+    background: var(--bg-surface-elevated);
+    border: 1px solid var(--border-medium);
+    border-radius: var(--radius-md);
+    box-shadow: var(--shadow-e2);
+    z-index: 45;
+  }
+  .control-bar-center.is-open {
+    display: flex;
+  }
+  .control-bar-center .view-and-font-cluster {
+    gap: 8px;
+  }
+  .view-menu-btn {
+    display: inline-flex;
+  }
+  .bar-divider,
+  .zoom-cluster {
     display: none !important;
+  }
+  .bar-btn,
+  .bar-play-btn {
+    min-width: 30px;
+    height: 30px;
+    padding: 0 6px;
+  }
+  .speed-select {
+    height: 30px;
   }
   .bar-auditor-label {
     display: none;
   }
   .bar-auditor-btn {
     padding: 3px 7px;
-    height: 26px;
+    height: 28px;
   }
   .view-label {
     display: none;
   }
   .toggle-btn {
-    padding: 4px 8px;
+    padding: 5px 10px;
+    min-height: 30px;
+  }
+  .stepper-btn {
+    width: 28px;
+    height: 28px;
   }
   .track-viewport {
     -webkit-overflow-scrolling: touch;

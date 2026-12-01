@@ -38,6 +38,19 @@
         <span class="empty-title">Uploading & generating FFmpeg waveform peaks...</span>
       </div>
 
+      <!-- No audio yet: attaching it must be discoverable, not drag-only -->
+      <button
+        v-if="!isUploadingAudio && !hasAudioLoaded && projectStore.activeSurah.value"
+        type="button"
+        class="empty-audio-dropzone attach-audio-cta"
+        :class="{ 'is-compact': timelineSegments.length > 0 }"
+        @click.stop="triggerFileInput"
+      >
+        <UploadCloud :size="timelineSegments.length > 0 ? 16 : 26" class="drop-icon" />
+        <span class="empty-title">{{ timelineSegments.length > 0 ? 'No audio attached — load the recitation' : 'Load recitation audio' }}</span>
+        <span v-if="timelineSegments.length === 0" class="empty-formats">Click here or drop an audio file · mp3, wav, m4a, opus…</span>
+      </button>
+
       <!-- WaveSurfer Waveform Mount (Peaks Layer Only, Zero Memory Allocation) -->
       <div id="waveform-mount" ref="waveformMount" v-show="hasAudioLoaded || timelineSegments.length > 0"></div>
 
@@ -166,7 +179,7 @@
               </div>
 
               <span class="word-uthmani-text">{{ formatTimelineWord(w.word) }}</span>
-              <span v-if="w.score < 0.85 && !w.is_verified" class="word-low-conf-dot" :title="`شك صوتي (${(w.score * 100).toFixed(0)}%)`"></span>
+              <span v-if="w.score !== undefined && w.score < 0.85 && !w.is_verified" class="word-low-conf-dot" :title="w.score !== undefined ? `شك صوتي (${(w.score * 100).toFixed(0)}%)` : ''"></span>
 
               <!-- Phoneme Timing Layer (Every phoneme has its exact acoustic time directly from the Aligner) -->
               <div v-if="w.phonemes && w.phonemes.length > 0 && zoomLevel >= 80" class="word-phonemes-layer">
@@ -309,13 +322,13 @@
       </div>
 
       <!-- Center: View Mode Switcher + Close Mushaf Font Size Stepper -->
-      <div class="control-bar-center" v-if="projectStore.activeSurah.value">
+      <div class="control-bar-center" v-if="projectStore.activeSurah.value" :class="{ 'is-open': viewMenuOpen }">
         <div class="view-and-font-cluster">
           <div class="view-toggle-pill">
             <button 
               class="toggle-btn" 
               :class="{ 'active': projectStore.viewMode.value === 'mushaf_page' }"
-              @click="projectStore.viewMode.value = 'mushaf_page'"
+              @click="projectStore.viewMode.value = 'mushaf_page'; viewMenuOpen = false"
               title=" Mushaf Sacred Page"
             >
               <BookOpen :size="12" />
@@ -325,7 +338,7 @@
             <button 
               class="toggle-btn" 
               :class="{ 'active': projectStore.viewMode.value === 'ayah_studio' }"
-              @click="projectStore.viewMode.value = 'ayah_studio'"
+              @click="projectStore.viewMode.value = 'ayah_studio'; viewMenuOpen = false"
               title="Verses Studio Cards"
             >
               <ListTree :size="12" />
@@ -335,7 +348,7 @@
             <button 
               class="toggle-btn" 
               :class="{ 'active': projectStore.viewMode.value === 'phoneme_inspector' }"
-              @click="projectStore.viewMode.value = 'phoneme_inspector'"
+              @click="projectStore.viewMode.value = 'phoneme_inspector'; viewMenuOpen = false"
               title="Phoneme Atoms Inspector"
             >
               <Layers :size="12" />
@@ -370,8 +383,21 @@
         </div>
       </div>
 
-      <!-- Right: Revise, Zoom & Speed -->
+      <!-- Right: View, Revise, Zoom & Speed -->
       <div class="control-bar-right">
+        <!-- Mobile-only entry point for the view / font controls -->
+        <button
+          type="button"
+          class="bar-btn view-menu-btn"
+          :class="{ 'active': viewMenuOpen }"
+          :aria-expanded="viewMenuOpen"
+          aria-label="View options"
+          title="View options"
+          @click="viewMenuOpen = !viewMenuOpen"
+        >
+          <SlidersHorizontal :size="14" />
+        </button>
+
         <!-- Revise Button -->
         <button
           class="bar-auditor-btn"
@@ -404,14 +430,8 @@
 
         <div class="bar-divider"></div>
 
-        <!-- Clean Playback Speed Dropdown -->
-        <select v-model="playbackRate" @change="changePlaybackRate" class="speed-select" title="Playback Speed">
-          <option :value="0.5">0.5×</option>
-          <option :value="0.75">0.75×</option>
-          <option :value="1.0">1.0×</option>
-          <option :value="1.25">1.25×</option>
-          <option :value="1.5">1.5×</option>
-          <option :value="2.0">2.0×</option>
+        <select v-model="playbackRate" @change="changePlaybackRate" class="speed-select" title="Playback speed">
+          <option v-for="rate in SPEED_PRESETS" :key="rate" :value="rate">{{ speedLabel(rate) }}</option>
         </select>
       </div>
     </div>
@@ -435,12 +455,24 @@ import {
   ListTree,
   Layers,
   ShieldAlert,
-  ShieldCheck
+  ShieldCheck,
+  SlidersHorizontal
 } from 'lucide-vue-next';
 import { usePlaybackTransport } from '../composables/usePlaybackTransport';
 import { useTimelineDrag, type SharedDivider } from '../composables/useTimelineDrag';
 
 const isTauri = isTauriEnvironment();
+const viewMenuOpen = ref(false);
+
+function closeViewMenuOnOutsidePointer(event: PointerEvent) {
+  if (!viewMenuOpen.value) return;
+  const target = event.target as HTMLElement | null;
+  if (target?.closest('.control-bar-center, .view-menu-btn')) return;
+  viewMenuOpen.value = false;
+}
+
+onMounted(() => document.addEventListener('pointerdown', closeViewMenuOnOutsidePointer));
+onUnmounted(() => document.removeEventListener('pointerdown', closeViewMenuOnOutsidePointer));
 
 const emit = defineEmits<{
   (e: 'word-context-menu', event: MouseEvent | TouchEvent, word: AlignedWord): void;
@@ -508,6 +540,7 @@ const {
   adjustZoom,
   updateZoom,
   changePlaybackRate,
+  SPEED_PRESETS,
   auditionSelectedWord,
   syncTrackScroll,
   onTrackViewportScroll,
@@ -670,7 +703,9 @@ function onWordTouchStart(e: TouchEvent, word: AlignedWord) {
   waveLongPressTimer = setTimeout(() => {
     if (!waveTouchDidMove) {
       if (typeof navigator !== 'undefined' && navigator.vibrate) {
-        try { navigator.vibrate(30); } catch {}
+        try { navigator.vibrate(30); } catch (error) {
+          console.warn('Vibration failed:', error);
+        }
       }
       handleContextMenu(e, word);
     }
@@ -702,6 +737,10 @@ function cycleLoopMode() {
   projectStore.loopMode.value = modes[(curIdx + 1) % modes.length];
 }
 
+function speedLabel(rate: number): string {
+  return `${Number.isInteger(rate) ? rate.toFixed(1) : rate}×`;
+}
+
 function triggerFileInput() {
   fileInput.value?.click();
 }
@@ -727,8 +766,8 @@ async function loadLocalFile(file: File) {
   hasAudioLoaded.value = false;
 
   try {
-    const nativePath: string = (file as any).path || '';
-    if (nativePath && isTauriEnvironment()) {
+    const nativePath = (file as { path?: unknown }).path;
+    if (typeof nativePath === 'string' && (/^[A-Za-z]:[\\/]/.test(nativePath) || nativePath.startsWith('/')) && isTauriEnvironment()) {
       const assetUrl = getAudioStreamUrl(nativePath);
       projectStore.setLoadedAudio(nativePath, assetUrl);
       await loadAudioUrl(assetUrl, nativePath);
@@ -737,11 +776,9 @@ async function loadLocalFile(file: File) {
       projectStore.setLoadedAudio(file.name, localBlobUrl);
       await loadAudioUrl(localBlobUrl, file.name);
     }
-  } catch (err: any) {
-    console.warn('Audio load error, using blob fallback:', err);
-    const localBlobUrl = URL.createObjectURL(file);
-    projectStore.setLoadedAudio(file.name, localBlobUrl);
-    await loadAudioUrl(localBlobUrl, file.name);
+  } catch (error) {
+    console.error('Audio load failed:', error);
+    throw error;
   } finally {
     isUploadingAudio.value = false;
   }
@@ -949,7 +986,9 @@ onMounted(() => {
           if (ws) {
             try {
               ws.setOptions({ minPxPerSec: zoomLevel.value });
-            } catch {}
+            } catch (error) {
+              console.warn('Could not apply zoom level:', error);
+            }
           }
           if (projectStore.activeSurah.value) {
             const s = projectStore.activeSurah.value;

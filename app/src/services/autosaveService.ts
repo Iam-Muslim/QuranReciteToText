@@ -3,66 +3,97 @@ import { ref } from 'vue';
 export type SaveStatus = 'saved' | 'saving' | 'unsaved' | 'error';
 
 export interface AutosaveOptions {
-  checkIntervalMs?: number;
-  retryDelayMs?: number;
+  /** Quiet period after the last edit before saving. */
   debounceMs?: number;
+  /** Safety-net save interval while edits stay dirty. 0 disables it. */
+  intervalMs?: number;
   saveFn: () => Promise<boolean>;
-  canSavePredicate?: () => boolean;
 }
 
+/**
+ * Save state machine.
+ *
+ * - `markDirty()` marks the project unsaved and schedules a debounced save.
+ * - A second timer saves at least once every `intervalMs` while still dirty.
+ * - `flush()` saves immediately; a flush requested mid-save is queued once.
+ * - `markClean()` is the single place that records "saved".
+ */
 export class AutosaveService {
-  public isDirty = ref<boolean>(false);
-  public isSaving = ref<boolean>(false);
+  public isDirty = ref(false);
+  public isSaving = ref(false);
   public lastSavedAt = ref<Date | null>(null);
   public saveStatus = ref<SaveStatus>('saved');
 
-  private debounceMs: number;
-  private saveFn: () => Promise<boolean>;
-  private canSavePredicate?: () => boolean;
+  private readonly debounceMs: number;
+  private readonly saveFn: () => Promise<boolean>;
 
   private debounceTimer: ReturnType<typeof setTimeout> | null = null;
-  private isFlushing: boolean = false;
+  private intervalTimer: ReturnType<typeof setInterval> | null = null;
+  private pendingFlush = false;
+  /** Bumped on every edit so a save can tell whether newer edits landed. */
+  private editVersion = 0;
+  /** Highest edit version a completed save has already accounted for. */
+  private confirmedVersion = -1;
+
+  /** Version to capture together with a save snapshot. */
+  public get currentEditVersion(): number {
+    return this.editVersion;
+  }
+
+  /**
+   * Records a completed save. If edits landed while it was writing, the
+   * project stays dirty and is saved again instead of being marked clean.
+   * Older save completions cannot override a newer one.
+   */
+  public confirmSaved(version: number): void {
+    if (version < this.confirmedVersion) return;
+    this.confirmedVersion = version;
+    if (this.editVersion !== version) {
+      this.isDirty.value = true;
+      this.saveStatus.value = 'unsaved';
+      this.scheduleDebounced();
+      return;
+    }
+    this.markClean();
+  }
 
   constructor(options: AutosaveOptions) {
-    this.debounceMs = options.debounceMs ?? 1500;
+    this.debounceMs = options.debounceMs ?? 800;
     this.saveFn = options.saveFn;
-    this.canSavePredicate = options.canSavePredicate;
 
-    this.initLifecycle();
+    if (typeof window !== 'undefined') this.initLifecycle();
+    this.startInterval(options.intervalMs ?? 0);
   }
 
   private initLifecycle(): void {
-    if (typeof window === 'undefined') return;
+    const saveIfDirty = () => {
+      if (this.isDirty.value) void this.flush();
+    };
 
-    window.addEventListener('beforeunload', (e) => {
-      if (this.isDirty.value) {
-        void this.flush();
-        e.preventDefault();
-        e.returnValue = '';
-      }
+    window.addEventListener('beforeunload', event => {
+      if (!this.isDirty.value) return;
+      void this.flush();
+      event.preventDefault();
+      event.returnValue = '';
     });
 
     document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'hidden' && this.isDirty.value) {
-        void this.flush();
-      }
+      if (document.visibilityState === 'hidden') saveIfDirty();
     });
 
-    window.addEventListener('blur', () => {
-      if (this.isDirty.value) {
-        void this.flush();
-      }
-    });
+    window.addEventListener('pagehide', saveIfDirty);
+    window.addEventListener('blur', saveIfDirty);
+  }
 
-    // iOS Safari / WebKit lifecycle: pagehide is the only reliable teardown event
-    window.addEventListener('pagehide', () => {
-      if (this.isDirty.value) {
-        void this.flush();
-      }
-    });
+  private startInterval(intervalMs: number): void {
+    if (intervalMs <= 0) return;
+    this.intervalTimer = setInterval(() => {
+      if (this.isDirty.value && !this.isSaving.value) void this.flush();
+    }, intervalMs);
   }
 
   public markDirty(): void {
+    this.editVersion++;
     this.isDirty.value = true;
     this.saveStatus.value = 'unsaved';
     this.scheduleDebounced();
@@ -72,23 +103,15 @@ export class AutosaveService {
     this.isDirty.value = false;
     this.lastSavedAt.value = new Date();
     this.saveStatus.value = 'saved';
-    this.clearSchedule();
-  }
-
-  public schedule(): void {
-    this.markDirty();
+    this.clearDebounce();
   }
 
   public scheduleDebounced(): void {
-    if (this.debounceTimer) {
-      clearTimeout(this.debounceTimer);
-    }
-    this.debounceTimer = setTimeout(() => {
-      void this.flush();
-    }, this.debounceMs);
+    this.clearDebounce();
+    this.debounceTimer = setTimeout(() => void this.flush(), this.debounceMs);
   }
 
-  public clearSchedule(): void {
+  public clearDebounce(): void {
     if (this.debounceTimer) {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
@@ -96,41 +119,39 @@ export class AutosaveService {
   }
 
   public async flush(): Promise<void> {
-    this.clearSchedule();
+    this.clearDebounce();
 
-    if (!this.isDirty.value || this.isSaving.value || this.isFlushing) {
+    if (!this.isDirty.value) return;
+    if (this.isSaving.value) {
+      this.pendingFlush = true;
       return;
     }
 
-    // Predicate check (e.g. not playing audio)
-    if (this.canSavePredicate && !this.canSavePredicate()) {
-      // Defer until active playback stops
-      this.debounceTimer = setTimeout(() => void this.flush(), 1200);
-      return;
-    }
-
-    this.isFlushing = true;
     this.isSaving.value = true;
     this.saveStatus.value = 'saving';
+    const version = this.editVersion;
 
     try {
-      const ok = await this.saveFn();
-      if (ok) {
-        this.markClean();
-      } else {
-        this.saveStatus.value = 'error';
-      }
-    } catch (err) {
-      console.error('Autosave flush failed:', err);
+      const saved = await this.saveFn();
+      if (!saved) this.saveStatus.value = 'error';
+      else this.confirmSaved(version);
+    } catch (error) {
+      console.error('Autosave failed:', error);
       this.saveStatus.value = 'error';
     } finally {
       this.isSaving.value = false;
-      this.isFlushing = false;
+      if (this.pendingFlush) {
+        this.pendingFlush = false;
+        if (this.isDirty.value) void this.flush();
+      }
     }
   }
 
   public destroy(): void {
-    this.clearSchedule();
+    this.clearDebounce();
+    if (this.intervalTimer) {
+      clearInterval(this.intervalTimer);
+      this.intervalTimer = null;
+    }
   }
 }
-

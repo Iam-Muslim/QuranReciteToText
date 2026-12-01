@@ -532,7 +532,8 @@ export function auditSurah(
         }
 
         // Check 7: Acoustic Score Uncertainty (if below threshold)
-        if (w.score < warningThreshold) {
+        const score = w.score;
+        if (score !== undefined && score < warningThreshold) {
           const issueId = `low_conf_${w.location}_${sIdx}`;
           issues.push({
             id: issueId,
@@ -541,10 +542,10 @@ export function auditSurah(
             location: w.location,
             word: w.word,
             timestamp: w.start,
-            score: w.score,
+            score,
             type: 'low_confidence',
-            message: `شك صوتي في المحاذاة (دقة: ${(w.score * 100).toFixed(0)}%)`,
-            severity: w.score < 0.75 ? 'critical' : 'warning',
+            message: `شك صوتي في المحاذاة (دقة: ${(score * 100).toFixed(0)}%)`,
+            severity: score < 0.75 ? 'critical' : 'warning',
             resolved: resolvedIds.has(issueId) || !!w.is_verified,
           });
         }

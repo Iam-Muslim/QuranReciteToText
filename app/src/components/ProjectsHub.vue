@@ -212,11 +212,11 @@
 
               <div class="card-meta-line">
                 <span class="meta-tag surah-count-pill">
-                  <span>{{ (item.available_surahs?.length || item.total_surahs || 114) }} Surahs</span>
+                  <span>{{ (item.available_surahs?.length || item.total_surahs || 0) }} Surahs</span>
                 </span>
 
-                <span class="meta-tag riwayah-pill" :title="`Riwayah: ${item.riwayah || 'Hafs'}`">
-                  <span>{{ item.riwayah || 'Hafs' }}</span>
+                <span v-if="item.riwayah" class="meta-tag riwayah-pill" :title="`Riwayah: ${item.riwayah}`">
+                  <span>{{ item.riwayah }}</span>
                 </span>
               </div>
             </div>
@@ -226,7 +226,7 @@
               <span class="time-text">{{ item.updated_at ? formatDateRelative(item.updated_at) : 'Hugging Face' }}</span>
               <span class="open-hint">
                 <RefreshCw v-if="openingProjectId === item.id" :size="11" class="spin" />
-                <span v-if="openingProjectId === item.id">Opening…</span>
+                <span v-if="openingProjectId === item.id">{{ openingProjectProgress || 'Opening…' }}</span>
                 <template v-else>
                   <span>Open &amp; Edit</span>
                   <ArrowRight :size="11" />
@@ -324,15 +324,15 @@
                   <span>{{ p.surahs_count }} {{ p.surahs_count === 1 ? 'Surah' : 'Surahs' }}</span>
                 </span>
 
-                <span class="meta-tag riwayah-pill" :title="`Riwayah: ${p.riwayah || 'Hafs'}`">
-                  <span>{{ p.riwayah || 'Hafs' }}</span>
+                <span v-if="p.riwayah" class="meta-tag riwayah-pill" :title="`Riwayah: ${p.riwayah}`">
+                  <span>{{ p.riwayah }}</span>
                 </span>
               </div>
             </div>
 
             <!-- Card Footer: Relative date & Open hint on hover -->
             <div class="card-footer-row">
-              <span class="time-text">{{ formatDateRelative(p.updated_at) }}</span>
+              <span v-if="p.updated_at" class="time-text">{{ formatDateRelative(p.updated_at) }}</span>
               <span class="open-hint">
                 <span>Open</span>
                 <ArrowRight :size="11" />
@@ -377,6 +377,7 @@
           <div class="form-group">
             <label class="form-label">Recitation Tradition (Riwayah)</label>
             <select v-model="newRiwayah" class="form-input form-select">
+              <option value="" disabled>Select a riwayah…</option>
               <option value="Hafs">حفص عن عاصم — Hafs 'an 'Asim</option>
               <option value="Warsh">ورش عن نافع — Warsh 'an Nafi'</option>
               <option value="Qaloon">قالون عن نافع — Qalun 'an Nafi'</option>
@@ -393,7 +394,7 @@
             <button 
               type="submit" 
               class="btn-primary" 
-              :disabled="isCreating || !newProjectName.trim()"
+              :disabled="isCreating || !newProjectName.trim() || !newRiwayah"
             >
               <span>{{ isCreating ? 'Creating…' : 'Create Project' }}</span>
             </button>
@@ -409,8 +410,8 @@
           <button type="button" class="btn-import-card" @click="triggerFileInput(); showNewModal = false">
             <FolderOpen :size="16" class="import-icon" />
             <div class="import-info">
-              <span class="import-title">Import .qproj File</span>
-              <span class="import-sub">Load a saved recitation alignment project archive</span>
+              <span class="import-title">Import</span>
+              <span class="import-sub">Project (.qproj) or timings JSON</span>
             </div>
           </button>
 
@@ -588,6 +589,7 @@ my-quran-dataset/
   {
     "id": "mishary_alafasy_hafs",
     "project_name": "مشاري راشد العفاسي",
+    "reciter": "مشاري راشد العفاسي",
     "reciter_english": "Mishary Rashid Alafasy",
     "riwayah": "Hafs",
     "status": "verified",
@@ -687,13 +689,19 @@ import {
   setHfToken, 
   normalizeHfRepoInput
 } from '../services/cloudDataset';
+import { getProjectFileName, normalizeProjectSummary } from '../services/projectSummary';
 
 const CACHE_KEY = 'quran_studio_projects_cache';
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
 
 const activeViewMode = ref<'local' | 'cloud'>('local');
 const cloudProjects = ref<CloudReciterProject[]>([]);
 const isFetchingCloud = ref(false);
 const openingProjectId = ref<string | null>(null);
+const openingProjectProgress = ref('');
 const showHfSettingsModal = ref(false);
 const showGuideModal = ref(false);
 const currentHfRepo = ref(getHfRepo());
@@ -711,7 +719,7 @@ const sortKey = ref<'updated' | 'review' | 'surahs' | 'name'>('updated');
 const showNewModal = ref(false);
 const newProjectName = ref('');
 const newReciterName = ref('');
-const newRiwayah = ref('Hafs');
+const newRiwayah = ref('');
 const isCreating = ref(false);
 const isFetching = ref(false);
 const projectsList = ref<ProjectSummary[]>([]);
@@ -744,8 +752,8 @@ async function confirmAndExecuteDelete() {
   try {
     await deleteProject(target);
     projectToDelete.value = null;
-  } catch (err: any) {
-    loadError.value = `Failed to delete project: ${err?.message || err}`;
+  } catch (err) {
+    loadError.value = `Failed to delete project: ${errorMessage(err)}`;
     setTimeout(() => { loadError.value = ''; }, 4000);
   } finally {
     isDeleting.value = false;
@@ -762,8 +770,8 @@ async function fetchCloudProjects() {
   isFetchingCloud.value = true;
   try {
     cloudProjects.value = await apiFetchCloudProjects();
-  } catch (err: any) {
-    loadError.value = `Failed to fetch Hugging Face dataset: ${err?.message || err}`;
+  } catch (err) {
+    loadError.value = `Failed to fetch Hugging Face dataset: ${errorMessage(err)}`;
     setTimeout(() => { loadError.value = ''; }, 4000);
   } finally {
     isFetchingCloud.value = false;
@@ -772,8 +780,11 @@ async function fetchCloudProjects() {
 
 async function handleOpenHfProject(item: CloudReciterProject) {
   openingProjectId.value = item.id;
+  openingProjectProgress.value = '';
   try {
-    const ok = await openAndImportHfProject(item);
+    const ok = await openAndImportHfProject(item, (loaded, total) => {
+      openingProjectProgress.value = `Loading ${loaded}/${total}…`;
+    });
     if (ok) {
       showToast(`"${item.project_name}" imported from Hugging Face to Local Projects!`);
       await fetchProjects();
@@ -781,8 +792,12 @@ async function handleOpenHfProject(item: CloudReciterProject) {
       loadError.value = `Failed to open "${item.project_name}" from Hugging Face.`;
       setTimeout(() => { loadError.value = ''; }, 3500);
     }
+  } catch (err) {
+    loadError.value = `Failed to open "${item.project_name}": ${errorMessage(err)}`;
+    setTimeout(() => { loadError.value = ''; }, 5000);
   } finally {
     openingProjectId.value = null;
+    openingProjectProgress.value = '';
   }
 }
 
@@ -823,6 +838,7 @@ function copyManifestTemplate() {
   {
     "id": "mishary_alafasy_hafs",
     "project_name": "مشاري راشد العفاسي",
+    "reciter": "مشاري راشد العفاسي",
     "reciter_english": "Mishary Rashid Alafasy",
     "riwayah": "Hafs",
     "status": "verified",
@@ -887,8 +903,8 @@ const filteredCloudProjects = computed(() => {
   if (activeStatusFilter.value !== 'all') {
     list = list.filter(p => {
       const st = String(p.status || '').toLowerCase();
-      if (activeStatusFilter.value === 'verified') return st === 'verified' || st === 'completed';
-      if (activeStatusFilter.value === 'needs_review') return st === 'needs_review' || st === 'review' || !p.status;
+      if (activeStatusFilter.value === 'verified') return st === 'verified';
+      if (activeStatusFilter.value === 'needs_review') return st === 'needs_review' || st === 'aligned';
       return true;
     });
   }
@@ -925,7 +941,9 @@ onMounted(() => {
     if (cached) {
       projectsList.value = JSON.parse(cached);
     }
-  } catch {}
+  } catch (error) {
+    console.warn('Could not read project cache:', error);
+  }
 
   fetchProjects();
   fetchCloudProjects();
@@ -963,77 +981,6 @@ watch(() => projectStore.currentTab.value, (newTab) => {
   }
 });
 
-function cleanProjectDisplayName(name: string): string {
-  if (!name) return 'Recitation Project';
-  return name
-    .replace(/\s*[-–—·]\s*[\u0600-\u06FFA-Za-z\s'\-]+\s*\(\d+\)\s*$/u, '')
-    .replace(/\s*[-–—·]\s*\(\d+\)\s*$/u, '')
-    .replace(/\s*\(\d+\)\s*$/u, '')
-    .replace(/\s*[-–—·]\s*[\u0600-\u06FFA-Za-z\s'\-]{2,40}$/u, '')
-    .trim() || name;
-}
-
-function normalizeProjectSummary(p: any): ProjectSummary {
-  const surahs: any[] = Array.isArray(p.surahs) ? p.surahs : [];
-  const surahsCount = surahs.length || (typeof p.surahs_count === 'number' ? p.surahs_count : 0);
-
-  // Extract primary surah
-  let primarySurah = p.primary_surah;
-  if (!primarySurah && surahs.length > 0) {
-    const s0 = surahs[0];
-    primarySurah = {
-      surah_number: s0.surah_number || 1,
-      surah_name_arabic: s0.surah_name_arabic || '',
-      surah_name_english: s0.surah_name_english || '',
-    };
-  }
-
-  // Calculate total ayahs and total duration
-  let totalAyahs = typeof p.total_ayahs === 'number' && p.total_ayahs > 0 ? p.total_ayahs : 0;
-  if (totalAyahs === 0 && surahs.length > 0) {
-    totalAyahs = surahs.reduce((sum: number, s: any) => sum + (Array.isArray(s.ayahs) ? s.ayahs.length : 0), 0);
-  }
-
-  let totalDuration = typeof p.total_duration === 'number' && p.total_duration > 0 ? p.total_duration : 0;
-  if (totalDuration === 0 && surahs.length > 0) {
-    totalDuration = surahs.reduce((sum: number, s: any) => sum + (Number(s.audio_duration_seconds) || 0), 0);
-  }
-
-  // Project-level status: respects project's own status first
-  let status: string = p.status || 'needs_review';
-  if (!p.status && surahs.length > 0) {
-    status = surahs.every((s: any) => s.status === 'verified') ? 'verified' : 'needs_review';
-  }
-
-
-  const fileName = getProjectFileName(p);
-  const rawProjectName = String(p.project_name || p.name || '').trim();
-  const cleanBase = fileName.replace(/\.qproj$/i, '').replace(/^[.\s]+|[.\s]+$/g, '');
-  const chosenName = (rawProjectName && rawProjectName !== '.') 
-    ? rawProjectName 
-    : (cleanBase || 'Recitation Project');
-  const projectName = cleanProjectDisplayName(chosenName);
-
-  return {
-    ...p,
-    file_name: fileName,
-    project_name: projectName,
-    reciter: p.reciter || p.settings?.reciter_name || '',
-    riwayah: p.riwayah || p.settings?.riwayah || 'Hafs',
-    status: status || 'needs_review',
-    surahs_count: surahsCount,
-    surah_numbers: p.surah_numbers || surahs.map((s: any) => s.surah_number),
-    primary_surah: primarySurah,
-    total_ayahs: totalAyahs,
-    total_duration: totalDuration,
-    created_at: p.created_at || new Date().toISOString(),
-    updated_at: p.updated_at || p.created_at || new Date().toISOString(),
-    size_bytes: p.size_bytes || 0,
-    cloud_origin: !!(p.settings?.cloud_origin || p.cloud_origin),
-    cloud_repo: p.settings?.cloud_repo || p.cloud_repo || '',
-  };
-}
-
 const filteredProjects = computed(() => {
   let list = projectsList.value;
 
@@ -1052,8 +999,8 @@ const filteredProjects = computed(() => {
   if (activeStatusFilter.value !== 'all') {
     list = list.filter(p => {
       const st = String(p.status || '').toLowerCase();
-      if (activeStatusFilter.value === 'verified') return st === 'verified' || st === 'completed' || st === 'done';
-      if (activeStatusFilter.value === 'needs_review') return st === 'needs_review' || st === 'review' || st === 'aligned' || !p.status;
+      if (activeStatusFilter.value === 'verified') return st === 'verified';
+      if (activeStatusFilter.value === 'needs_review') return st === 'needs_review' || st === 'aligned';
       return true;
     });
   }
@@ -1076,15 +1023,6 @@ const filteredProjects = computed(() => {
     }
   });
 });
-
-function getProjectFileName(p: any): string {
-  const raw = p?.file_name || p?._file || p?.file;
-  if (raw) {
-    return /\.qproj$/i.test(raw) ? raw : `${raw}.qproj`;
-  }
-  const name = String(p?.project_name || '').trim().replace(/^\.+|\.+$/g, '');
-  return `${name || 'Recitation Project'}.qproj`;
-}
 
 async function fetchProjects(retries?: number | Event) {
   const retryCount = typeof retries === 'number' ? retries : 3;
@@ -1136,7 +1074,9 @@ async function fetchProjects(retries?: number | Event) {
     projectsList.value = list;
     try {
       localStorage.setItem(CACHE_KEY, JSON.stringify(list));
-    } catch {}
+    } catch (error) {
+      console.warn('Could not cache project list:', error);
+    }
   } catch (err) {
     if (retryCount > 0) {
       await new Promise(r => setTimeout(r, 600));
@@ -1149,7 +1089,7 @@ async function fetchProjects(retries?: number | Event) {
 }
 
 async function handleCreateProject() {
-  if (!newProjectName.value.trim()) return;
+  if (!newProjectName.value.trim() || !newRiwayah.value) return;
   isCreating.value = true;
   try {
     const ok = await projectStore.createNewProject(
@@ -1161,8 +1101,16 @@ async function handleCreateProject() {
       showNewModal.value = false;
       newProjectName.value = '';
       newReciterName.value = '';
+      newRiwayah.value = '';
       await fetchProjects();
+    } else {
+      loadError.value = 'Could not create the project. Check the name and try again.';
+      setTimeout(() => { loadError.value = ''; }, 4000);
     }
+  } catch (err) {
+    console.warn('Could not create project:', err);
+    loadError.value = `Failed to create project: ${errorMessage(err)}`;
+    setTimeout(() => { loadError.value = ''; }, 4000);
   } finally {
     isCreating.value = false;
   }
@@ -1184,28 +1132,40 @@ function loadFile(file: File) {
   const reader = new FileReader();
   reader.onload = async (event) => {
     try {
-      const content = event.target?.result as string;
+      const content = String(event.target?.result ?? '');
       const parsed = JSON.parse(content);
-      if (parsed.surahs && parsed.project_name) {
+
+      // A real project document carries its own settings; anything else that
+      // holds word timings is imported as a new project.
+      const isProject = parsed && typeof parsed === 'object'
+        && typeof parsed.project_name === 'string'
+        && parsed.settings
+        && Array.isArray(parsed.surahs);
+
+      if (isProject) {
         projectStore.loadProject(parsed);
         projectStore.currentTab.value = 'studio';
-        // Shared-link mode: keep the opened project (and its embedded audio) in the vault
+        // Shared-link mode: keep the opened project (and its audio) in the vault
         if (!isTauriEnvironment()) {
           try {
             await projectStore.saveActiveProject();
-          } catch { /* vault unavailable — project stays for this session */ }
+          } catch (error) {
+            console.warn('Vault unavailable; project stays for this session:', error);
+          }
         }
-      } else if (parsed.surahs && parsed.surahs[0]?.ayahs) {
-        projectStore.project.surahs = [];
-        projectStore.loadAlignedSurah(parsed);
-        projectStore.currentTab.value = 'studio';
-      } else {
-        loadError.value = 'Invalid project file format.';
-        setTimeout(() => { loadError.value = ''; }, 4000);
+        return;
       }
-    } catch (err: any) {
-      loadError.value = `Failed to load: ${err.message}`;
-      setTimeout(() => { loadError.value = ''; }, 4000);
+
+      const name = file.name.replace(/\.(json|qproj)$/i, '');
+      const result = await projectStore.openTimingsDocument(name, parsed);
+      if (!result) throw new Error('No usable surah timings were found in this file.');
+      for (const warning of result.warnings) console.warn('Timings import:', warning);
+      showToast(`Imported ${result.surahs.length} surah(s) from ${file.name}.`);
+      // Timings alone are silent — ask for the recitation audio right away.
+      projectStore.promptForMissingAudio(file.name, result.surahs.map(s => s.surah_number));
+    } catch (err) {
+      loadError.value = `Failed to load: ${errorMessage(err)}`;
+      setTimeout(() => { loadError.value = ''; }, 5000);
     }
   };
   reader.readAsText(file);
@@ -1224,8 +1184,7 @@ async function openProject(p: ProjectSummary) {
 
 /** Mirrors the sidebar's ✓ toggle: one click marks the whole project reviewed. */
 function isVerified(p: ProjectSummary): boolean {
-  const st = String(p.status || '').toLowerCase();
-  return st === 'verified' || st === 'completed' || st === 'done';
+  return String(p.status || '').toLowerCase() === 'verified';
 }
 
 async function toggleReview(p: ProjectSummary) {
@@ -1236,7 +1195,9 @@ async function toggleReview(p: ProjectSummary) {
   p.status = targetStatus;
   try {
     localStorage.setItem(CACHE_KEY, JSON.stringify(projectsList.value));
-  } catch {}
+  } catch (error) {
+    console.warn('Could not cache project list:', error);
+  }
   await fetchProjects();
 }
 
@@ -1248,7 +1209,9 @@ async function deleteProject(p: ProjectSummary) {
     projectsList.value = projectsList.value.filter(item => getProjectFileName(item) !== fname);
     try {
       localStorage.setItem(CACHE_KEY, JSON.stringify(projectsList.value));
-    } catch {}
+    } catch (error) {
+      console.warn('Could not cache project list:', error);
+    }
     await fetchProjects();
   }
 }
@@ -1270,7 +1233,8 @@ async function exportProject(p: ProjectSummary) {
     if (isTauriEnvironment()) {
       try {
         data = await loadProject(fname);
-      } catch {
+      } catch (error) {
+        console.warn('Could not load project:', error);
         data = null;
       }
     }
@@ -1320,9 +1284,9 @@ async function exportProject(p: ProjectSummary) {
     a.click();
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
-  } catch (err: any) {
+  } catch (err) {
     console.error('Failed to export:', err);
-    loadError.value = `Export failed: ${err?.message || err}`;
+    loadError.value = `Export failed: ${errorMessage(err)}`;
     setTimeout(() => { loadError.value = ''; }, 3000);
   }
 }
@@ -1346,7 +1310,7 @@ async function revealProjectsDirectory() {
 
 function getStatusClass(status?: string): string {
   const st = (status || '').toLowerCase();
-  if (st === 'verified' || st === 'completed' || st === 'done') return 'status-verified';
+  if (st === 'verified') return 'status-verified';
   return 'status-review';
 }
 
@@ -1359,7 +1323,8 @@ function formatDateRelative(dateStr: string): string {
     if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
     if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
     return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
-  } catch {
+  } catch (error) {
+    console.warn('Could not format date:', error);
     return dateStr;
   }
 }

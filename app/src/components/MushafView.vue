@@ -98,7 +98,7 @@
           >
             حفص: {{ getCrossHafsAyahLabel(ayah.ayah) }}
           </span>
-          <span class="ayah-time-subtle">{{ (ayah.start ?? 0).toFixed(1) }}s</span>
+          <span class="ayah-time-subtle">{{ ayah.start.toFixed(1) }}s</span>
         </div>
 
         <div class="ayah-row-words arabic-quran-text">
@@ -135,13 +135,13 @@
         <div class="ph-segments-container">
           <div 
             v-for="(seg, sIdx) in (ayah.segments || [])" 
-            :key="`ph_seg_${ayah.ayah}_${seg.segment || sIdx}`"
+            :key="`ph_seg_${ayah.ayah}_${seg.segment}`"
             class="ph-segment-line"
             :class="{ 'is-repetition-segment': seg.is_repetition || sIdx > 0 }"
           >
             <div class="ph-segment-tag-row" v-if="(ayah.segments && ayah.segments.length > 1)">
               <span class="ph-seg-badge" :class="{ 'badge-rep': seg.is_repetition || sIdx > 0 }">
-                {{ seg.is_repetition || sIdx > 0 ? `مقطع ${seg.segment || (sIdx + 1)} (إعادة)` : `المقطع ${seg.segment || (sIdx + 1)}` }}
+                {{ seg.is_repetition || sIdx > 0 ? `مقطع ${seg.segment} (إعادة)` : `المقطع ${seg.segment}` }}
               </span>
               <span class="ph-seg-timing">[{{ seg.start.toFixed(2) }}s - {{ seg.end.toFixed(2) }}s]</span>
             </div>
@@ -286,7 +286,9 @@ function onWordTouchStart(e: TouchEvent, word: AlignedWord) {
   longPressTimer = setTimeout(() => {
     if (!touchDidMove) {
       if (typeof navigator !== 'undefined' && navigator.vibrate) {
-        try { navigator.vibrate(30); } catch {}
+        try { navigator.vibrate(30); } catch (error) {
+          console.warn('Vibration failed:', error);
+        }
       }
       handleContextMenu(e, word);
     }

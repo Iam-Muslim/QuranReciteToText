@@ -79,6 +79,7 @@
                   :disabled="isRunning"
                   aria-label="Recitation tradition"
                 >
+                  <option value="" disabled>Select riwayah…</option>
                   <option value="Hafs">حفص عن عاصم · Hafs</option>
                   <option value="Warsh">ورش عن نافع · Warsh</option>
                   <option value="Qaloon">قالون عن نافع · Qalun</option>
@@ -146,8 +147,7 @@
           <div v-if="isTauri && missingEngineBanner" class="engine-note">
             <TriangleAlert :size="14" />
             <p>
-              Alignment needs the local engine (Python + models) and it is not installed yet.
-              <strong>Import Timing works fully without it.</strong>
+              Local engine not installed. <strong>Import Timing still works.</strong>
             </p>
             <button type="button" class="text-btn" @click="requestEngineSetup">
               <Settings :size="12" />
@@ -174,14 +174,6 @@
                 <p><span class="browse-link">Browse files</span> or drag and drop</p>
                 <span class="formats">MP3 · WAV · M4A · FLAC · OGG</span>
               </div>
-              <input
-                ref="fileInput"
-                type="file"
-                multiple
-                accept="audio/*,video/*"
-                class="visually-hidden"
-                @change="onFilesChosen"
-              />
             </div>
 
             <div v-if="filesQueue.length > 0" class="queue">
@@ -200,10 +192,10 @@
                     <FileAudio :size="15" />
                   </div>
                   <div class="file-copy">
-                    <span class="file-name" :title="item.file.name">{{ item.file.name }}</span>
+                    <span class="file-name" :title="item.path">{{ item.name }}</span>
                     <span class="file-meta">
-                      <span v-if="item.file.size">{{ formatBytes(item.file.size) }}</span>
-                      <span v-if="item.file.size" class="meta-dot">·</span>
+                      <span v-if="item.size > 0">{{ formatBytes(item.size) }}</span>
+                      <span v-if="item.size > 0" class="meta-dot">·</span>
                       <span class="status-text" :class="item.status">{{ getStatusText(item.status) }}</span>
                     </span>
                   </div>
@@ -211,7 +203,7 @@
                   <button
                     type="button"
                     class="row-action"
-                    :aria-label="`Remove ${item.file.name}`"
+                    :aria-label="`Remove ${item.name}`"
                     title="Remove"
                     @click.stop="removeQueueItem(idx)"
                   >
@@ -223,7 +215,7 @@
           </div>
 
           <!-- Import Timing: Individual / Batch folder (Batch only on Desktop) -->
-          <div v-if="isTauri && activeMode === 'timings' && !isRunning && !isComplete" class="pane-option-bar">
+          <div v-if="activeMode === 'timings' && !isRunning && !isComplete" class="pane-option-bar">
             <div class="opt-tabs" role="tablist" aria-label="Import format">
               <button
                 type="button"
@@ -250,25 +242,67 @@
 
           <!-- Idle: Timings (JSON + audio) -->
           <div v-if="activeMode === 'timings' && !isRunning && !isComplete" class="mode-pane">
-            <!-- Individual: pair audio + json by hand -->
+            <!-- Individual: JSON first, then its audio -->
             <div
               v-if="timingInput === 'single'"
-              class="dropzone timing-dropzone"
+              class="single-flow"
               :class="{ 'dropzone-active': isDragging }"
               @dragenter.prevent="isDragging = true"
               @dragover.prevent="isDragging = true"
               @dragleave.prevent="isDragging = false"
               @drop.prevent="onDropTiming"
-              @click="triggerTimingPick"
             >
-              <div class="drop-icon">
-                <FileJson :size="24" />
+              <div class="flow-step" :class="{ done: Boolean(singlePair?.json) }">
+                <span class="step-index">{{ singlePair?.json ? '✓' : '1' }}</span>
+                <div class="step-copy">
+                  <span class="step-title">Timings JSON</span>
+                  <span class="step-file" :title="singlePair?.json?.name || ''">
+                    {{ singlePair?.json?.name || 'Choose the word timings file' }}
+                  </span>
+                </div>
+                <button
+                  v-if="singlePair?.json"
+                  type="button"
+                  class="step-clear"
+                  title="Remove JSON"
+                  aria-label="Remove JSON"
+                  @click="clearSingleJson"
+                >
+                  <X :size="12" />
+                </button>
+                <button v-else type="button" class="step-pick" @click="pickSingleJson">Choose</button>
               </div>
-              <div class="drop-copy">
-                <h3>{{ timingPairs.length > 0 ? `${timingPairs.length} pair${timingPairs.length === 1 ? '' : 's'} ready to import` : 'Drop timings JSON (audio optional)' }}</h3>
-                <p><span class="browse-link">Browse files</span> — add a timings JSON, its same-named audio is optional</p>
-                <span class="formats">JSON · MP3 · WAV · M4A · FLAC · OGG</span>
+
+              <div class="flow-step" :class="{ done: Boolean(singlePair?.audio), locked: !singlePair?.json }">
+                <span class="step-index">{{ singlePair?.audio ? '✓' : '2' }}</span>
+                <div class="step-copy">
+                  <span class="step-title">Recitation audio</span>
+                  <span class="step-file" :title="singlePair?.audio?.name || ''">
+                    {{ singlePair?.audio?.name || (singlePair?.json ? 'Choose the matching audio' : 'Add the JSON first') }}
+                  </span>
+                </div>
+                <button
+                  v-if="singlePair?.audio"
+                  type="button"
+                  class="step-clear"
+                  title="Remove audio"
+                  aria-label="Remove audio"
+                  @click="clearSingleAudio"
+                >
+                  <X :size="12" />
+                </button>
+                <button
+                  v-else
+                  type="button"
+                  class="step-pick"
+                  :disabled="!singlePair?.json"
+                  @click="pickSingleAudio"
+                >
+                  Choose
+                </button>
               </div>
+
+              <p class="single-hint">JSON first, then its audio — or drop both here.</p>
             </div>
 
             <!-- Batch: pick a folder -->
@@ -281,9 +315,9 @@
                 <FolderTree :size="24" />
               </div>
               <div class="drop-copy">
-                <h3>Import every pair in a folder</h3>
-                <p><span class="browse-link">Choose a folder</span> — each audio file needs a same-named JSON next to it</p>
-                <span class="formats">001.mp3 + 001.json · 002.mp3 + 002.json · …</span>
+                <h3>Import a folder</h3>
+                <p><span class="browse-link">Choose a folder</span> — JSONs pair with same-named audio</p>
+                <span class="formats">001.json + 001.mp3 · 002.json + 002.mp3</span>
               </div>
             </div>
 
@@ -400,9 +434,9 @@
                 </span>
               </div>
               <div class="scan-list">
-                <div v-for="f in scannedFiles.slice(0, 15)" :key="f.full_path || f.name" class="scan-row">
+                <div v-for="f in scannedFiles.slice(0, 15)" :key="f.full_path" class="scan-row">
                   <FileAudio :size="12" />
-                  <span class="scan-name">{{ f.name || f.rel_path }}</span>
+                  <span class="scan-name" :title="f.rel_path">{{ f.name }}</span>
                   <span class="scan-size">{{ formatBytes(f.size) }}</span>
                 </div>
                 <div v-if="scannedFiles.length > 15" class="scan-more">
@@ -525,8 +559,7 @@
                 <Check :size="28" />
               </div>
             </div>
-            <span class="eyebrow">Alignment complete</span>
-            <h3>Timings are ready for review</h3>
+            <h3>Timings ready</h3>
             <p class="complete-copy">{{ statusMessage }}</p>
             <div class="complete-stats">
               <div class="stat">
@@ -563,7 +596,6 @@
           </template>
 
           <template v-else-if="isComplete">
-            <span class="footer-note">Your project has been updated.</span>
             <div class="footer-spacer"></div>
             <button type="button" class="btn-run" @click="handleContinueToStudio">
               <span>Open studio</span>
@@ -574,9 +606,9 @@
           <template v-else>
             <span class="footer-note">
               <template v-if="activeMode === 'timings'">
-                {{ importablePairs.length > 0
-                  ? `${importablePairs.length} ready to import${importablePairs.some(p => !p.audio) ? ' · audio can be attached later' : ''}`
-                  : 'Add a timings JSON to import' }}
+                {{ timingInput === 'single'
+                  ? (singleReady ? 'Ready to import' : 'JSON, then audio')
+                  : (importablePairs.length > 0 ? `${importablePairs.length} ready` : 'Choose a folder') }}
               </template>
               <template v-else-if="activeMode === 'align' && alignInput === 'files'">
                 {{ filesQueue.length > 0 ? `${filesQueue.length} ready to align` : 'Select audio to begin' }}
@@ -591,17 +623,17 @@
               v-if="activeMode === 'timings'"
               type="button"
               class="btn-run"
-              :disabled="importablePairs.length === 0"
+              :disabled="timingInput === 'single' ? !singleReady : importablePairs.length === 0"
               @click="startTimingImport"
             >
-              <span>{{ importablePairs.length > 1 ? `Import ${importablePairs.length} recitations` : 'Import' }}</span>
+              <span>Import</span>
             </button>
 
             <button
               v-else-if="activeMode === 'align' && alignInput === 'files'"
               type="button"
               class="btn-run"
-              :disabled="filesQueue.length === 0"
+              :disabled="filesQueue.length === 0 || !selectedRiwayah"
               @click="startFilesAlignmentQueue"
             >
               <span>{{ filesQueue.length > 1 ? `Align ${filesQueue.length} files` : 'Start alignment' }}</span>
@@ -611,7 +643,7 @@
               v-else
               type="button"
               class="btn-run"
-              :disabled="!dirPath || scannedFiles.length === 0"
+              :disabled="!dirPath || scannedFiles.length === 0 || !selectedRiwayah"
               @click="startDirAlignment"
             >
               <span>{{ scannedFiles.length > 1 ? `Align ${scannedFiles.length} files` : 'Start alignment' }}</span>
@@ -685,9 +717,8 @@
 import { ref, computed, onMounted, onUnmounted, watch } from 'vue';
 import { projectStore } from '../services/projectStore';
 import { isEngineInstalled, isTauriEnvironment } from '../services/api';
-import { EXAMPLE_TIMINGS_STRING, TIMING_RULES } from '../services/timingsImport';
 import { useAlignmentRunner, type QueueItem } from '../composables/useAlignmentRunner';
-import { useTimingImporter } from '../composables/useTimingImporter';
+import { useTimingImporter, EXAMPLE_TIMINGS_STRING, TIMING_RULES } from '../composables/useTimingImporter';
 import { 
   AudioWaveform,
   Files,
@@ -723,14 +754,13 @@ const alignInput = ref<'files' | 'dir'>('files');
 const timingInput = ref<'single' | 'batch'>('single');
 const isDragging = ref(false);
 const fastMode = ref(true);
-const selectedRiwayah = ref<string>(projectStore.project?.settings?.riwayah || 'Hafs');
+const selectedRiwayah = ref<string>(projectStore.project?.settings?.riwayah ?? '');
 const isRunning = ref(false);
 const isComplete = ref(false);
 const isAborted = ref(false);
 const errorMessage = ref('');
 const engineMissing = ref(false);
 
-const fileInput = ref<HTMLInputElement | null>(null);
 const consoleBoxRef = ref<HTMLElement | null>(null);
 
 function handleEscape(e: KeyboardEvent) {
@@ -754,7 +784,6 @@ const alignment = useAlignmentRunner(
   selectedRiwayah,
   fastMode,
   consoleBoxRef,
-  fileInput
 );
 
 const {
@@ -781,7 +810,6 @@ const {
   pickDirectory,
   scanDirectory,
   triggerFilePick,
-  onFilesChosen,
   removeQueueItem,
   clearQueue,
   stopBatch,
@@ -803,23 +831,29 @@ const timingImporter = useTimingImporter(
   statusMessage,
   currentStage,
   progressPercent,
-  () => {
+  (info) => {
     projectStore.currentTab.value = 'studio';
     visible.value = false;
     isMinimized.value = false;
     timingImporter.timingPairs.value = [];
+    projectStore.promptForMissingAudio(info.label, info.surahs);
   }
 );
 
 const {
   timingPairs,
+  singlePair,
+  singleReady,
   showFormatHelp,
   importIndex,
   importTotal,
   importCurrentName,
   importablePairs,
   pairNeedsAudio,
-  triggerTimingPick,
+  pickSingleJson,
+  pickSingleAudio,
+  clearSingleJson,
+  clearSingleAudio,
   pickTimingFolder,
   removeTimingPair,
   startTimingImport,
@@ -829,7 +863,8 @@ const {
 
 function onDropTiming(e: DragEvent) {
   isDragging.value = false;
-  timingImporter.onDropTiming(e);
+  if (timingInput.value === 'single') timingImporter.onDropSingle(e);
+  else timingImporter.onDropTiming(e);
 }
 
 watch(isRunning, (running) => {
@@ -866,7 +901,7 @@ function open() {
   speedX.value = 0;
   statusMessage.value = 'Ready';
   stopElapsedTimer();
-  selectedRiwayah.value = projectStore.project?.settings?.riwayah || 'Hafs';
+  selectedRiwayah.value = projectStore.project?.settings?.riwayah ?? '';
   filesQueue.value = [];
   timingPairs.value = [];
   showFormatHelp.value = false;
@@ -931,7 +966,6 @@ function getStepClass(stage: string) {
 function getStatusText(status: QueueItem['status']): string {
   switch (status) {
     case 'pending': return 'Queued';
-    case 'uploading': return 'Uploading';
     case 'aligning': return 'Aligning';
     case 'completed': return 'Complete';
     case 'error': return 'Failed';

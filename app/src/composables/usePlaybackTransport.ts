@@ -3,10 +3,92 @@ import WaveSurfer from 'wavesurfer.js';
 import MinimapPlugin from 'wavesurfer.js/dist/plugins/minimap.esm.js';
 import { projectStore } from '../services/projectStore';
 import { isTauriEnvironment, getAudioStreamUrl, getAudioWaveform, getDuration } from '../services/api';
-import type { AlignedWord } from '../types/aligner';
+import type { AlignedWord, SurahItem } from '../types/aligner';
 
 // In-Memory Waveform Peaks Cache
-const peaksCache = new Map<string, { peaks: number[]; duration: number; url?: string }>();
+const peaksCache = new Map<string, { peaks: number[]; duration: number; url: string }>();
+const PEAK_BUCKETS = 1200;
+const refineInFlight = new Set<string>();
+
+/**
+ * The timeline runs at ~120 px/s, so a fixed low peak count turns the waveform
+ * into blocks. Scale the resolution with the recitation and keep it bounded.
+ */
+function peakCountFor(duration: number, scale = 1): number {
+  if (!(duration > 0)) return PEAK_BUCKETS;
+  return Math.max(600, Math.min(12000, Math.round(duration * 20 * scale)));
+}
+
+/**
+ * Low-rate signed copy of the decoded audio (4 kHz is plenty for a 120 px/s
+ * timeline). The renderer draws real samples from it, so the waveform keeps its
+ * texture instead of flattening into peak blocks.
+ */
+function toDisplayBuffer(channel: Float32Array, sampleRate: number, duration: number, targetRate = 4000): AudioBuffer {
+  const stride = Math.max(1, Math.round(sampleRate / targetRate));
+  const length = Math.max(1, Math.floor(channel.length / stride));
+  const data = new Float32Array(length);
+  for (let index = 0; index < length; index++) data[index] = channel[index * stride];
+  return {
+    duration,
+    length,
+    sampleRate: sampleRate / stride,
+    numberOfChannels: 1,
+    getChannelData: () => data,
+    copyFromChannel: () => {},
+    copyToChannel: () => {},
+  } as unknown as AudioBuffer;
+}
+
+function downsamplePeaks(channel: Float32Array, buckets = PEAK_BUCKETS): number[] {
+  const peaks = new Array<number>(buckets).fill(0);
+  const step = channel.length / buckets;
+  for (let bucket = 0; bucket < buckets; bucket++) {
+    const from = Math.floor(bucket * step);
+    const to = Math.min(channel.length, Math.ceil((bucket + 1) * step));
+    let peak = 0;
+    for (let index = from; index < to; index++) {
+      const value = Math.abs(channel[index]);
+      if (value > peak) peak = value;
+    }
+    peaks[bucket] = Number(peak.toFixed(4));
+  }
+  return peaks;
+}
+
+/**
+ * Rough speech envelope from the word timings, used only until the real audio
+ * is decoded. It lets a remote recitation render and start streaming at once
+ * instead of waiting for a full download.
+ */
+function approximatePeaksFromTimings(
+  surah: SurahItem | null | undefined,
+  durationSeconds: number,
+  buckets = peakCountFor(durationSeconds, 2),
+): number[] | null {
+  if (!surah || !(durationSeconds > 0)) return null;
+  const coverage = new Array<number>(buckets).fill(0);
+  const span = durationSeconds / buckets;
+  let hasSpeech = false;
+  for (const ayah of surah.ayahs ?? []) {
+    for (const segment of ayah.segments ?? []) {
+      for (const word of segment.words ?? []) {
+        if (!Number.isFinite(word.start) || !Number.isFinite(word.end) || word.end <= word.start) continue;
+        hasSpeech = true;
+        const from = Math.max(0, Math.floor(word.start / span));
+        const to = Math.min(buckets - 1, Math.floor(word.end / span));
+        for (let bucket = from; bucket <= to; bucket++) {
+          const bucketStart = bucket * span;
+          const bucketEnd = bucketStart + span;
+          const overlap = Math.min(word.end, bucketEnd) - Math.max(word.start, bucketStart);
+          if (overlap > 0) coverage[bucket] = Math.min(1, coverage[bucket] + overlap / span);
+        }
+      }
+    }
+  }
+  if (!hasSpeech) return null;
+  return coverage.map(value => (value > 0 ? Number((0.2 + Math.min(1, value) * 0.8).toFixed(4)) : 0));
+}
 
 export function usePlaybackTransport(
   waveformMount: Ref<HTMLElement | null>,
@@ -20,6 +102,7 @@ export function usePlaybackTransport(
   let wavesurfer: WaveSurfer | null = null;
   let minimapPlugin: any = null;
   let currentlyLoadedAudioUrl: string | null = null;
+  let approximatePeaksUrl: string | null = null;
   let playbackRafId: number | null = null;
   let lastTimecodeUpdate = 0;
 
@@ -81,7 +164,9 @@ export function usePlaybackTransport(
     if (typeof navigator !== 'undefined' && 'wakeLock' in navigator) {
       try {
         wakeLockSentinel = await (navigator as any).wakeLock.request('screen');
-      } catch {}
+      } catch (error) {
+        console.warn('Screen wake lock unavailable:', error);
+      }
     }
   }
 
@@ -89,7 +174,9 @@ export function usePlaybackTransport(
     if (wakeLockSentinel) {
       try {
         wakeLockSentinel.release();
-      } catch {}
+      } catch (error) {
+        console.warn('Screen wake lock could not be released:', error);
+      }
       wakeLockSentinel = null;
     }
   }
@@ -100,24 +187,26 @@ export function usePlaybackTransport(
     try {
       navigator.mediaSession.setPositionState({
         duration: Math.max(0, duration.value),
-        playbackRate: playbackRate.value || 1.0,
+        playbackRate: playbackRate.value,
         position: Math.min(duration.value, Math.max(0, currentTime.value)),
       });
-    } catch {}
+    } catch (error) {
+      console.warn('Media Session position update failed:', error);
+    }
   }
 
   function updateMediaSession() {
     if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
     const s = projectStore.activeSurah.value;
-    const proj = projectStore.project;
-    const reciter = proj?.reciter || proj?.settings?.reciter_name || 'Quran Reciter';
-    const surahName = s ? `${s.surah_name_arabic || ''} · ${s.surah_name_english || ''}`.trim() : 'Quran Recitation';
+    const project = projectStore.project;
+    const reciter = project?.reciter ?? project?.settings?.reciter_name ?? '';
+    const surahName = s ? [s.surah_name_arabic, s.surah_name_english].filter(Boolean).join(' · ') : 'Quran Recitation';
 
     try {
       navigator.mediaSession.metadata = new MediaMetadata({
-        title: surahName || 'Quran Recite2Text',
+        title: surahName,
         artist: reciter,
-        album: proj?.project_name || 'Quran Recitations',
+        album: project?.project_name ?? '',
         artwork: [
           { src: '/logo.png', sizes: '512x512', type: 'image/png' }
         ]
@@ -125,8 +214,8 @@ export function usePlaybackTransport(
 
       navigator.mediaSession.setActionHandler('play', () => { togglePlay(); });
       navigator.mediaSession.setActionHandler('pause', () => { togglePlay(); });
-      navigator.mediaSession.setActionHandler('seekbackward', (details) => { skipBackward(details?.seekOffset || 3); });
-      navigator.mediaSession.setActionHandler('seekforward', (details) => { skipForward(details?.seekOffset || 3); });
+      navigator.mediaSession.setActionHandler('seekbackward', (details) => { skipBackward(details?.seekOffset ?? 3); });
+      navigator.mediaSession.setActionHandler('seekforward', (details) => { skipForward(details?.seekOffset ?? 3); });
       navigator.mediaSession.setActionHandler('seekto', (details) => {
         if (details.seekTime !== undefined && wavesurfer) {
           wavesurfer.setTime(details.seekTime);
@@ -139,7 +228,9 @@ export function usePlaybackTransport(
       navigator.mediaSession.setActionHandler('previoustrack', () => { projectStore.jumpToPrevAyah(); });
       navigator.mediaSession.setActionHandler('nexttrack', () => { projectStore.jumpToNextAyah(); });
       syncMediaSessionPosition();
-    } catch {}
+    } catch (error) {
+      console.warn('Media Session update failed:', error);
+    }
   }
 
   function handleThemeChanged() {
@@ -152,14 +243,25 @@ export function usePlaybackTransport(
       waveDim: read('--wave-base-dim', '#333338'),
       cursor: read('--playhead-color', '#ffffff'),
     };
-    try { wavesurfer.setOptions({ waveColor: next.wave, progressColor: next.accent, cursorColor: next.cursor }); } catch {}
-    try { (minimapPlugin as unknown as { setOptions: (o: object) => void } | null)?.setOptions?.({ waveColor: next.waveDim, progressColor: next.accent, cursorColor: next.cursor }); } catch {}
+    try {
+      wavesurfer.setOptions({ waveColor: next.wave, progressColor: next.accent, cursorColor: next.cursor });
+    } catch (error) {
+      console.warn('WaveSurfer theme update failed:', error);
+    }
+    try {
+      (minimapPlugin as unknown as { setOptions: (options: object) => void } | null)?.setOptions?.({
+        waveColor: next.waveDim,
+        progressColor: next.accent,
+        cursorColor: next.cursor,
+      });
+    } catch (error) {
+      console.warn('Minimap theme update failed:', error);
+    }
   }
 
   function updateViewportDimensions() {
-    if (waveformMount.value) {
-      viewportClientWidth.value = waveformMount.value.clientWidth || 800;
-    }
+    const width = waveformMount.value?.clientWidth;
+    if (width !== undefined && width > 0) viewportClientWidth.value = width;
   }
 
   function syncTrackScroll() {
@@ -210,6 +312,9 @@ export function usePlaybackTransport(
       cursorColor: tokens.cursor,
       cursorWidth: 1.5,
       height: 105,
+      // Peaks are absolute amplitudes; auto-normalising a viewport turns a loud
+      // sustained passage into a solid block.
+      normalize: false,
       minPxPerSec: zoomLevel.value,
       autoScroll: true,
       autoCenter: true,
@@ -225,7 +330,11 @@ export function usePlaybackTransport(
       startPlaybackClock();
       updateMediaSession();
       if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
-        try { navigator.mediaSession.playbackState = 'playing'; } catch {}
+        try {
+          navigator.mediaSession.playbackState = 'playing';
+        } catch (error) {
+          console.warn('Media Session playback state update failed:', error);
+        }
       }
       syncMediaSessionPosition();
       void requestWakeLock();
@@ -237,7 +346,11 @@ export function usePlaybackTransport(
       stopPlaybackClock();
       releaseWakeLock();
       if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
-        try { navigator.mediaSession.playbackState = 'paused'; } catch {}
+        try {
+          navigator.mediaSession.playbackState = 'paused';
+        } catch (error) {
+          console.warn('Media Session playback state update failed:', error);
+        }
       }
       syncMediaSessionPosition();
     });
@@ -259,7 +372,11 @@ export function usePlaybackTransport(
 
     wavesurfer.on('ready', () => {
       hasAudioLoaded.value = true;
-      duration.value = wavesurfer?.getDuration() || 0;
+      persistDecodedPeaks();
+      const loadedDuration = wavesurfer?.getDuration();
+      if (typeof loadedDuration === 'number' && Number.isFinite(loadedDuration)) {
+        duration.value = loadedDuration;
+      }
       updateViewportDimensions();
       syncTrackScroll();
       updatePlayheadDirect(currentTime.value);
@@ -285,149 +402,204 @@ export function usePlaybackTransport(
 
   let inFlightLoadUrl: string | null = null;
 
+  function validatePeaks(value: unknown): number[] {
+    if (!Array.isArray(value) || value.length === 0 || value.some(peak =>
+      typeof peak !== 'number' || !Number.isFinite(peak))) {
+      throw new Error('Waveform peaks must be a non-empty array of finite numbers.');
+    }
+    return value as number[];
+  }
+
+  async function fetchRemotePeaks(waveformUrl: string): Promise<{ peaks: number[]; duration: number }> {
+    const response = await fetch(waveformUrl);
+    if (!response.ok) throw new Error(`Could not read waveform peaks (HTTP ${response.status}).`);
+    const data: unknown = await response.json();
+
+    if (Array.isArray(data)) return { peaks: validatePeaks(data), duration: 0 };
+    if (typeof data === 'object' && data !== null) {
+      const record = data as Record<string, unknown>;
+      const duration = typeof record.duration === 'number' && Number.isFinite(record.duration) ? record.duration : 0;
+      return { peaks: validatePeaks(record.peaks), duration };
+    }
+    throw new Error('Waveform peaks JSON must be an array or an object with a peaks array.');
+  }
+
+  function resolveStreamUrl(url: string, filePath?: string | null): string {
+    const source = url.trim();
+    if (/^(blob|data|https?):/.test(source)) return source;
+
+    const nativePath = filePath?.trim() ?? '';
+    if (nativePath.length > 0) return getAudioStreamUrl(nativePath);
+    throw new Error(`Unsupported audio source: ${source}`);
+  }
+
+  /**
+   * A streamed remote recitation can play before its waveform is known. Decode
+   * it once in the background, then swap the approximate envelope for the real
+   * peaks and remember them for the next open.
+   */
+  async function refineStreamedPeaks(streamUrl: string) {
+    if (refineInFlight.has(streamUrl)) return;
+    refineInFlight.add(streamUrl);
+    try {
+      const response = await fetch(streamUrl);
+      if (!response.ok) return;
+      const bytes = await response.arrayBuffer();
+      const AudioContextCtor = window.AudioContext ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!AudioContextCtor) return;
+      const context = new AudioContextCtor();
+      try {
+        const buffer = await context.decodeAudioData(bytes);
+        const channel = buffer.getChannelData(0);
+        const seconds = Number(buffer.duration.toFixed(3));
+        peaksCache.set(streamUrl, {
+          peaks: downsamplePeaks(channel, peakCountFor(seconds, 2)),
+          duration: seconds,
+          url: streamUrl,
+        });
+        projectStore.recordPeaksForAudioUrl(streamUrl, downsamplePeaks(channel, peakCountFor(seconds)), seconds);
+        if (currentlyLoadedAudioUrl === streamUrl && wavesurfer) {
+          approximatePeaksUrl = null;
+          duration.value = seconds;
+          const display = toDisplayBuffer(channel, buffer.sampleRate, seconds);
+          // Render the decoded samples directly: peaks alone look like blocks at
+          // this zoom. `decodedData` keeps zoom re-renders on the same samples.
+          (wavesurfer as unknown as { decodedData: AudioBuffer }).decodedData = display;
+          await wavesurfer.getRenderer().render(display);
+        }
+      } finally {
+        void context.close().catch(() => {});
+      }
+    } catch (error) {
+      console.warn('Audio is streaming, but its precise waveform could not be decoded:', error);
+    } finally {
+      refineInFlight.delete(streamUrl);
+    }
+  }
+
+  /** Keep decoded peaks with the surah so exports (and Hugging Face) stay fast to reopen. */
+  function persistDecodedPeaks() {
+    if (approximatePeaksUrl !== null && approximatePeaksUrl === currentlyLoadedAudioUrl) return;
+    const surah = projectStore.activeSurah.value;
+    if (!surah || !wavesurfer) return;
+    try {
+      // A synthetic peaks buffer has exactly as many samples as its peak array;
+      // only a real decode can provide a sharper waveform than what we have.
+      const decoded = wavesurfer.getDecodedData();
+      if (!decoded || decoded.length <= Math.max(1, surah.peaks?.length ?? 0) * 2) return;
+      const seconds = wavesurfer.getDuration();
+      const [peaks] = wavesurfer.exportPeaks({ channels: 1, maxLength: peakCountFor(seconds) });
+      if (peaks && peaks.length > 0) projectStore.recordAudioPeaks(peaks, seconds);
+    } catch (error) {
+      console.warn('Could not capture waveform peaks for reuse:', error);
+    }
+  }
+
   async function loadAudioUrl(
-    url: string, 
-    filePath?: string | null, 
-    waveformUrl?: string | null, 
+    url: string,
+    filePath?: string | null,
+    waveformUrl?: string | null,
     knownDuration?: number | null,
-    precomputedPeaks?: number[] | null
+    precomputedPeaks?: number[] | null,
   ) {
     if (!wavesurfer) return;
 
-    const effectivePath = filePath || projectStore.activeAudioFilePath.value || url;
-    let streamUrl = url;
-
-    if (/^(blob:|data:)/.test(url)) {
-      streamUrl = url;
-    } else if (isTauriEnvironment()) {
-      streamUrl = getAudioStreamUrl(effectivePath || url);
-    } else {
-      if (url && (url.startsWith('http://') || url.startsWith('https://') || url.startsWith('/api') || url.startsWith('blob:'))) {
-        streamUrl = url;
-      } else if (effectivePath) {
-        streamUrl = getAudioStreamUrl(effectivePath);
-      }
-    }
-
-    if (!streamUrl) return;
-
-    // Prevent duplicate concurrent loads of the same URL that would cancel WaveSurfer
+    const streamUrl = resolveStreamUrl(url, filePath);
     if (currentlyLoadedAudioUrl === streamUrl && hasAudioLoaded.value) return;
     if (inFlightLoadUrl === streamUrl) return;
     inFlightLoadUrl = streamUrl;
     currentlyLoadedAudioUrl = streamUrl;
 
     try {
-      // 0. Instant Zero-Bandwidth: Use precomputed peaks from active Surah or argument if available
-      const directPeaks = (precomputedPeaks && precomputedPeaks.length > 0) 
-        ? precomputedPeaks 
+      const directPeaks = precomputedPeaks && precomputedPeaks.length > 0
+        ? precomputedPeaks
         : projectStore.activeSurah.value?.peaks;
 
       if (directPeaks && directPeaks.length > 0) {
-        const explicitDur = knownDuration || projectStore.activeSurah.value?.audio_duration_seconds || 0;
-        if (explicitDur > 0) duration.value = explicitDur;
-        peaksCache.set(streamUrl, { peaks: directPeaks, duration: explicitDur, url: streamUrl });
-        try {
-          await wavesurfer.load(streamUrl, [directPeaks], explicitDur > 0 ? explicitDur : undefined);
-          hasAudioLoaded.value = true;
-          return;
-        } catch (err) {
-          console.debug('Direct precomputed peaks load fallback:', err);
-        }
+        const explicitDuration = knownDuration ?? projectStore.activeSurah.value?.audio_duration_seconds ?? 0;
+        if (explicitDuration > 0) duration.value = explicitDuration;
+        peaksCache.set(streamUrl, { peaks: directPeaks, duration: explicitDuration, url: streamUrl });
+        await wavesurfer.load(
+          streamUrl,
+          [directPeaks],
+          explicitDuration > 0 ? explicitDuration : undefined,
+        );
+        hasAudioLoaded.value = true;
+        return;
       }
 
-      // 1. Fetch remote precomputed peaks if provided and not yet cached (Bandwidth Saver)
-      if (waveformUrl && !peaksCache.has(waveformUrl) && !peaksCache.has(streamUrl)) {
-        try {
-          const res = await fetch(waveformUrl);
-          if (res.ok) {
-            const json = await res.json();
-            const remotePeaks: number[] = Array.isArray(json) 
-              ? json 
-              : (Array.isArray(json.data) ? json.data : (Array.isArray(json.peaks) ? json.peaks : []));
-            const remoteDur = Number(json.duration) || knownDuration || 0;
-            if (remotePeaks.length > 0) {
-              peaksCache.set(streamUrl, { peaks: remotePeaks, duration: remoteDur, url: streamUrl });
-              peaksCache.set(waveformUrl, { peaks: remotePeaks, duration: remoteDur, url: streamUrl });
-            }
-          }
-        } catch (e) {
-          console.debug('Failed to fetch remote waveform peaks:', e);
-        }
-      }
-
-      // 2. Check if peaks exist in in-memory cache
-      const cached = peaksCache.get(effectivePath) || peaksCache.get(streamUrl) || (waveformUrl ? peaksCache.get(waveformUrl) : null);
+      const cached = peaksCache.get(streamUrl);
       if (cached) {
-        try {
-          duration.value = cached.duration;
-          await wavesurfer.load(cached.url || streamUrl, [cached.peaks], cached.duration);
-          hasAudioLoaded.value = true;
-          return;
-        } catch {}
+        duration.value = cached.duration;
+        await wavesurfer.load(cached.url, [cached.peaks], cached.duration);
+        hasAudioLoaded.value = true;
+        return;
       }
 
       let peaksData: number[] | null = null;
-      let dur: number | null = knownDuration || null;
+      let durationSeconds: number | null = knownDuration ?? null;
 
-      // 3. In Tauri: Resolve actual local disk path (stripping asset:// or asset.localhost if present)
-      let diskPath = effectivePath;
-      if (diskPath.startsWith('http://asset.localhost/')) {
-        diskPath = decodeURIComponent(diskPath.replace('http://asset.localhost/', ''));
-      } else if (diskPath.startsWith('asset://localhost/')) {
-        diskPath = decodeURIComponent(diskPath.replace('asset://localhost/', ''));
-      } else if (diskPath.startsWith('asset://')) {
-        diskPath = decodeURIComponent(diskPath.replace('asset://', ''));
-      }
-
-      const isLocalDiskFile = isTauriEnvironment() && 
-        diskPath && 
-        !diskPath.startsWith('http://') && 
-        !diskPath.startsWith('https://') && 
-        !diskPath.startsWith('blob:') && 
-        !diskPath.startsWith('data:') && 
-        (diskPath.includes(':') || diskPath.startsWith('/'));
-
-      if (isLocalDiskFile) {
+      if (waveformUrl && !peaksCache.has(waveformUrl)) {
         try {
-          const exactDurationMs = await getDuration(diskPath);
-          if (exactDurationMs > 0) {
-            dur = exactDurationMs / 1000.0;
-            duration.value = dur;
-          }
-        } catch (e) {
-          console.debug('ffprobe exact duration fallback:', e);
-        }
-
-        try {
-          const backendPeaks = await getAudioWaveform(diskPath);
-          if (backendPeaks && backendPeaks.length > 0) {
-            peaksData = backendPeaks;
-            const pcmDuration = backendPeaks.length / 100.0;
-            dur = pcmDuration;
-            duration.value = dur;
-            peaksCache.set(effectivePath, { peaks: backendPeaks, duration: dur, url: streamUrl });
-            peaksCache.set(diskPath, { peaks: backendPeaks, duration: dur, url: streamUrl });
-          }
-        } catch (e) {
-          console.debug('Fast peaks extraction fallback to client WebAudio:', e);
+          const remote = await fetchRemotePeaks(waveformUrl);
+          peaksData = remote.peaks;
+          if (remote.duration > 0) durationSeconds = remote.duration;
+          peaksCache.set(waveformUrl, { peaks: remote.peaks, duration: remote.duration, url: streamUrl });
+        } catch (error) {
+          console.warn('Could not load waveform peaks:', error);
         }
       }
 
-      if (peaksData && dur) {
-        await wavesurfer.load(streamUrl, [peaksData], dur);
+      const nativePath = filePath?.trim() ?? '';
+      const isNativeFile = isTauriEnvironment()
+        && nativePath.length > 0
+        && !/^(blob|data|https?):/.test(nativePath);
+
+      if (isNativeFile) {
+        try {
+          durationSeconds = (await getDuration(nativePath)) / 1000;
+          duration.value = durationSeconds;
+        } catch (error) {
+          console.warn('Exact audio duration unavailable:', error);
+        }
+
+        try {
+          peaksData = await getAudioWaveform(nativePath);
+          durationSeconds = peaksData.length / 100;
+          duration.value = durationSeconds;
+          peaksCache.set(streamUrl, { peaks: peaksData, duration: durationSeconds, url: streamUrl });
+        } catch (error) {
+          console.warn('Native waveform peaks unavailable:', error);
+        }
+      }
+
+      if (peaksData && durationSeconds !== null && durationSeconds > 0) {
+        await wavesurfer.load(streamUrl, [peaksData], durationSeconds);
+      } else if (/^https?:/i.test(streamUrl)) {
+        const streamDuration = durationSeconds
+          ?? projectStore.activeSurah.value?.audio_duration_seconds
+          ?? 0;
+        const approximate = approximatePeaksFromTimings(projectStore.activeSurah.value, streamDuration);
+        if (approximate) {
+          // Peaks make WaveSurfer skip its fetch+decode step, so the audio element
+          // streams the file while the waveform draws immediately.
+          approximatePeaksUrl = streamUrl;
+          duration.value = streamDuration;
+          await wavesurfer.load(streamUrl, [approximate], streamDuration);
+          void refineStreamedPeaks(streamUrl);
+        } else {
+          await wavesurfer.load(streamUrl);
+        }
       } else {
         await wavesurfer.load(streamUrl);
       }
       hasAudioLoaded.value = true;
-    } catch (loadErr: any) {
-      if (loadErr?.name !== 'AbortError') {
-        console.error('Failed to load streamUrl into WaveSurfer:', loadErr);
+    } catch (loadError) {
+      if (!(loadError instanceof Error && loadError.name === 'AbortError')) {
+        console.error('Failed to load audio:', loadError);
       }
     } finally {
-      if (inFlightLoadUrl === streamUrl) {
-        inFlightLoadUrl = null;
-      }
+      if (inFlightLoadUrl === streamUrl) inFlightLoadUrl = null;
     }
   }
 
@@ -435,20 +607,13 @@ export function usePlaybackTransport(
     if (!wavesurfer) return;
     const media = (wavesurfer as any).getMediaElement?.();
     const hasSource = !!(media?.src || currentlyLoadedAudioUrl);
-    if (!hasSource) {
-      console.warn('Playback paused: no audio source loaded');
-      return;
-    }
+    if (!hasSource) return;
 
-    if (!hasAudioLoaded.value && (wavesurfer.getDuration() > 0 || duration.value > 0)) {
+    if (!hasAudioLoaded.value && wavesurfer.getDuration() > 0) {
       hasAudioLoaded.value = true;
     }
 
-    try {
-      wavesurfer.playPause();
-    } catch (err) {
-      console.warn('Playback playPause failed:', err);
-    }
+    wavesurfer.playPause();
   }
 
   function skipBackward(amount: number) {
@@ -458,7 +623,8 @@ export function usePlaybackTransport(
 
   function skipForward(amount: number) {
     if (!wavesurfer) return;
-    wavesurfer.setTime(Math.min(duration.value || wavesurfer.getDuration() || 0, wavesurfer.getCurrentTime() + amount));
+    const end = duration.value > 0 ? duration.value : wavesurfer.getDuration();
+    wavesurfer.setTime(Math.min(end, wavesurfer.getCurrentTime() + amount));
   }
 
   function adjustZoom(delta: number, clientX?: number) {
@@ -503,18 +669,6 @@ export function usePlaybackTransport(
     if (!wavesurfer) return;
     wavesurfer.setPlaybackRate(playbackRate.value);
     projectStore.playbackRate.value = playbackRate.value;
-  }
-
-  function stepPlaybackRate(delta: number) {
-    const current = playbackRate.value;
-    let idx = SPEED_PRESETS.findIndex((s) => Math.abs(s - current) < 0.02);
-    if (idx === -1) {
-      idx = SPEED_PRESETS.findIndex((s) => s >= current);
-      if (idx === -1) idx = SPEED_PRESETS.length - 1;
-    }
-    const nextIdx = Math.max(0, Math.min(SPEED_PRESETS.length - 1, idx + delta));
-    playbackRate.value = SPEED_PRESETS[nextIdx];
-    changePlaybackRate();
   }
 
   let activeRangeListener: ((t: number) => void) | null = null;
@@ -594,7 +748,6 @@ export function usePlaybackTransport(
     adjustZoom,
     updateZoom,
     changePlaybackRate,
-    stepPlaybackRate,
     SPEED_PRESETS,
     auditionSelectedWord,
     auditionAyah,

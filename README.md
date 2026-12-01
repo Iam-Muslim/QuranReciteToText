@@ -1,336 +1,196 @@
 <div align="right" dir="rtl">
 
-<sub>ربنا تقبل منا انك انت السميع العليم &bull; الحمد لله رب العالمين &bull; بفضل الله وبرحمته </sub>
+<sub>ربنا تقبل منا انك انت السميع العليم &bull; الحمد لله رب العالمين &bull; بفضل الله وبرحمته</sub>
 
 </div>
-<img width="1200" height="286" alt="New Project (4)" src="https://github.com/user-attachments/assets/596ee40b-9289-429c-9d49-867f48f39b5e" />
+
+<p align="center">
+  <img src="assets/banner.svg" alt="QuranReciteToText" width="100%" />
+</p>
 
 <div align="center">
 
-# Quran Recite to Text
-### Lightweight CPU Pipeline for Quran Recitation Transcription & Tajweed Alignment
+[![Web Editor](https://img.shields.io/badge/Web%20App-quranrecite.pages.dev-10b981?style=flat-square)](https://quranrecite.pages.dev)
+[![Releases](https://img.shields.io/badge/Desktop%20App-GitHub%20Releases-0f172a?style=flat-square&logo=github)](https://github.com/Iam-Muslim/QuranReciteToText/releases)
+[![Python](https://img.shields.io/badge/Python-3.11+-3776AB?style=flat-square&logo=python&logoColor=white)](https://python.org)
+[![Runtime](https://img.shields.io/badge/ONNX-Zipformer2%20INT8-005CED?style=flat-square)](https://onnxruntime.ai)
 
-[![Python Version](https://img.shields.io/badge/Python-3.11-3776AB?logo=python&logoColor=white)](https://python.org)
-[![Inference Engine](https://img.shields.io/badge/Inference-TajweedFormer%20V4%20C--Engine-005CED?logo=c&logoColor=white)](https://quranlab.ai)
-[![Speed](https://img.shields.io/badge/Speed-20x%20--%2040x%20RTF%20(CPU)-brightgreen)](#benchmarks)
-
-<br/>
-
-<img width="560" alt="QuranReciteToText Preview" src="https://github.com/user-attachments/assets/ae615cf9-9d1b-493a-a706-f845c1a2fc56" />
-
-<br/>
-<br/>
-
-<p align="center">
-  <a href="#features">Features</a> &bull;
-  <a href="#model-setup">Model Setup</a> &bull;
-  <a href="#quick-start">Quick Start</a> &bull;
-  <a href="#cli-usage">CLI Usage</a> &bull;
-  <a href="#batch-directory-processing---dir">Batch Processing</a> &bull;
-  <a href="#python-api">Python API</a> &bull;
-  <a href="#output-files">Output Files</a> &bull;
-  <a href="#benchmarks">Benchmarks</a>
+<p>
+  <a href="#studio-app-web--desktop">Studio App</a> &bull;
+  <a href="#what-it-produces">What It Produces</a> &bull;
+  <a href="#building-the-app">Build App</a> &bull;
+  <a href="#cli--python-pipeline">CLI &amp; Python</a> &bull;
+  <a href="#output-schema">Output Schema</a> &bull;
+  <a href="#benchmarks">Benchmarks</a> &bull;
+  <a href="#license-لوجه-الله-تعالى">License</a>
 </p>
 
 </div>
 
 ---
 
-## Features
+Offline Quranic recitation transcription and forced alignment powered by **Zipformer2 INT8 ONNX** (`zipformer_p_arabic_v3.int8.onnx`) and **Silero VAD**, paired with a visual **Aligner Editor** for verifying, editing, and publishing word- and letter-level datasets.
 
-- **TajweedFormer V4 Native C-Engine**: Powered by the exact TajweedFormer V4 acoustic model and portable C runtime (`zf_tajweed.dll`) for ultra-fast, 20ms fine timing, and sub-frame accurate word and Tajweed phoneme boundaries.
-- **Word & Letter Timestamps**: Millisecond-accurate start and end boundaries for each word and its individual Tajweed phonemes.
-- **Automatic Surah & Ayah Detection**: Identifies recited verses automatically from audio without needing text input or prior labels.
-- **Batch Directory Processing**: Recursively processes folders of audio or video recitations, preserving folder trees, exporting per-file `<stem>.json` files, and generating merged `all_surahs.json` sets.
-- **Handles Pauses, Restarts & Repetitions**: Sequence matcher natively tracks reciter pauses (*Waqf*), restarts (*Ibtida'*), and repeated verses (*Takrar*) without breaking timeline alignment.
-- **Tajweed Acoustic VAD ("Madd Guardian")**: Specialized silence detection protects prolonged vowels (*Madd* 2/4/6 counts) and plosive stop closures (*Qalqalah*).
-- **Tajweed Boundary Repair**: Automatically reconciles cross-word assimilations like Idgham (with/without Ghunnah), Iqlab, and Shaddah.
-- **Prayer & Taraweeh Compatible**: Handles Istiaadha, Basmalah, and prayer Takbeers (`الله أكبر`) without distorting verse alignment.
-- **Fast CPU Inference (15x–30x RTF)**: Runs offline on consumer CPUs using the exact native C TajweedFormer inference engine. No GPU or PyTorch required.
-- **100% Offline & Private**: Zero external cloud calls, telemetry, or network dependencies.
+## Studio App (Web & Desktop)
+
+Instead of editing raw JSON or running everything from the terminal, use the **Quran Recite2Text Studio**:
+
+- **Web Editor (Desktop & Mobile)**: [**quranrecite.pages.dev**](https://quranrecite.pages.dev)
+  Inspect and verify aligned recitations directly in your browser on desktop or mobile. Import audio + timing JSON, review flagged boundaries, nudge timestamps on the waveform, and export clean datasets.
+- **Desktop App (`.exe` / Linux)**: [**GitHub Releases**](https://github.com/Iam-Muslim/QuranReciteToText/releases)
+  Download the Tauri desktop release (`QuranRecite2Text.Windows` / `QuranRecite2Text.Linux`) to run the local alignment engine directly from the GUI with real-time progress—no terminal commands required.
+
+### App Capabilities
+
+- **Waveform & Mushaf Editor**: Interactive `wavesurfer.js` timeline synced to the Mushaf view. Play/pause, zoom, nudge word boundaries (`[` / `]` for ±10 ms, `Shift+[` / `Shift+]` for ±50 ms), split, merge, edit, or delete words with full Undo/Redo.
+- **Confidence Auditor**: Automatically flags low-confidence words, gaps, or overlaps in an Issues Drawer (`Tab` to jump to the next issue).
+- **Hugging Face Sync**: Fetch existing reciter projects from Hugging Face or upload aligned surah JSONs and audio directly from the app (`@huggingface/hub`, targeting `TheGreatQuran/Quran-recite2text` or your own dataset repo).
+- **Dataset Export**: Export canonical per-surah JSON (`001.json`), merged project JSON, or full dataset ZIP archives.
 
 ---
 
-## Model Setup (QuranLab TajweedFormer V4)
+## What It Produces
 
-QuranReciteToText uses the **TajweedFormer V4** neural acoustic model architecture developed by [QuranLab](https://quranlab.ai).
+- **Word & Letter/Phoneme Datasets**: Millisecond-accurate start/end boundaries (and peak frames) for every word and its underlying Arabic phonemes—ready for **word-by-word Mushaf highlighting** in Quran apps or **training acoustic/Tajweed models**.
+- **Automatic Surah & Ayah Detection**: Identifies recited verses from audio alone using Myers bit-parallel matching and DTW sequence alignment—no text prompt required.
+- **Handles Real Recitations**: Tracks reciter pauses (*Waqf*), restarts (*Ibtida'*), repeated verses (*Takrar*), Isti'adha, Basmalah, and prayer Takbeers.
+- **Tajweed-Aware VAD**: Silero VAD + autocorrelation Madd guard protects held vowels (*Madd*) and stop closures (*Qalqalah*) from premature cuts.
+- **Cross-Qiraat Mapping**: Translates coordinates and verse splits/merges across Hafs, Warsh, Qalun, Al-Duri, Al-Susi, Al-Bazzi, Qunbul, Shu'bah, Hisham, and Ibn Wardan (`data/mappings/`).
+- **100% Offline CPU Inference**: All ONNX weights (`zipformer_p_arabic_v3.int8.onnx`, `silero_vad_half.onnx`) and `tokens.txt` are included in `data/onnx/`. No GPU or external model downloads needed.
 
-> [!IMPORTANT]
-> **No Automated Model Downloads**: To keep this repository lightweight, clean, and 100% offline, TajweedFormer V4 model files are **not bundled in Git** and are **never downloaded automatically** in the background. You must obtain the model files from [quranlab.ai](https://quranlab.ai) and place them in the `data/model/` folder.
+---
 
-### Required Model Directory Structure
+## Building the App
 
-Ensure the model files from [quranlab.ai](https://quranlab.ai) are placed in `data/model/` as follows:
+Prerequisites: **Node.js 20+**. For the Tauri desktop build, also install **Rust** (`rustup`) and place `ffmpeg` / `ffprobe` binaries in `app/src-tauri/binaries/` (see [`.github/workflows/release.yml`](.github/workflows/release.yml)).
 
-```text
-QuranReciteToText/
-└── data/
-    ├── bin/
-    │   └── zf_tajweed.dll              # Windows native C inference runtime
-    └── model/
-        ├── tokens.txt                  # 38-token Tajweed acoustic vocabulary
-        ├── expected_tj3.zfx            # Precomputed reference phonemes for all 114 Surahs
-        ├── frontend.zfw                # Shared audio front-end filterbank feature weights
-        ├── layers.zfw                  # Core TajweedFormer acoustic model weights (~65 MB)
-        ├── calibration.json            # Model calibration thresholds & head params
-        └── c24_l256/                   # Primary execution context (recommended)
-            ├── frames.zfw              # Context frame buffer weights
-            ├── model_engine2.onnx      # ONNX execution graph
-            ├── model_engine2.onnx.zfg  # Compiled fast execution graph definition
-            └── model_engine2.onnx.zfg.bin # Binary graph parameters
+```bash
+cd app
+npm install
+
+# Run web editor locally (mobile-compatible)
+npm run dev
+
+# Build static web bundle (app/dist)
+npm run build
+
+# Run or build Tauri desktop app (.exe / AppImage / .deb)
+npm run tauri dev
+npm run tauri build
 ```
 
-### Required Files Breakdown
-
-| File / Folder | Purpose & Specification |
-| :--- | :--- |
-| **`tokens.txt`** | Vocabulary mapping of the 38 acoustic tokens: blank (`<blk>`), word delimiter (`|`), Arabic consonants, short vowels (`a`, `i`, `u`), and long vowels (`aa`, `ii`, `uu`). |
-| **`expected_tj3.zfx`** | Compact binary reference containing the canonical expected phoneme sequence for every Ayah across all 114 Surahs. |
-| **`frontend.zfw`** | Filterbank and feature extraction neural weights used by the native C-engine. |
-| **`layers.zfw`** | Deep acoustic transformer weights common across all context window configurations. |
-| **`c24_l256/`** | The recommended inference context (24-frame / 480ms chunk size, 256-frame / 10.2s left context) delivering optimum phoneme accuracy and high RTF speed. |
-| **`calibration.json`** | Model calibration parameters for fine confidence thresholds. |
-| **`data/bin/zf_tajweed.dll`** | Native C runtime library for Windows (or `libzf_tajweed.so` on Linux) delivering 20ms fine timing without PyTorch or external heavy runtimes. |
-
-*(Note: The lightweight Silero VAD model at `data/onnx/silero_vad_half.onnx` is automatically fetched if not present).*
-
 ---
 
-## Quick Start
+## CLI & Python Pipeline
+
+### Setup
+
+Requires **Python 3.11+** and `ffmpeg` on `PATH` (for non-WAV media formats).
 
 ```bash
 git clone https://github.com/Iam-Muslim/QuranReciteToText.git
 cd QuranReciteToText
-
-# 1. Place the TajweedFormer V4 model files in data/model/ (see Model Setup above)
-
-# 2. Process a single audio/video file
-python run.py --audio recitation.mp3
-
-# 3. Or process an entire folder recursively
-python run.py --dir ./my_recitations
+pip install -r requirements.txt
 ```
 
-**Supported Media Formats**:
-- **Audio**: `.mp3`, `.wav`, `.m4a`, `.flac`, `.ogg`, `.opus`, `.aac`, `.wma`, `.aiff`
-- **Video Containers**: `.webm`, `.mp4`, `.mkv`, `.mov`, `.avi`, `.m4v`, `.flv`
-
----
-
-## CLI Usage
+### CLI Usage
 
 ```bash
-# 1. Single file alignment
+# Single audio or video file (outputs to ./output/)
 python run.py --audio recitation.mp3
 
-# 2. Batch directory processing (recursive)
-python run.py --dir ./my_recitations
+# Batch process a directory recursively (mirrors folder tree + generates all_surahs.json)
+python run.py --dir ./recitations --fast
 
-# 3. Maximum CPU throughput (parallel workers)
-python run.py --audio recitation.mp3 --fast
-python run.py --dir ./my_recitations --fast
+# Specify a Qiraat tradition (default: hafs)
+python run.py --audio warsh_recitation.mp3 --qiraat warsh --fast
 
-# 4. Stream real-time JSON progress for frontends / APIs
+# Stream JSON progress lines for frontends/automation
 python run.py --audio recitation.mp3 --fast --progress
-python run.py --dir ./my_recitations --fast --progress
 
-# 5. Canonical qiraat translation (Warsh, Qalun, Al-Duri, etc.)
-python run.py --audio recitation_warsh.mp3 --qiraat warsh
-python run.py --dir ./warsh_recitations --qiraat warsh --fast
-
-# 6. Interactive prompt (drag & drop file or folder)
+# Interactive mode (prompts for file or folder path)
 python run.py
 ```
 
-### Options
-
-| Option | Description |
+| Flag | Description |
 | :--- | :--- |
-| `--audio <path>` | Path to a single input recitation file (`.mp3`, `.wav`, `.webm`, etc.). Mutually exclusive with `--dir`. |
-| `--dir <folder>` | Path to a directory for recursive batch processing. Preserves subfolders, outputs `<stem>.json` for each file, and creates `all_surahs.json`. |
-| `--fast` | Auto-configures parallel workers for maximum CPU throughput. |
-| `--qiraat <name>` | Canonical recitation tradition (`hafs` (default), `warsh`, `qaloon`, `duri`, `susi`, `bazzi`, `qunbul`, `shubah`, `hisham`, `ibn_wardan`). Translates verse numbers, verse splits, and merges to the reciter's Mushaf with 0-overhead bypass for Hafs. |
-| `--progress` | Streams single-line JSON events to stdout for frontends/UIs/APIs. |
+| `--audio <path>` | Single input file (`.mp3`, `.wav`, `.m4a`, `.flac`, `.ogg`, `.opus`, `.mp4`, `.webm`, `.mkv`, etc.). |
+| `--dir <folder>` | Recursive batch directory processing. Outputs `<stem>.json` per file and `all_surahs.json` per folder. |
+| `--fast` | Auto-configures parallel segment workers and intra-op ONNX threads for your CPU. |
+| `--workers <n>` | Override parallel segment worker count. |
+| `--threads <n>` | Override ONNX intra-op thread count. |
+| `--qiraat <name>` | Target tradition (`hafs`, `warsh`, `qaloon`, `duri`, `susi`, `bazzi`, `qunbul`, `shubah`, `hisham`, `ibn_wardan`, etc.). |
+| `--progress` | Emit newline-delimited JSON progress events to `stdout`. |
 
-<details>
-<summary><small>View sample JSON progress streams (--progress)</small></summary>
-
-**Single-File Mode:**
-```json
-{"stage": "vad", "elapsed": 0.35}
-{"stage": "transcribing", "percent": 50.0, "elapsed": 1.2, "speed_x": 32.0}
-{"stage": "transcribing", "percent": 100.0, "elapsed": 2.4, "speed_x": 31.5}
-{"stage": "completed", "audio_duration": 112.5, "processing_time": 3.8, "total_time": 4.1, "real_time_factor": 27.4}
-```
-
-**Batch Directory Mode:**
-```json
-{"stage": "batch_start", "total_files": 114}
-{"stage": "batch_file_done", "index": 1, "total": 114, "file": "001.mp3", "saved": "output/001.json", "elapsed": 1.25}
-{"stage": "batch_file_done", "index": 2, "total": 114, "file": "002.webm", "saved": "output/002.json", "elapsed": 12.40}
-{"stage": "batch_completed", "total_files": 114, "succeeded": 114, "failed": 0, "total_time": 128.5}
-```
-
-</details>
-
----
-
-## Batch Directory Processing (`--dir`)
-
-When processing collections of recitations, `--dir` scans the target folder recursively, mirrors the folder hierarchy into `output/`, and creates clean production JSON files.
-
-### Folder Mapping
-
-```text
-Input Directory (e.g. ./my_audio):
-my_audio/
-├── 001.mp3
-├── 002.webm
-└── reciter_husary/
-    ├── 112.m4a
-    └── 114.wav
-
-Output Directory (./output):
-output/
-├── 001.json                 # Aligned Surah 1 (same schema as output.json)
-├── 002.json                 # Aligned Surah 2
-├── all_surahs.json          # Consolidated & sorted Surahs for root level
-└── reciter_husary/
-    ├── 112.json             # Aligned Surah 112
-    ├── 114.json             # Aligned Surah 114
-    └── all_surahs.json      # Consolidated & sorted Surahs for reciter_husary
-```
-
-### Batch Output Rules
-1. **Stem-Matched JSON**: Every media file outputs an individual JSON named after its filename stem (`1.mp3` $\rightarrow$ `1.json`, `recitation.webm` $\rightarrow$ `recitation.json`). Each file shares the exact canonical schema with `output.json`.
-2. **Consolidated `all_surahs.json`**: Generated in each directory folder containing media. All Surahs are sorted numerically ($1 \dots 114$) with Ayahs ordered sequentially, preserving each Surah's `intro` (Basmalah / Isti'adha).
-3. **Clean Output**: Debug files (`raw_transcription.json`, `recovered_speech.json`, etc.) are omitted during batch runs to keep directories neat and compact.
-
-### Common Batch Scenarios
-
-#### Scenario 1: Complete Quran / Surah Collection
-Transcribe a flat folder of Surahs (`001.mp3` through `114.mp3`):
-```bash
-python run.py --dir ./quran_audio --fast
-```
-*Result*: Produces `001.json` ... `114.json` plus a single unified `all_surahs.json` containing the entire aligned Quran.
-
-#### Scenario 2: Multi-Reciter / Subfolder Organization
-Organize audio by reciter or qiraat:
-```text
-audio/
-├── mishary/
-│   ├── 001.mp3
-│   └── 002.mp3
-└── minshawi/
-    └── 001.mp3
-```
-```bash
-python run.py --dir ./audio --fast
-```
-*Result*: Output structure perfectly mirrors the input: `output/mishary/all_surahs.json` and `output/minshawi/all_surahs.json`.
-
-#### Scenario 3: Mixed Audio & Video Files
-Process mixed folders containing `.mp3`, `.m4a`, and `.webm` video files seamlessly without converting them first:
-```bash
-python run.py --dir ./recordings
-```
-
----
-
-## Python API
+### Python API
 
 ```python
 from src import AudioPipeline
 
-# 1. Initialize pipeline
 pipeline = AudioPipeline()
 pipeline.initialize()
 
-# 2. Option A: Process a single file
 result = pipeline.process_audio_file(
     audio_file_path="recitation.mp3",
-    output_dir="./output"
+    output_dir="./output",
+    qiraat="hafs",
 )
 
-# Access segments, words, and Tajweed phonemes
 for segment in result.segments:
-    print(f"\nSurah {segment.surah_number}, Ayah {segment.ayah} [{segment.start_time:.2f}s -> {segment.end_time:.2f}s]")
+    print(f"Surah {segment.surah_number}, Ayah {segment.ayah} [{segment.start_time:.2f}s -> {segment.end_time:.2f}s]")
     for word in segment.words:
-        print(f"  {word.word:<12} [{word.start:.2f}s -> {word.end:.2f}s] ({word.location})")
+        print(f"  {word.word} [{word.start:.3f}s -> {word.end:.3f}s] ({word.location})")
         for ph in (word.phonemes or []):
-            print(f"    - {ph['phoneme']:<4} [{ph['start']:.2f}s -> {ph['end']:.2f}s]")
+            print(f"    {ph['phoneme']} [{ph['start']:.3f}s -> {ph['end']:.3f}s]")
+```
 
-# 2. Option B: Batch process an entire directory
+Batch directory processing:
+
+```python
 summary = pipeline.process_directory(
-    input_dir="./my_recitations",
+    input_dir="./recitations",
     output_dir="./output",
     live_profile=True,
+    qiraat="hafs",
 )
-print(f"Batch complete: {len(summary['succeeded'])}/{summary['total_files']} files processed successfully.")
 ```
 
 ---
 
-## Output Files
+## Output Schema
 
-Depending on the execution mode, outputs are saved to `./output`:
-
-### Single-File Mode (`--audio`)
-Generates production-ready artifacts in `./output`:
-
-| File | Description |
-| :--- | :--- |
-| **`output.json`** | Canonical JSON with Surahs, Ayahs, words, Uthmani text, locations, and phoneme timings. |
-| **`raw_transcription.json`** | Recognized Tajweed phonemes, timestamps, and detected pause intervals. |
-| **`recovered_speech.json`** | *(Optional)* Diagnostic telemetry of speech gap recovery (only emitted when enabled in `config.py`). |
-
-### Batch Directory Mode (`--dir`)
-Generates clean, production-ready JSON files mirroring the source directory structure:
-
-| File | Description |
-| :--- | :--- |
-| **`<filename>.json`** | Canonical JSON for each media file (uses the exact same schema as `output.json`). |
-| **`all_surahs.json`** | Consolidated and numerically sorted Surahs ($1 \dots 114$) with sequential Ayahs and preserved `intro` for each folder. |
+Single-file runs write `output.json`, `raw_transcription.json`, and `ctc_aligned_phonemes.json` to `./output/` (configurable in [`config.py`](config.py)). Batch runs write `<stem>.json` and `all_surahs.json`.
 
 <details>
-<summary><b>View sample output.json payload</b></summary>
+<summary>Sample <code>output.json</code> structure</summary>
 
 ```json
 {
   "total_surahs": 1,
   "surahs": [
     {
-      "surah": 1,
-      "ayahs": [
-        {
-          "ayah": 1,
-          "start": 0.48,
-          "end": 3.92,
-          "matched_ref": "1:1:1-1:1:4",
-          "segments": [
-            {
-              "segment": 1,
-              "start": 0.48,
-              "end": 3.92,
-              "words": [
-                {
-                  "word": "بِسْمِ",
-                  "location": "1:1:1",
-                  "start": 0.48,
-                  "end": 1.12,
-                  "score": 0.98,
-                  "phonemes": [
-                    { "phoneme": "بِ", "start": 0.48, "end": 0.70 },
-                    { "phoneme": "سْ", "start": 0.70, "end": 0.94 },
-                    { "phoneme": "مِ", "start": 0.94, "end": 1.12 }
-                  ]
-                }
-              ]
-            }
-          ]
-        }
-      ]
+      "surah": 78,
+      "intro": {
+        "start": 0.905,
+        "end": 5.785,
+        "transcribed_text": "بِسمِ للَااهِ ررَحمَاانِ ررَحِۦۦۦۦم",
+        "words": [
+          {
+            "word": "بِسْمِ",
+            "location": "1:1:1",
+            "ref": "بِسمِ",
+            "start": 0.905,
+            "end": 1.745,
+            "score": 1.0,
+            "phonemes": [
+              { "phoneme": "بِ", "start": 0.905, "end": 1.105, "peak_timestamp": 0.945, "peak_frame": 30 },
+              { "phoneme": "س", "start": 1.105, "end": 1.305, "peak_timestamp": 1.145, "peak_frame": 35 },
+              { "phoneme": "مِ", "start": 1.305, "end": 1.745, "peak_timestamp": 1.305, "peak_frame": 39 }
+            ]
+          }
+        ]
+      },
+      "ayahs": [ ... ]
     }
   ]
 }
@@ -342,37 +202,14 @@ Generates clean, production-ready JSON files mirroring the source directory stru
 
 ## Benchmarks
 
-Tested on a consumer laptop CPU (AMD Ryzen 7 / Intel Core i7, CPU only):
+Evaluated against ground-truth word timestamps across 9 Surahs (4,492 words) in [`benchmark/model_bench/report.txt`](benchmark/model_bench/report.txt):
 
-| Recitation | Audio Duration | Processing Time (`--fast`) | Speed |
-| :--- | :---: | :---: | :---: |
-| Short (Al-Fatiha) | 42s | ~1.3s | **~32x RTF** |
-| Medium (Ar-Rahman) | 14m 20s | ~26s | **~33x RTF** |
+| Metric | Result |
+| :--- | :--- |
+| **Word Start MAE** | **24.91 ms** (`81.4%` within `<= 40.5 ms`) |
+| **Word End MAE** | **44.08 ms** (`73.4%` within `<= 40.5 ms`) |
 
----
-
-## How It Works
-
-The entire pipeline executes in 4 sequential phases:
-
-1. **Phase 1: Silence & VAD Detection**: Chunks audio at natural breath pauses (*Waqf*) while protecting held vowels (*Madd*) and consonant stop closures (*Qalqalah*).
-2. **Phase 2: Acoustic Phoneme Transcribing**: The native C TajweedFormer V4 engine transcribes each chunk into 38-token Tajweed phonemes with direct 20ms-level timing and neural confidence.
-3. **Phase 3:  Text Alignment**: Matches recognized phonemes against the reference  Mushaf using Myers bit-parallel discovery and dynamic sequence alignment to resolve Surah/Ayah and accurate word boundaries.
-4. **Phase 4: JSON Artifact Export**: Generates canonical `output.json` and `raw_transcription.json`.
-
----
-
-<details>
-<summary><b>Tuning & Configuration (config.py)</b></summary>
-
-Parameters can be adjusted in [`config.py`](config.py):
-- `SAMPLE_RATE`: Audio sample rate (default: `16000`).
-- `VAD_MIN_PAUSE_S`: Minimum pause threshold for Waqf splitting (default: `0.20s`).
-- `VAD_MADD_PERIODICITY_TH`: Autocorrelation threshold protecting held Madd vowels (default: `0.45`).
-- `COST_SUBSTITUTION` / `WRAP_PENALTY`: Dynamic sequence matching costs.
-- `DEFAULT_OUTPUT_DIR`: Target export folder (default: `./output`).
-
-</details>
+The Zipformer2 encoder runs at 25 Hz (40 ms frame step, 10 ms fbank hop) with CTC blank-penalty tuning (`CTC_BLANK_PENALTY = 4.0`) and held-blank attribution in [`config.py`](config.py).
 
 ---
 
@@ -384,27 +221,13 @@ Parameters can be adjusted in [`config.py`](config.py):
 
 Before viewing, using, distributing, or modifying any part of this repository, you explicitly agree to the following covenants:
 
-1. **100% Free to End Users**:
-   You may use, study, and redistribute this software or its logic **ONLY** in applications and services that are completely free of charge to all end users forever.
-2. **Strict Prohibition on Commercialization & Profit**:
-   You are **STRICTLY FORBIDDEN** from selling this application, placing it behind paywalls, subscription models, in-app purchases, charging download fees, monetizing it with advertisements (AdMob, Unity Ads, etc.), or extracting any financial revenue from this codebase, models, or outputs.
-3. **Pass-Through**:
-   These terms are immutable and strictly pass on to any fork, derivative work, or redistributed component.
+1. **100% Free to End Users**: You may use, study, and redistribute this software or its logic **only** in applications and services that are completely free of charge to all end users forever.
+2. **No Commercialization or Profit**: You are **strictly forbidden** from selling this software, placing it behind paywalls, subscriptions, or in-app purchases, charging download fees, monetizing it with ads, or extracting any financial revenue from this codebase, models, or outputs.
+3. **Pass-Through**: These terms are immutable and apply to every fork, derivative work, and redistributed component.
 
----------
+---
 
-**Allah subhanu guided me in this work and it is only his guidance and work from Allah subhanu , Thanks to Allah only <3 , I'm his servant**
+**Alhamdulillah — guidance and success are from Allah alone.**
 
-[QuranLab models](https://quranlab.ai)
-
-[Qiraat Mapping](https://github.com/Iam-Muslim/ReciteQuran/pull/5)
-
-----------------
-
-**Elhamdule Allah  ,That victory from Allah subhanu alone**
-
-Projects using :
-
-[**QuranCaption**](https://github.com/zonetecde/QuranCaption)
-
-[**Qalun-Timing**](https://github.com/Jawad18750/qalun-timing)
+- [Qiraat Mapping](https://github.com/Iam-Muslim/ReciteQuran/pull/5)
+- Projects using this pipeline: [QuranCaption](https://github.com/zonetecde/QuranCaption) &bull; [Qalun-Timing](https://github.com/Jawad18750/qalun-timing)

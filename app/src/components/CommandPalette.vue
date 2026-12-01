@@ -101,7 +101,8 @@ function readProjectCache(): ProjectCacheEntry[] {
   try {
     const cached = localStorage.getItem('quran_studio_projects_cache');
     return cached ? JSON.parse(cached) : [];
-  } catch {
+  } catch (error) {
+    console.warn('Could not read project cache:', error);
     return [];
   }
 }
@@ -178,7 +179,7 @@ function buildCommands(): Command[] {
       section: 'Navigate',
       icon: Folder,
       keywords: 'folder explorer files disk reveal projects directory',
-      action: async () => { try { await revealInExplorer('projects'); } catch (e) { console.error(e); } },
+      action: async () => { try { await revealInExplorer('projects'); } catch (e) { console.warn(e); } },
       desktop: true,
     },
     {
@@ -194,7 +195,7 @@ function buildCommands(): Command[] {
 
   // Dynamic: open project by name (instant cache)
   for (const p of readProjectCache()) {
-    const fname = p.file_name || p.project_name;
+    const fname = p.file_name;
     if (!fname) continue;
     cmds.push({
       id: `open-${fname}`,

@@ -217,8 +217,7 @@ def adapt_pipeline_result_to_qurancaption(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Local WordTiming Quran Segmenter & Aligner")
-    parser.add_argument("audio_path", nargs="?", default=None, help="Path to the input audio file")
-    parser.add_argument("--dir", type=str, default=None, help="Path to audio directory for batch processing")
+    parser.add_argument("audio_path", help="Path to the input audio file")
     parser.add_argument("--fast", action="store_true", default=False, help="Auto-configure top-speed parallel workers and threads for this CPU")
     parser.add_argument("--no-fast", dest="fast", action="store_false", help="Disable fast parallel mode")
     parser.add_argument("--threads", type=int, default=None, help="ONNX execution threads (default: auto/2)")
@@ -227,9 +226,6 @@ def main() -> int:
     args = parser.parse_args()
 
     effective_audio = args.audio_path
-    if not effective_audio and not args.dir:
-        print(json.dumps({"error": "Either audio file or --dir must be provided."}))
-        return 1
 
     workers, threads = resolve_concurrency(
         fast=args.fast,
@@ -240,11 +236,8 @@ def main() -> int:
     os.environ["OMP_NUM_THREADS"] = str(threads)
     os.environ["ONNX_NUM_THREADS"] = str(threads)
 
-    if effective_audio and not os.path.exists(effective_audio):
+    if not os.path.exists(effective_audio):
         print(json.dumps({"error": f"Audio file not found: {effective_audio}"}))
-        return 1
-    if args.dir and not os.path.isdir(args.dir):
-        print(json.dumps({"error": f"Directory not found: {args.dir}"}))
         return 1
 
     original_stderr_fd = os.dup(2)
@@ -346,94 +339,78 @@ def main() -> int:
             return on_progress
 
         sample_rate = getattr(config, "SAMPLE_RATE", 16000)
-        all_segments = []
-        all_pipeline_segments = []
-        pipeline_res = None
 
-        if args.dir:
-            output_dir = getattr(config, "DEFAULT_OUTPUT_DIR", str(ENGINE_DIR / "output"))
-            os.makedirs(output_dir, exist_ok=True)
-            cb = make_progress_cb(0, 1)
-            batch_res = pipeline.process_directory(
-                input_dir=args.dir,
-                output_dir=output_dir,
-                on_progress_event=cb,
-                qiraat=args.qiraat,
-            )
-            result = batch_res
-        else:
-            emit_status_to_stderr(
-                original_stderr_file,
-                step="preparing",
-                message="Decoding audio...",
-                progress=last_progress[0],
-                stage="vad",
-            )
-            audio_pcm = AudioDecoder.load_audio_file(effective_audio, sample_rate=sample_rate)
-            cb = make_progress_cb(0, 1)
-            pipeline_res = pipeline.process_pcm(
-                audio_pcm=audio_pcm,
-                export_json_files=False,
-                on_progress_event=cb,
-                qiraat=args.qiraat,
-            )
-            if pipeline_res and hasattr(pipeline_res, "segments") and pipeline_res.segments:
-                all_pipeline_segments.extend(pipeline_res.segments)
-            all_segments = adapt_pipeline_result_to_qurancaption(pipeline_res, offset_s=0.0, start_segment_idx=1)
+        emit_status_to_stderr(
+            original_stderr_file,
+            step="preparing",
+            message="Decoding audio...",
+            progress=last_progress[0],
+            stage="vad",
+        )
+        audio_pcm = AudioDecoder.load_audio_file(effective_audio, sample_rate=sample_rate)
+        cb = make_progress_cb(0, 1)
+        pipeline_res = pipeline.process_pcm(
+            audio_pcm=audio_pcm,
+            export_json_files=False,
+            on_progress_event=cb,
+            qiraat=args.qiraat,
+        )
 
-        if not args.dir:
-            emit_status_to_stderr(
-                original_stderr_file,
-                step="building",
-                message="Formatting word timestamps...",
-                progress=96,
-                stage="matching",
-            )
-            all_segments.sort(key=lambda s: s["time_from"])
-            for i in range(len(all_segments) - 1):
-                curr_seg = all_segments[i]
-                next_seg = all_segments[i + 1]
-                if curr_seg["time_to"] > next_seg["time_from"]:
-                    curr_seg["time_to"] = next_seg["time_from"]
-                    dur = max(0.0, round(curr_seg["time_to"] - curr_seg["time_from"], 3))
-                    if curr_seg.get("words"):
-                        curr_seg["words"] = normalize_word_boundaries(curr_seg["words"], dur)
-            for idx, seg in enumerate(all_segments, start=1):
-                seg["segment"] = idx
+        emit_status_to_stderr(
+            original_stderr_file,
+            step="building",
+            message="Formatting word timestamps...",
+            progress=96,
+            stage="matching",
+        )
+        all_pipeline_segments = list(pipeline_res.segments) if getattr(pipeline_res, "segments", None) else []
+        all_segments = adapt_pipeline_result_to_qurancaption(pipeline_res, offset_s=0.0, start_segment_idx=1)
 
-            surahs_list = []
-            if all_pipeline_segments:
-                from collections import defaultdict
-                by_surah = defaultdict(list)
+        all_segments.sort(key=lambda s: s["time_from"])
+        for i in range(len(all_segments) - 1):
+            curr_seg = all_segments[i]
+            next_seg = all_segments[i + 1]
+            if curr_seg["time_to"] > next_seg["time_from"]:
+                curr_seg["time_to"] = next_seg["time_from"]
+                dur = max(0.0, round(curr_seg["time_to"] - curr_seg["time_from"], 3))
+                if curr_seg.get("words"):
+                    curr_seg["words"] = normalize_word_boundaries(curr_seg["words"], dur)
+        for idx, seg in enumerate(all_segments, start=1):
+            seg["segment"] = idx
+
+        surahs_list = []
+        if all_pipeline_segments:
+            from collections import defaultdict
+            by_surah = defaultdict(list)
+            for seg_item in all_pipeline_segments:
+                s_num = getattr(seg_item, "surah_number", 1) or 1
+                a_dict = seg_item.to_dict()
+                a_dict["surah"] = s_num
+                a_dict["surah_number"] = s_num
+                by_surah[s_num].append(a_dict)
+            for s_num, ayahs in by_surah.items():
+                s_intro = None
                 for seg_item in all_pipeline_segments:
-                    s_num = getattr(seg_item, "surah_number", 1) or 1
-                    a_dict = seg_item.to_dict()
-                    a_dict["surah"] = s_num
-                    a_dict["surah_number"] = s_num
-                    by_surah[s_num].append(a_dict)
-                for s_num, ayahs in by_surah.items():
-                    s_intro = None
-                    for seg_item in all_pipeline_segments:
-                        if (getattr(seg_item, "surah_number", 1) or 1) == s_num and getattr(seg_item, "intro", None):
-                            s_intro = seg_item.intro
-                            break
-                    if s_intro is None and getattr(all_pipeline_segments[0], "intro", None):
-                        s_intro = all_pipeline_segments[0].intro
+                    if (getattr(seg_item, "surah_number", 1) or 1) == s_num and getattr(seg_item, "intro", None):
+                        s_intro = seg_item.intro
+                        break
+                if s_intro is None and getattr(all_pipeline_segments[0], "intro", None):
+                    s_intro = all_pipeline_segments[0].intro
 
-                    surah_entry = {
-                        "surah": s_num,
-                        "surah_number": s_num,
-                        "ayahs": ayahs,
-                    }
-                    if s_intro:
-                        surah_entry["intro"] = s_intro
-                    surahs_list.append(surah_entry)
+                surah_entry = {
+                    "surah": s_num,
+                    "surah_number": s_num,
+                    "ayahs": ayahs,
+                }
+                if s_intro:
+                    surah_entry["intro"] = s_intro
+                surahs_list.append(surah_entry)
 
-            result = {
-                "total_surahs": len(surahs_list) if surahs_list else 1,
-                "surahs": surahs_list,
-                "segments": all_segments,
-            }
+        result = {
+            "total_surahs": len(surahs_list) if surahs_list else 1,
+            "surahs": surahs_list,
+            "segments": all_segments,
+        }
 
         emit_status_to_stderr(
             original_stderr_file,

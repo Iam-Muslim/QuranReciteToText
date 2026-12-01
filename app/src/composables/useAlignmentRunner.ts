@@ -1,23 +1,24 @@
 import { ref, computed, nextTick, type Ref } from 'vue';
 import { projectStore } from '../services/projectStore';
-import { 
-  runAlign, 
-  stopAlign, 
-  scanAudioDir, 
-  getAudioStreamUrl, 
+import {
+  runAlign,
+  stopAlign,
+  scanAudioDir,
+  getAudioStreamUrl,
   isTauriEnvironment,
   audioTimestampStretchMs,
-  normalizeAudioTimestamps
+  normalizeAudioTimestamps,
 } from '../services/api';
 import { normalizeRiwayahKey } from '../services/RiwayahProvider';
+import type { AlignEvent, AlignPrepEvent, AlignmentProgressEvent } from '../types/aligner';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
 
 export interface QueueItem {
   id: string;
-  file: File;
-  status: 'pending' | 'uploading' | 'aligning' | 'completed' | 'error';
-  uploadedPath?: string;
-  uploadedUrl?: string;
+  name: string;
+  path: string;
+  size: number;
+  status: 'pending' | 'aligning' | 'completed' | 'error';
   errorMessage?: string;
 }
 
@@ -26,13 +27,85 @@ export interface ScannedAudioFile {
   rel_path: string;
   full_path: string;
   size: number;
-  ext?: string;
-  file?: File;
 }
 
 export interface LogEntry {
   text: string;
   type: 'info' | 'success' | 'warn' | 'error';
+}
+
+type UnknownRecord = Record<string, unknown>;
+
+function isRecord(value: unknown): value is UnknownRecord {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function messageOf(error: unknown): string {
+  if (error instanceof Error) return error.message;
+  if (typeof error === 'string' && error.length > 0) return error;
+  return 'Unknown error';
+}
+
+function asError(error: unknown): Error {
+  return error instanceof Error ? error : new Error(messageOf(error));
+}
+
+function isAbortError(error: unknown): boolean {
+  return error instanceof Error && error.name === 'AbortError';
+}
+
+function finiteNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, value));
+}
+
+function isAbsolutePath(value: string): boolean {
+  return /^[A-Za-z]:[\\/]/.test(value) || value.startsWith('/') || value.startsWith('\\\\');
+}
+
+function nativePathOf(file: File): string {
+  const path = (file as File & { path?: unknown }).path;
+  if (typeof path !== 'string' || !isAbsolutePath(path)) {
+    throw new Error(`"${file.name}" has no native file path. Choose audio through the Browse button.`);
+  }
+  return path;
+}
+
+function parseScannedFiles(payload: unknown): ScannedAudioFile[] {
+  if (!isRecord(payload) || !Array.isArray(payload.audio_files)) {
+    throw new Error('Folder scan returned an invalid response.');
+  }
+
+  return payload.audio_files.map((raw, index) => {
+    if (!isRecord(raw)) {
+      throw new Error(`Folder scan entry ${index + 1} is invalid.`);
+    }
+    const name = raw.name;
+    const relPath = raw.rel_path;
+    const fullPath = raw.path;
+    const size = raw.size;
+    if (typeof name !== 'string' || name.length === 0) {
+      throw new Error(`Folder scan entry ${index + 1} has no name.`);
+    }
+    if (typeof relPath !== 'string' || relPath.length === 0) {
+      throw new Error(`Folder scan entry ${index + 1} has no relative path.`);
+    }
+    if (typeof fullPath !== 'string' || !isAbsolutePath(fullPath)) {
+      throw new Error(`Folder scan entry ${index + 1} has no absolute path.`);
+    }
+    if (typeof size !== 'number' || !Number.isFinite(size) || size < 0) {
+      throw new Error(`Folder scan entry ${index + 1} has an invalid size.`);
+    }
+    return {
+      name,
+      rel_path: relPath,
+      full_path: fullPath.replace(/\\/g, '/'),
+      size,
+    };
+  });
 }
 
 export function useAlignmentRunner(
@@ -43,12 +116,14 @@ export function useAlignmentRunner(
   selectedRiwayah: Ref<string>,
   fastMode: Ref<boolean>,
   consoleBoxRef: Ref<HTMLElement | null>,
-  fileInput: Ref<HTMLInputElement | null>,
-  onSingleSuccessCallback?: () => void
+  onSingleSuccessCallback?: () => void,
 ) {
   let alignEventUnlisten: (() => void) | null = null;
   let alignPrepUnlisten: (() => void) | null = null;
   let elapsedTimer: ReturnType<typeof setInterval> | null = null;
+  let nextQueueId = 1;
+  /** Rejects the in-flight run so a stopped batch can never hang forever. */
+  let abortRunning: ((error: Error) => void) | null = null;
 
   const currentStage = ref<'idle' | 'loading' | 'vad' | 'transcribing' | 'aligning' | 'matching' | 'completed'>('idle');
   const progressPercent = ref(0);
@@ -60,11 +135,9 @@ export function useAlignmentRunner(
   const consoleLogs = ref<LogEntry[]>([]);
   const showLogs = ref(false);
 
-  // Files Queue State
   const filesQueue = ref<QueueItem[]>([]);
   const currentQueueIndex = ref(0);
 
-  // Directory Batch State
   const dirPath = ref('');
   const isScanningDir = ref(false);
   const dirScanError = ref('');
@@ -74,42 +147,35 @@ export function useAlignmentRunner(
     if (!isRunning.value || elapsedSeconds.value <= 0) return '';
     const total = elapsedSeconds.value;
     if (total < 60) return `${total}s`;
-    const m = Math.floor(total / 60);
-    const s = total % 60;
-    return `${m}:${s.toString().padStart(2, '0')}`;
+    const minutes = Math.floor(total / 60);
+    const seconds = total % 60;
+    return `${minutes}:${seconds.toString().padStart(2, '0')}`;
   });
 
   const progressIndeterminate = computed(() =>
     isRunning.value
-    && (currentStage.value === 'idle' || currentStage.value === 'loading' || currentStage.value === 'vad')
+    && (currentStage.value === 'idle' || currentStage.value === 'loading' || currentStage.value === 'vad'),
   );
 
   const currentProcessingFileName = computed(() => {
-    if (filesQueue.value.length > 0 && filesQueue.value[currentQueueIndex.value]) {
-      return filesQueue.value[currentQueueIndex.value].file.name;
-    }
-    return '';
+    const item = filesQueue.value[currentQueueIndex.value];
+    return item ? item.name : '';
   });
 
   const currentStageLabel = computed(() => {
     switch (currentStage.value) {
       case 'loading': return 'Initializing engine';
       case 'vad': return 'Voice Detection';
-      case 'transcribing': return `ASR Transcription ${speedX.value > 0 ? '(' + speedX.value.toFixed(1) + 'x)' : ''}`;
+      case 'transcribing': return `ASR Transcription ${speedX.value > 0 ? `(${speedX.value.toFixed(1)}x)` : ''}`;
       case 'aligning': return 'Neural Alignment';
-      case 'matching': return ' Matching';
+      case 'matching': return 'Quran Matching';
       case 'completed': return 'Completed';
       default: return 'Processing';
     }
   });
 
-  const scannedTotalBytes = computed(() => {
-    return scannedFiles.value.reduce((acc, f) => acc + (f.size || 0), 0);
-  });
-
-  const queueTotalBytes = computed(() => {
-    return filesQueue.value.reduce((acc, item) => acc + (item.file?.size || 0), 0);
-  });
+  const scannedTotalBytes = computed(() => scannedFiles.value.reduce((total, file) => total + file.size, 0));
+  const queueTotalBytes = computed(() => filesQueue.value.reduce((total, item) => total + item.size, 0));
 
   function startElapsedTimer() {
     stopElapsedTimer();
@@ -121,13 +187,23 @@ export function useAlignmentRunner(
   }
 
   function stopElapsedTimer() {
-    if (elapsedTimer) {
-      clearInterval(elapsedTimer);
-      elapsedTimer = null;
+    if (elapsedTimer === null) return;
+    clearInterval(elapsedTimer);
+    elapsedTimer = null;
+  }
+
+  function cleanupListeners() {
+    if (alignEventUnlisten !== null) {
+      alignEventUnlisten();
+      alignEventUnlisten = null;
+    }
+    if (alignPrepUnlisten !== null) {
+      alignPrepUnlisten();
+      alignPrepUnlisten = null;
     }
   }
 
-  function addLog(text: string, type: 'info' | 'success' | 'warn' | 'error' = 'info') {
+  function addLog(text: string, type: LogEntry['type'] = 'info') {
     consoleLogs.value.push({ text, type });
     if (type === 'error') showLogs.value = true;
     nextTick(() => {
@@ -137,178 +213,112 @@ export function useAlignmentRunner(
     });
   }
 
+  function requireDesktop() {
+    if (!isTauriEnvironment()) {
+      throw new Error('Alignment is only available in the Quran Recite Studio desktop application.');
+    }
+  }
+
   async function pickDirectory() {
     isScanningDir.value = true;
     dirScanError.value = '';
     try {
-      const isTauri = typeof window !== 'undefined' && (('__TAURI__' in (window as any)) || ('__TAURI_INTERNALS__' in (window as any)));
-      if (isTauri) {
-        try {
-          const selected = await openDialog({
-            directory: true,
-            multiple: false,
-            title: 'Select Folder Containing Quran Recitations',
-          });
-          if (selected && typeof selected === 'string') {
-            dirPath.value = selected;
-            await scanDirectory();
-          }
-          return;
-        } catch (tErr) {
-          console.warn('Tauri dialog error, trying browser picker:', tErr);
-        }
-      }
-
-      if (typeof window !== 'undefined' && 'showDirectoryPicker' in window) {
-        try {
-          const dirHandle = await (window as any).showDirectoryPicker({
-            id: 'quran-recitations-folder',
-            mode: 'read',
-          });
-          if (dirHandle) {
-            dirPath.value = dirHandle.name;
-            const audioExts = ['.mp3', '.wav', '.m4a', '.ogg', '.flac', '.aac', '.opus'];
-            const files: ScannedAudioFile[] = [];
-            for await (const entry of dirHandle.values()) {
-              if (entry.kind === 'file') {
-                const fileObj = await entry.getFile();
-                if (audioExts.some(ext => fileObj.name.toLowerCase().endsWith(ext))) {
-                  files.push({
-                    name: fileObj.name,
-                    rel_path: fileObj.name,
-                    full_path: fileObj.name,
-                    size: fileObj.size,
-                    file: fileObj,
-                  });
-                }
-              }
-            }
-            scannedFiles.value = files.sort((a, b) => a.name.localeCompare(b.name));
-            if (scannedFiles.value.length === 0) {
-              dirScanError.value = 'No audio files found in directory.';
-            }
-            return;
-          }
-        } catch (pickerErr: any) {
-          if (pickerErr.name === 'AbortError') return;
-          console.warn('showDirectoryPicker error, trying input fallback:', pickerErr);
-        }
-      }
-
-      const input = document.createElement('input');
-      input.type = 'file';
-      input.webkitdirectory = true;
-      (input as any).directory = true;
-      input.style.display = 'none';
-      input.onchange = (e: Event) => {
-        const target = e.target as HTMLInputElement;
-        if (target.files && target.files.length > 0) {
-          const audioExts = ['.mp3', '.wav', '.m4a', '.ogg', '.flac', '.aac', '.opus'];
-          const audioFiles = Array.from(target.files).filter(f => audioExts.some(ext => f.name.toLowerCase().endsWith(ext)));
-          scannedFiles.value = audioFiles.map(f => ({
-            name: f.name,
-            rel_path: f.webkitRelativePath || f.name,
-            full_path: f.name,
-            size: f.size,
-            file: f,
-          }));
-          const first = target.files[0];
-          const rel = first.webkitRelativePath || '';
-          const folder = rel.split('/')[0] || '';
-          if (folder) dirPath.value = folder;
-          if (scannedFiles.value.length === 0) {
-            dirScanError.value = 'No audio files found in directory.';
-          }
-        }
-        input.remove();
-      };
-      document.body.appendChild(input);
-      input.click();
-    } catch (err: any) {
-      if (err.name !== 'AbortError') {
-        dirScanError.value = err.message || 'Failed to select folder';
-      }
+      requireDesktop();
+      const selected = await openDialog({
+        directory: true,
+        multiple: false,
+        title: 'Select Folder Containing Quran Recitations',
+      });
+      if (typeof selected !== 'string') return;
+      dirPath.value = selected;
+      await scanDirectory();
+    } catch (error) {
+      if (!isAbortError(error)) dirScanError.value = messageOf(error);
     } finally {
       isScanningDir.value = false;
     }
   }
 
   async function scanDirectory() {
-    if (!dirPath.value.trim()) return;
+    const directory = dirPath.value.trim();
+    if (directory.length === 0) {
+      dirScanError.value = 'Enter a folder path.';
+      return;
+    }
+
     isScanningDir.value = true;
     dirScanError.value = '';
     scannedFiles.value = [];
 
     try {
-      const data = await scanAudioDir(dirPath.value.trim());
-      const files = data.audio_files || data.files || [];
-      scannedFiles.value = files.map((f: any) => ({
-        name: f.name || f.rel_path,
-        rel_path: f.rel_path || f.name,
-        full_path: f.path || f.full_path || '',
-        size: f.size || f.size_bytes || 0,
-        ext: f.ext || '',
-      }));
+      requireDesktop();
+      scannedFiles.value = parseScannedFiles(await scanAudioDir(directory));
       if (scannedFiles.value.length === 0) {
         dirScanError.value = 'No audio files found in directory.';
       }
-    } catch (err: any) {
-      dirScanError.value = err.message || err || 'Directory scan failed';
+    } catch (error) {
+      dirScanError.value = messageOf(error);
     } finally {
       isScanningDir.value = false;
     }
   }
 
   async function triggerFilePick() {
-    if (isTauriEnvironment()) {
-      try {
-        const selected = await openDialog({
-          directory: false,
-          multiple: true,
-          title: 'Select Recitation Audio Files',
-          filters: [
-            { name: 'Audio Files', extensions: ['mp3', 'wav', 'm4a', 'ogg', 'flac', 'aac', 'opus'] }
-          ]
-        });
-        if (selected) {
-          const paths = Array.isArray(selected) ? selected : [selected];
-          for (const p of paths) {
-            const name = p.split(/[\\/]/).pop() || p;
-            filesQueue.value.push({
-              id: `${name}_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
-              file: { name, path: p } as any,
-              uploadedPath: p,
-              uploadedUrl: getAudioStreamUrl(p),
-              status: 'pending',
-            });
-          }
-          return;
+    try {
+      requireDesktop();
+      const selected = await openDialog({
+        directory: false,
+        multiple: true,
+        title: 'Select Recitation Audio Files',
+        filters: [{ name: 'Audio Files', extensions: ['mp3', 'wav', 'm4a', 'ogg', 'flac', 'aac', 'opus'] }],
+      });
+      if (!selected) return;
+
+      const paths = Array.isArray(selected) ? selected : [selected];
+      for (const path of paths) {
+        if (typeof path !== 'string' || !isAbsolutePath(path)) {
+          throw new Error('File picker returned an invalid path.');
         }
-        return;
-      } catch (err) {
-        console.warn('Tauri openDialog error, falling back to input:', err);
+      }
+      addQueueItems(paths.map(path => ({
+        name: path.split(/[\\/]/).pop() ?? path,
+        path: path.replace(/\\/g, '/'),
+        size: 0,
+      })));
+    } catch (error) {
+      if (!isAbortError(error)) {
+        errorMessage.value = messageOf(error);
+        addLog(`Could not choose audio: ${errorMessage.value}`, 'error');
       }
     }
-    fileInput.value?.click();
   }
 
-  function onFilesChosen(e: Event) {
-    const target = e.target as HTMLInputElement;
-    if (!target.files || target.files.length === 0) return;
-    addFilesToQueue(Array.from(target.files));
-    target.value = '';
-  }
-
-  function onDropFiles(e: DragEvent) {
-    if (!e.dataTransfer || !e.dataTransfer.files || e.dataTransfer.files.length === 0) return;
-    addFilesToQueue(Array.from(e.dataTransfer.files));
+  function onDropFiles(event: DragEvent) {
+    const files = event.dataTransfer?.files;
+    if (!files || files.length === 0) return;
+    addFilesToQueue(Array.from(files));
   }
 
   function addFilesToQueue(files: File[]) {
-    for (const f of files) {
+    const items: Array<{ name: string; path: string; size: number }> = [];
+    for (const file of files) {
+      try {
+        items.push({ name: file.name, path: nativePathOf(file), size: file.size });
+      } catch (error) {
+        errorMessage.value = messageOf(error);
+        addLog(errorMessage.value, 'error');
+      }
+    }
+    addQueueItems(items);
+  }
+
+  function addQueueItems(items: Array<{ name: string; path: string; size: number }>) {
+    for (const item of items) {
       filesQueue.value.push({
-        id: `${f.name}_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
-        file: f,
+        id: `queue-${nextQueueId++}`,
+        name: item.name,
+        path: item.path,
+        size: item.size,
         status: 'pending',
       });
     }
@@ -324,13 +334,13 @@ export function useAlignmentRunner(
 
   function stopBatch() {
     isAborted.value = true;
-    stopAlign().catch(() => {});
-    if (alignEventUnlisten) { alignEventUnlisten(); alignEventUnlisten = null; }
-    if (alignPrepUnlisten) { alignPrepUnlisten(); alignPrepUnlisten = null; }
+    stopAlign().catch(error => addLog(`Could not stop alignment: ${messageOf(error)}`, 'warn'));
+    abortRunning?.(new Error('Stopped by user'));
+    cleanupListeners();
 
-    for (let i = currentQueueIndex.value; i < filesQueue.value.length; i++) {
-      const item = filesQueue.value[i];
-      if (item.status === 'pending' || item.status === 'aligning' || item.status === 'uploading') {
+    for (let index = currentQueueIndex.value; index < filesQueue.value.length; index++) {
+      const item = filesQueue.value[index];
+      if (item.status === 'pending' || item.status === 'aligning') {
         item.status = 'error';
         item.errorMessage = 'Stopped by user';
       }
@@ -340,166 +350,219 @@ export function useAlignmentRunner(
     addLog('Batch alignment stopped by user.', 'warn');
   }
 
-  function executeAlignment(
-    audioPath?: string,
-    audioUrl?: string,
-    dirPathArg?: string,
-  ): Promise<void> {
-    if (isTauriEnvironment()) {
-      return runAlignmentTauri(audioPath, audioUrl, dirPathArg);
-    } else {
-      return Promise.reject(new Error('Alignment is only available inside the Quran Recite Studio desktop application.'));
-    }
+  function executeAlignment(audioPath: string): Promise<void> {
+    requireDesktop();
+    return runAlignmentTauri(audioPath);
   }
 
-  function runAlignmentTauri(
-    audioPath?: string,
-    audioUrl?: string,
-    dirPathArg?: string,
-  ): Promise<void> {
-    return new Promise(async (resolve, reject) => {
+  async function runAlignmentTauri(audioPath: string): Promise<void> {
+    cleanupListeners();
+
+    const { listen } = await import('@tauri-apps/api/event');
+
+    let resolveCompletion!: () => void;
+    let rejectCompletion!: (error: Error) => void;
+    let settled = false;
+    const completion = new Promise<void>((resolve, reject) => {
+      resolveCompletion = resolve;
+      rejectCompletion = reject;
+    });
+
+    // One settle point: complete, error and stop can race, and the second
+    // event must never re-settle the promise or leak listeners.
+    const finish = (error?: Error) => {
+      if (settled) return;
+      settled = true;
+      abortRunning = null;
       cleanupListeners();
+      if (error) rejectCompletion(error);
+      else resolveCompletion();
+    };
+    abortRunning = error => finish(error);
 
-      const { listen } = await import('@tauri-apps/api/event');
-
-      alignEventUnlisten = await listen<any>('align-event', (event) => {
-        handleAlignEvent(event.payload, audioPath, audioUrl);
-        if (event.payload.type === 'complete') {
-          cleanupListeners();
-          resolve();
-        } else if (event.payload.type === 'error') {
-          cleanupListeners();
-          reject(new Error(event.payload.message || 'Alignment error'));
-        }
-      });
-
-      alignPrepUnlisten = await listen<any>('align-prep', (event) => {
-        const d = event.payload || {};
-        if (d.stage === 'normalize') {
-          const pct = Math.max(0, Math.min(100, Number(d.percent) || 0));
-          currentStage.value = 'loading';
-          statusMessage.value = (typeof d.message === 'string' && d.message)
-            ? d.message
-            : `Normalizing audio timestamps… ${pct.toFixed(0)}%`;
-          progressPercent.value = Math.max(progressPercent.value, 2 + pct * 0.13);
-        }
-      });
-
-      function cleanupListeners() {
-        if (alignEventUnlisten) { alignEventUnlisten(); alignEventUnlisten = null; }
-        if (alignPrepUnlisten) { alignPrepUnlisten(); alignPrepUnlisten = null; }
+    alignEventUnlisten = await listen<AlignEvent>('align-event', (event) => {
+      const payload = event.payload;
+      if (payload.type === 'complete' && payload.audio_path.length === 0) {
+        finish(new Error('Alignment completed without an audio path.'));
+        return;
       }
 
       try {
-        if (audioPath) {
-          try {
-            currentStage.value = 'loading';
-            statusMessage.value = 'Checking audio timestamps…';
-            progressPercent.value = Math.max(progressPercent.value, 2);
-            const stretchMs = await audioTimestampStretchMs(audioPath);
-            if (stretchMs > 500) {
-              addLog(`Audio PTS container stretch detected (${stretchMs}ms). Normalizing timestamps to prevent drift...`, 'warn');
-              statusMessage.value = 'Normalizing audio timestamps…';
-              await normalizeAudioTimestamps(audioPath);
-              addLog(`Audio timestamps normalized successfully.`, 'success');
-            }
-          } catch (normErr) {
-            console.debug('PTS stretch check non-fatal error:', normErr);
-          }
-        }
+        handleAlignEvent(payload);
+      } catch (error) {
+        finish(asError(error));
+        return;
+      }
 
-        if (isAborted.value) {
-          cleanupListeners();
-          resolve();
-          return;
-        }
+      if (payload.type === 'complete') finish();
+      else if (payload.type === 'error') finish(new Error(payload.message));
+    });
 
-        statusMessage.value = 'Launching alignment engine…';
-        await runAlign({
-          audio_path: audioPath,
-          dir_path: dirPathArg,
-          fast: fastMode.value,
-          qiraat: normalizeRiwayahKey(selectedRiwayah.value).toLowerCase(),
-        });
-      } catch (err) {
-        cleanupListeners();
-        reject(err);
+    alignPrepUnlisten = await listen<AlignPrepEvent>('align-prep', (event) => {
+      const data = event.payload;
+      if (data.stage !== 'normalize') return;
+
+      const percent = finiteNumber(data.percent);
+      currentStage.value = 'loading';
+      if (typeof data.message === 'string' && data.message.length > 0) {
+        statusMessage.value = data.message;
+      } else {
+        statusMessage.value = percent === undefined
+          ? 'Normalizing audio timestamps…'
+          : `Normalizing audio timestamps… ${percent.toFixed(0)}%`;
+      }
+      if (percent !== undefined) {
+        progressPercent.value = Math.max(progressPercent.value, 2 + clamp(percent, 0, 100) * 0.13);
       }
     });
+
+    try {
+      currentStage.value = 'loading';
+      statusMessage.value = 'Checking audio timestamps…';
+      progressPercent.value = Math.max(progressPercent.value, 2);
+      try {
+        const stretchMs = await audioTimestampStretchMs(audioPath);
+        if (stretchMs > 500) {
+          addLog(`Audio PTS stretch detected (${stretchMs}ms). Normalizing timestamps to prevent drift…`, 'warn');
+          statusMessage.value = 'Normalizing audio timestamps…';
+          await normalizeAudioTimestamps(audioPath);
+          addLog('Audio timestamps normalized successfully.', 'success');
+        }
+      } catch (error) {
+        addLog(`Timestamp pre-check skipped: ${messageOf(error)}`, 'warn');
+      }
+
+      if (isAborted.value) {
+        cleanupListeners();
+        return;
+      }
+
+      statusMessage.value = 'Launching alignment engine…';
+      await runAlign({
+        audio_path: audioPath,
+        fast: fastMode.value,
+        qiraat: normalizeRiwayahKey(selectedRiwayah.value).toLowerCase(),
+      });
+
+      await completion;
+    } catch (error) {
+      abortRunning = null;
+      cleanupListeners();
+      throw error;
+    }
   }
 
-  function handleAlignEvent(event: any, fallbackAudioPath?: string, fallbackAudioUrl?: string) {
+  function handleAlignEvent(event: AlignEvent) {
     if (event.type === 'start') {
       currentStage.value = 'loading';
       progressPercent.value = Math.max(progressPercent.value, 2);
       statusMessage.value = 'Starting alignment engine…';
       addLog(event.audio ? `Engine starting: ${event.audio}` : 'Engine starting…', 'info');
-    } else if (event.type === 'stdout') {
-      addLog(event.text, 'info');
-    } else if (event.type === 'stderr') {
+      return;
+    }
+
+    if (event.type === 'stderr') {
       addLog(event.text, 'warn');
-    } else if (event.type === 'progress') {
-      const p = event.data || {};
-      if (typeof p.message === 'string' && p.message) {
-        statusMessage.value = p.message;
-      }
+      return;
+    }
 
-      if (p.stage === 'loading' || p.step === 'loading') {
-        currentStage.value = 'loading';
-        progressPercent.value = Math.max(progressPercent.value, Math.min(12, Number(p.progress) || 4));
-        if (!p.message) statusMessage.value = 'Initializing engine & models…';
-      } else if (p.stage === 'vad' || p.stage === 'preparing') {
-        currentStage.value = 'vad';
-        progressPercent.value = Math.max(progressPercent.value, 15);
-        if (!p.message) {
-          statusMessage.value = typeof p.elapsed === 'number' && p.elapsed > 0
-            ? `Voice detection finished in ${p.elapsed.toFixed(1)}s`
-            : 'Decoding audio…';
-        }
-      } else if (p.stage === 'transcribing') {
-        currentStage.value = 'transcribing';
-        if (typeof p.percent === 'number') {
-          progressPercent.value = Math.max(progressPercent.value, Math.min(80, 15 + p.percent * 0.65));
-        }
-        if (typeof p.speed_x === 'number' && p.speed_x > 0) speedX.value = p.speed_x;
-        if (!p.message) statusMessage.value = `ASR: ${(Number(p.percent) || 0).toFixed(0)}%`;
-      } else if (p.stage === 'aligning') {
-        currentStage.value = 'aligning';
-        progressPercent.value = Math.max(progressPercent.value, 85);
-        if (!p.message) statusMessage.value = 'CTC Trellis Alignment…';
-      } else if (p.stage === 'matching') {
-        currentStage.value = 'matching';
-        progressPercent.value = Math.max(progressPercent.value, 93);
-        if (!p.message) statusMessage.value = ' Quran Matching…';
-      } else if (p.stage === 'batch_file_start') {
-        statusMessage.value = `[${p.index}/${p.total}] Aligning ${p.file}…`;
-        addLog(`Batch File [${p.index}/${p.total}]: ${p.file}`, 'info');
-      } else if (p.stage === 'batch_file_done') {
-        statusMessage.value = `[${p.index}/${p.total}] Done: ${p.file}`;
-        addLog(`Completed: ${p.file}`, 'success');
-      } else if (p.stage === 'completed' || p.stage === 'batch_completed') {
-        currentStage.value = 'completed';
-        progressPercent.value = 100;
-        statusMessage.value = p.message || `Done (${p.real_time_factor || 1.0}x RTF)`;
-      }
-    } else if (event.type === 'complete') {
-      currentStage.value = 'completed';
-      progressPercent.value = 100;
-      statusMessage.value = 'Alignment complete!';
-
-      if (event.result) {
-        const effPath = event.audio_path || fallbackAudioPath;
-        const effUrl = effPath ? getAudioStreamUrl(effPath) : (event.audio_url ? getAudioStreamUrl(event.audio_url) : fallbackAudioUrl);
-        if (projectStore.project?.settings) {
-          projectStore.project.settings.riwayah = selectedRiwayah.value;
-        }
-        projectStore.loadAlignedSurah(event.result, effPath, effUrl);
-        projectStore.saveActiveProject().catch(() => {});
-        projectStore.currentTab.value = 'studio';
-      }
-    } else if (event.type === 'error') {
+    if (event.type === 'error') {
       errorMessage.value = event.message;
       addLog(`Alignment error: ${event.message}`, 'error');
+      return;
+    }
+
+    if (event.type === 'progress') {
+      handleProgressEvent(event.data);
+      return;
+    }
+
+    if (!event.result) {
+      throw new Error('Alignment completed without result data.');
+    }
+
+    const audioPath = event.audio_path;
+    if (projectStore.project?.settings) {
+      projectStore.project.settings.riwayah = selectedRiwayah.value;
+    }
+    // Non-strict: the engine's own output is repaired/skipped word by word
+    // instead of being rejected as a whole.
+    const ingested = projectStore.loadAlignedSurah(event.result, audioPath, getAudioStreamUrl(audioPath));
+    if (!ingested) {
+      throw new Error('Alignment result contained no usable surah data.');
+    }
+    for (const warning of ingested.warnings) addLog(warning, 'warn');
+
+    currentStage.value = 'completed';
+    progressPercent.value = 100;
+    statusMessage.value = 'Alignment complete!';
+    projectStore.saveActiveProject()
+      .then(() => addLog('Project saved.', 'success'))
+      .catch(error => addLog(`Could not save project: ${messageOf(error)}`, 'error'));
+    projectStore.currentTab.value = 'studio';
+  }
+
+  function handleProgressEvent(data: AlignmentProgressEvent) {
+    const message = typeof data.message === 'string' && data.message.length > 0 ? data.message : '';
+    if (message.length > 0) statusMessage.value = message;
+
+    if (data.stage === 'loading' || data.step === 'loading') {
+      currentStage.value = 'loading';
+      const progress = finiteNumber(data.progress);
+      progressPercent.value = Math.max(progressPercent.value, progress === undefined ? 4 : clamp(progress, 0, 12));
+      if (message.length === 0) statusMessage.value = 'Initializing engine & models…';
+      return;
+    }
+
+    if (data.stage === 'vad' || data.stage === 'preparing') {
+      currentStage.value = 'vad';
+      progressPercent.value = Math.max(progressPercent.value, 15);
+      if (message.length === 0) {
+        const elapsed = finiteNumber(data.elapsed);
+        statusMessage.value = elapsed !== undefined && elapsed > 0
+          ? `Voice detection finished in ${elapsed.toFixed(1)}s`
+          : 'Decoding audio…';
+      }
+      return;
+    }
+
+    if (data.stage === 'transcribing') {
+      currentStage.value = 'transcribing';
+      const percent = finiteNumber(data.percent);
+      if (percent !== undefined) {
+        progressPercent.value = Math.max(progressPercent.value, Math.min(80, 15 + percent * 0.65));
+      }
+      const speed = finiteNumber(data.speed_x);
+      if (speed !== undefined && speed > 0) speedX.value = speed;
+      if (message.length === 0) {
+        statusMessage.value = percent === undefined ? 'ASR transcription in progress…' : `ASR: ${percent.toFixed(0)}%`;
+      }
+      return;
+    }
+
+    if (data.stage === 'aligning') {
+      currentStage.value = 'aligning';
+      progressPercent.value = Math.max(progressPercent.value, 85);
+      if (message.length === 0) statusMessage.value = 'CTC trellis alignment…';
+      return;
+    }
+
+    if (data.stage === 'matching') {
+      currentStage.value = 'matching';
+      progressPercent.value = Math.max(progressPercent.value, 93);
+      if (message.length === 0) statusMessage.value = 'Quran matching…';
+      return;
+    }
+
+    if (data.stage === 'completed') {
+      currentStage.value = 'completed';
+      progressPercent.value = 100;
+      if (message.length > 0) {
+        statusMessage.value = message;
+        return;
+      }
+      const realTimeFactor = finiteNumber(data.real_time_factor);
+      statusMessage.value = realTimeFactor === undefined ? 'Done' : `Done (${realTimeFactor.toFixed(1)}x RTF)`;
     }
   }
 
@@ -517,117 +580,82 @@ export function useAlignmentRunner(
     speedX.value = 0;
     statusMessage.value = 'Preparing alignment…';
 
-    for (let i = 0; i < filesQueue.value.length; i++) {
+    for (let index = 0; index < filesQueue.value.length; index++) {
       if (isAborted.value) break;
 
-      currentQueueIndex.value = i;
-      const item = filesQueue.value[i];
+      currentQueueIndex.value = index;
+      const item = filesQueue.value[index];
 
       try {
-        let audioPath = item.uploadedPath;
-        let audioUrl = item.uploadedUrl;
-
-        const nativePath: string = (item.file as any)?.path || '';
-        if (nativePath && (nativePath.includes(':') || nativePath.startsWith('/'))) {
-          audioPath = nativePath;
-          audioUrl = getAudioStreamUrl(nativePath);
+        if (!isAbsolutePath(item.path)) {
+          throw new Error(`"${item.name}" has no native file path. Choose audio through the Browse button.`);
         }
-
-        const isAbsolutePath = audioPath && (audioPath.includes(':') || audioPath.startsWith('/'));
-        if (!isAbsolutePath) {
-          throw new Error('Please select an audio file directly from your local disk.');
-        }
-
-        if (!audioPath) {
-          throw new Error('No valid audio file path');
-        }
-
-        if (isAborted.value) break;
 
         item.status = 'aligning';
         currentStage.value = 'loading';
         progressPercent.value = 0;
         speedX.value = 0;
-        statusMessage.value = `Aligning ${item.file?.name || audioPath}...`;
-        addLog(`Processing [${i + 1}/${filesQueue.value.length}] ${item.file?.name || audioPath}`, 'info');
+        statusMessage.value = `Aligning ${item.name}…`;
+        addLog(`Processing [${index + 1}/${filesQueue.value.length}] ${item.name}`, 'info');
 
-        await executeAlignment(audioPath, audioUrl);
+        await executeAlignment(item.path);
         item.status = 'completed';
-
-      } catch (err: any) {
+      } catch (error) {
         if (isAborted.value) {
           item.status = 'error';
           item.errorMessage = 'Aborted';
-          addLog(`Stopped ${item.file.name}`, 'warn');
+          addLog(`Stopped ${item.name}`, 'warn');
           break;
         }
         item.status = 'error';
-        item.errorMessage = err.message || String(err);
-        addLog(`Error processing ${item.file.name}: ${item.errorMessage}`, 'error');
+        item.errorMessage = messageOf(error);
+        addLog(`Error processing ${item.name}: ${item.errorMessage}`, 'error');
       }
     }
 
     isRunning.value = false;
-    if (!isAborted.value) {
-      isComplete.value = true;
-      statusMessage.value = `Batch alignment finished! Processed ${filesQueue.value.length} recitation(s).`;
-      projectStore.saveActiveProject().catch(() => {});
-      if (filesQueue.value.length === 1 && !errorMessage.value && onSingleSuccessCallback) {
-        setTimeout(() => {
-          if (!isAborted.value && isComplete.value) {
-            onSingleSuccessCallback();
-          }
-        }, 700);
-      }
+    if (isAborted.value) return;
+
+    const failed = filesQueue.value.filter(item => item.status === 'error').length;
+    const added = filesQueue.value.length - failed;
+    isComplete.value = added > 0;
+    statusMessage.value = failed === 0
+      ? `Aligned ${added} recitation(s).`
+      : `Aligned ${added} of ${filesQueue.value.length}; ${failed} failed — check the log.`;
+    if (failed > 0) {
+      errorMessage.value = `${failed} recitation(s) failed to align.`;
+      addLog(errorMessage.value, 'error');
+    }
+
+    projectStore.saveActiveProject()
+      .then(() => addLog('Project saved.', 'success'))
+      .catch(error => addLog(`Could not save project: ${messageOf(error)}`, 'error'));
+
+    if (filesQueue.value.length === 1 && added === 1 && onSingleSuccessCallback) {
+      setTimeout(() => {
+        if (!isAborted.value && isComplete.value) onSingleSuccessCallback();
+      }, 700);
     }
   }
 
   async function startDirAlignment() {
-    if (!dirPath.value.trim() && scannedFiles.value.length === 0) return;
+    if (scannedFiles.value.length === 0) return;
 
-    const targetDir = dirPath.value.trim();
-    if (!targetDir) {
-      const browserFiles = scannedFiles.value.filter(f => f.file instanceof File);
-      if (browserFiles.length > 0) {
-        filesQueue.value = browserFiles.map(bf => ({
-          id: `${bf.name}_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
-          file: bf.file!,
-          status: 'pending',
-        }));
-        await startFilesAlignmentQueue();
-      }
-      return;
-    }
+    filesQueue.value = scannedFiles.value.map(file => ({
+      id: `queue-${nextQueueId++}`,
+      name: file.name,
+      path: file.full_path,
+      size: file.size,
+      status: 'pending' as const,
+    }));
+    scannedFiles.value = [];
+    dirPath.value = '';
 
-    isRunning.value = true;
-    isComplete.value = false;
-    isAborted.value = false;
-    errorMessage.value = '';
-    consoleLogs.value = [];
-    statusMessage.value = 'Preparing folder batch…';
-    currentStage.value = 'loading';
-    progressPercent.value = 0;
-    speedX.value = 0;
-
-    try {
-      await executeAlignment(undefined, undefined, targetDir);
-      if (!isAborted.value) {
-        isComplete.value = true;
-        projectStore.saveActiveProject().catch(() => {});
-      }
-    } catch (err: any) {
-      if (!isAborted.value) {
-        errorMessage.value = err.message || String(err);
-        addLog(`Batch error: ${errorMessage.value}`, 'error');
-      }
-    } finally {
-      isRunning.value = false;
-    }
+    await startFilesAlignmentQueue();
   }
 
   function cleanup() {
-    if (alignEventUnlisten) { alignEventUnlisten(); alignEventUnlisten = null; }
-    if (alignPrepUnlisten) { alignPrepUnlisten(); alignPrepUnlisten = null; }
+    cleanupListeners();
     stopElapsedTimer();
   }
 
@@ -657,7 +685,6 @@ export function useAlignmentRunner(
     pickDirectory,
     scanDirectory,
     triggerFilePick,
-    onFilesChosen,
     onDropFiles,
     addFilesToQueue,
     removeQueueItem,

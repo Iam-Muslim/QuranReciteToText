@@ -52,6 +52,7 @@
     <EditWordModal ref="editWordModalRef" />
     <ExportModal ref="exportModalRef" />
     <AlignmentModal ref="alignmentModalRef" />
+    <AudioAttachPrompt />
     <!-- Desktop-only overlays (unmounted on mobile browser) -->
     <template v-if="isTauri">
       <UpdateModal ref="updateModalRef" />
@@ -92,6 +93,7 @@ import WordContextMenu from './components/WordContextMenu.vue';
 import EditWordModal from './components/EditWordModal.vue';
 import ExportModal from './components/ExportModal.vue';
 import AlignmentModal from './components/AlignmentModal.vue';
+import AudioAttachPrompt from './components/AudioAttachPrompt.vue';
 import UpdateModal from './components/UpdateModal.vue';
 import CommandPalette from './components/CommandPalette.vue';
 import HotkeyCheatSheet from './components/HotkeyCheatSheet.vue';
@@ -109,7 +111,9 @@ onMounted(async () => {
   // Small screens: start with the sidebar closed (it becomes a drawer)
   try {
     if (window.innerWidth <= 760) projectStore.sidebarCollapsed.value = true;
-  } catch { /* no window */ }
+  } catch (error) {
+     console.warn('Could not read window size:', error);
+   }
 
   if (isTauri) {
     try {
@@ -120,7 +124,8 @@ onMounted(async () => {
       } else {
         versionService.init();
       }
-    } catch {
+    } catch (error) {
+      console.warn('Engine install check failed:', error);
       versionService.init();
     }
     window.addEventListener('keydown', handleGlobalKeydown);
@@ -133,7 +138,9 @@ onMounted(async () => {
 
 onUnmounted(() => {
   if (isTauri) {
-    try { (window as any).__quranRemoveEngineSetup?.(); } catch { /* noop */ }
+    try { (window as any).__quranRemoveEngineSetup?.(); } catch (error) {
+      console.warn('Engine setup cleanup failed:', error);
+    }
     window.removeEventListener('keydown', handleGlobalKeydown);
   }
 });

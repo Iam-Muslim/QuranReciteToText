@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { exportCanonicalJson, exportAllCanonicalJson, cleanPhonemes, cleanWordItem } from '../exporters';
-import { normalizeHfRepoInput } from '../cloudDataset';
+import { normalizeHfRepoInput, normalizeRawAyahsToStudio } from '../cloudDataset';
 import { parseCanonicalSurahs } from '../segmentIngest';
 import type { AlignerProject, SurahItem } from '../../types/aligner';
 
@@ -62,12 +62,13 @@ describe('Canonical JSON Exporter & Cloud Helpers', () => {
     const parsed = JSON.parse(jsonStr);
 
     expect(parsed.surah).toBe(1);
-    // Verified: No bloated metadata fields
+    // Verified: names/status are stripped, but duration + peaks travel with the
+    // timings so a re-import can stream audio instead of decoding it first.
     expect(parsed.surah_name_arabic).toBeUndefined();
     expect(parsed.surah_name_english).toBeUndefined();
-    expect(parsed.duration).toBeUndefined();
     expect(parsed.status).toBeUndefined();
-    expect(parsed.peaks).toBeUndefined();
+    expect(parsed.duration).toBe(35.5);
+    expect(parsed.peaks).toEqual([0.12, 0.45, 0.78, 0.23]);
 
     expect(parsed.intro?.text).toBe('أعوذ بالله من الشيطان الرجيم');
     expect(parsed.ayahs).toHaveLength(1);
@@ -87,7 +88,8 @@ describe('Canonical JSON Exporter & Cloud Helpers', () => {
     expect(parsed.surahs).toHaveLength(1);
     expect(parsed.surahs[0].surah).toBe(1);
     expect(parsed.surahs[0].surah_name_arabic).toBeUndefined();
-    expect(parsed.surahs[0].duration).toBeUndefined();
+    expect(parsed.surahs[0].duration).toBe(35.5);
+    expect(parsed.surahs[0].peaks).toEqual([0.12, 0.45, 0.78, 0.23]);
     expect(parsed.surahs[0].ayahs[0].words).toHaveLength(4);
   });
 
@@ -137,6 +139,30 @@ describe('Canonical JSON Exporter & Cloud Helpers', () => {
     // Verified: No peak frame or timestamp in export
     expect(firstWordPhonemes[0].peak_frame).toBeUndefined();
     expect(firstWordPhonemes[0].peak_timestamp).toBeUndefined();
+  });
+
+  it('imports cloud ayahs whose phrases only carry a words_range', () => {
+    // Shape used by older Hugging Face datasets and by our own canonical export:
+    // words live on the ayah, phrases only select a time window / index range.
+    const ayahs = normalizeRawAyahsToStudio([{
+      ayah: 1,
+      start: 0,
+      end: 2,
+      phrases: [
+        { phrase: 1, start: 0, end: 1, words_range: '1:1:1-1:1:2' },
+        { phrase: 2, start: 1, end: 2, words_range: '1:1:3-1:1:4' },
+      ],
+      words: [
+        { w: 1, text: 'a', start: 0, end: 0.5 },
+        { w: 2, text: 'b', start: 0.5, end: 1 },
+        { w: 3, text: 'c', start: 1, end: 1.5 },
+        { w: 4, text: 'd', start: 1.5, end: 2 },
+      ],
+    }], 1);
+
+    expect(ayahs[0].segments).toHaveLength(2);
+    expect(ayahs[0].segments[0].words.map(word => word.word)).toEqual(['a', 'b']);
+    expect(ayahs[0].segments[1].words.map(word => word.word)).toEqual(['c', 'd']);
   });
 
   it('normalizeHfRepoInput handles full URLs and shorthand', () => {
@@ -213,6 +239,8 @@ describe('Canonical JSON Exporter & Cloud Helpers', () => {
 
     const s = surahs[0];
     expect(s.surah_number).toBe(1);
+    expect(s.audio_duration_seconds).toBe(35.5);
+    expect(s.peaks).toEqual([0.12, 0.45, 0.78, 0.23]);
     expect(s.surah_name_arabic).toBe('الفاتحة');
     expect(s.surah_name_english).toBe('Al-Fatihah');
     expect(s.ayahs).toHaveLength(1);
@@ -236,11 +264,12 @@ describe('Canonical JSON Exporter & Cloud Helpers', () => {
 
     const rawWord = {
       word: 'بِسْمِ',
+      location: '1:1:1',
       start: '0.125',
       end: '0.850',
       phonemes: rawPhonemes,
     };
-    const cleanedWord = cleanWordItem(rawWord, 0);
+    const cleanedWord = cleanWordItem(rawWord);
     expect(cleanedWord.start).toBe(0.125);
     expect(cleanedWord.end).toBe(0.85);
     expect(cleanedWord.phonemes).toHaveLength(3);

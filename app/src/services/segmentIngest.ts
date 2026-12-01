@@ -1,484 +1,528 @@
-import type { 
-  SurahItem, 
-  SurahIntro, 
-  AyahItem, 
-  AlignedWord 
+import type {
+  SurahItem,
+  SurahIntro,
+  AyahItem,
+  AyahSegment,
+  AlignedWord,
+  PhonemeItem,
+  SurahStatus,
 } from '../types/aligner';
 import { QURAN_SURAHS } from '../data/quranMetadata';
 import { resolveAudioSourceUrl } from './api';
-import { cleanPhonemes } from './exporters';
 
-export function isIntroSegment(seg: any): boolean {
-  if (!seg) return false;
-  const st = String(seg.special_type || '').toLowerCase();
-  if (st.includes('basm') || st.includes('isti') || st.includes('takb') || st.includes('tasm')) return true;
-  const rf = String(seg.ref_from || '').toLowerCase();
-  if (rf.includes('basm') || rf.includes('isti') || rf.includes('takb') || rf.includes('tasm')) return true;
-  if (rf.includes(':0:') || rf.startsWith('0:')) return true;
-  const rt = String(seg.ref_to || '').toLowerCase();
-  if (rt.includes('basm') || rt.includes('isti') || rt.includes('takb') || rt.includes('tasm')) return true;
-  if (rt.includes(':0:') || rt.startsWith('0:')) return true;
-  if (Array.isArray(seg.words) && seg.words[0]) {
-    const loc = String(seg.words[0].location || '');
-    if (loc.startsWith('0:') || loc.includes(':0:')) return true;
-  }
-  return false;
+/**
+ * Timings ingest.
+ *
+ * One contract, one code path:
+ *   { surah, ayahs: [...] }                     single surah
+ *   { surahs: [{ surah, ayahs: [...] }] }       one or more surahs
+ *
+ * Words are structured (word/text, location or w, start/end in seconds) and may
+ * carry phonemes. In `strict` mode (user-supplied JSON) anything ambiguous is
+ * rejected. In normal mode (the aligner's own output) a malformed word or
+ * segment is repaired from explicit data or skipped with a warning, so a single
+ * odd word can never drop an entire aligned surah from the timeline.
+ *
+ * Nothing here reads file names, detects units, or invents word text.
+ */
+
+export interface IngestOptions {
+  strict?: boolean;
 }
 
 export interface IngestResult {
   surahs: SurahItem[];
   firstAddedSurahNum: number | null;
+  warnings: string[];
 }
 
-/**
- * Ingests QuranCaption timeline segments directly, decomposing breath groups
- * into canonical Surahs and Ayahs, normalizing relative word timestamps into absolute
- * seconds matching the WaveformEditor coordinate space.
- */
-export function parseQuranCaptionSegments(
-  segments: any[], 
-  audioPath?: string, 
-  audioUrl?: string
-): IngestResult {
-  if (!segments || segments.length === 0) {
-    return { surahs: [], firstAddedSurahNum: null };
+type Raw = Record<string, unknown>;
+
+interface Context {
+  strict: boolean;
+  warnings: string[];
+}
+
+const VALID_STATUSES: SurahStatus[] = ['verified', 'needs_review', 'aligned', 'unaligned'];
+const MIN_WORD_DURATION = 0.02;
+
+function isObject(value: unknown): value is Raw {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function objectAt(value: unknown, label: string): Raw {
+  if (!isObject(value)) throw new Error(`${label} must be a JSON object.`);
+  return value;
+}
+
+function arrayAt(value: unknown, label: string): unknown[] {
+  if (!Array.isArray(value)) throw new Error(`${label} must be an array.`);
+  return value;
+}
+
+function numberOr(value: unknown): number | undefined {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value === 'string' && value.trim() !== '') {
+    const parsed = Number(value);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return undefined;
+}
+
+function secondsOf(raw: Raw, key: string): number | undefined {
+  const direct = numberOr(raw[key]);
+  if (direct !== undefined) return direct;
+  const millis = numberOr(raw[`${key}_ms`]);
+  return millis === undefined ? undefined : millis / 1000;
+}
+
+function textOf(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function round(value: number): number {
+  return Number(value.toFixed(3));
+}
+
+/** Throws in strict mode; in normal mode records a warning and lets the caller fall back. */
+function repair(ctx: Context, label: string, message: string): void {
+  const full = `${label}: ${message}`;
+  if (ctx.strict) throw new Error(full);
+  ctx.warnings.push(full);
+}
+
+function parsePhonemes(value: unknown, label: string, ctx: Context): PhonemeItem[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) {
+    // Phonemes are karaoke decoration, never timing truth: a malformed list
+    // must not reject an otherwise perfectly aligned surah.
+    ctx.warnings.push(`${label}: phonemes must be an array — ignored.`);
+    return [];
+  }
+  const out: PhonemeItem[] = [];
+  value.forEach((raw, index) => {
+    const itemLabel = `${label}[${index}]`;
+    if (!isObject(raw)) {
+      ctx.warnings.push(`${itemLabel}: phoneme must be an object — skipped.`);
+      return;
+    }
+    const phoneme = textOf(raw.phoneme);
+    const start = numberOr(raw.start);
+    const end = numberOr(raw.end);
+    if (!phoneme || start === undefined || end === undefined || end <= start || start < 0) {
+      ctx.warnings.push(`${itemLabel}: phoneme needs text and start < end in seconds — skipped.`);
+      return;
+    }
+    out.push({ phoneme, start: round(start), end: round(end) });
+  });
+  return out;
+}
+
+function positionOf(raw: Raw, index: number, label: string, ctx: Context): number {
+  const location = textOf(raw.location);
+  let position: number | undefined;
+  if (location) {
+    const match = /^(\d+):(\d+):(\d+)$/.exec(location);
+    if (match) position = Number(match[3]);
+  }
+  if (position === undefined) position = numberOr(raw.w) ?? numberOr(raw.word_index);
+  if (position === undefined || !Number.isInteger(position) || position < 1) {
+    if (ctx.strict) {
+      throw new Error(`${label}: an explicit "location" or "w" is required.`);
+    }
+    position = index + 1;
+    ctx.warnings.push(`${label}: no explicit word position — used array order (${position}).`);
+  }
+  return position;
+}
+
+function parseWord(
+  value: unknown,
+  ctx: Context,
+  surah: number,
+  ayah: number,
+  index: number,
+  fallbackStart: number,
+): AlignedWord | null {
+  const label = `Surah ${surah} ayah ${ayah} word ${index + 1}`;
+  if (!isObject(value)) {
+    repair(ctx, label, 'word must be a JSON object — skipped.');
+    return null;
   }
 
-  interface PendingAyahSeg {
-    segment: number;
-    start: number;
-    end: number;
-    transcribed_text?: string;
-    is_repetition?: boolean;
-    words: AlignedWord[];
+  const wordText = textOf(value.word) ?? textOf(value.text);
+  if (!wordText) {
+    repair(ctx, label, 'word has no text — skipped.');
+    return null;
   }
 
-  const surahsMap = new Map<number, {
-    ayahsMap: Map<number, PendingAyahSeg[]>;
-    introWords: AlignedWord[];
-  }>();
+  const position = positionOf(value, index, label, ctx);
 
-  for (const seg of segments) {
-    const segStart = Number(seg.time_from ?? 0);
-    const segEnd = Number(seg.time_to ?? Math.max(segStart + 0.1, segStart));
-    const isIntro = isIntroSegment(seg);
-    const rawWords: any[] = Array.isArray(seg.words) ? seg.words : [];
-
-    if (isIntro) {
-      let targetSurah = Number(seg.surah_number || seg.surah || 0);
-      if (!targetSurah || targetSurah <= 0) {
-        for (const s of segments) {
-          const sLoc = s.words?.[0]?.location || s.ref_from;
-          if (sLoc && typeof sLoc === 'string' && sLoc.includes(':')) {
-            const p = sLoc.split(':').map(Number);
-            if (p.length >= 1 && !isNaN(p[0]) && p[0] > 0) {
-              targetSurah = p[0];
-              break;
-            }
-          }
-        }
-      }
-      if (!targetSurah || targetSurah <= 0) targetSurah = 1;
-
-      if (!surahsMap.has(targetSurah)) {
-        surahsMap.set(targetSurah, { ayahsMap: new Map(), introWords: [] });
-      }
-      const introEntry = surahsMap.get(targetSurah)!;
-
-      for (const w of rawWords) {
-        const wRelStart = Number(w.start ?? 0);
-        const wRelEnd = Number(w.end ?? Math.max(wRelStart + 0.1, wRelStart));
-        introEntry.introWords.push({
-          word: String(w.word || ''),
-          location: String(w.location || `0:1:${introEntry.introWords.length + 1}`),
-          ref: String(w.ref || w.word || ''),
-          start: Number((segStart + wRelStart).toFixed(3)),
-          end: Number((segStart + wRelEnd).toFixed(3)),
-          score: Number(seg.confidence ?? 1.0),
-          is_edited: false,
-          is_repetition: !!w.is_repetition,
-          phonemes: (w.phonemes || []).map((p: any) => {
-            const pStart = p.start !== undefined ? (Number(p.start) < segStart ? segStart + Number(p.start) : Number(p.start)) : Number((segStart + wRelStart).toFixed(3));
-            const pEnd = p.end !== undefined ? (Number(p.end) < segStart ? segStart + Number(p.end) : Number(p.end)) : Number((segStart + wRelEnd).toFixed(3));
-            return {
-              phoneme: String(p.phoneme || ''),
-              start: Number(pStart.toFixed(3)),
-              end: Number(pEnd.toFixed(3)),
-            };
-          }),
-        });
-      }
-      continue;
+  let start = secondsOf(value, 'start');
+  let end = secondsOf(value, 'end');
+  if (start === undefined) {
+    repair(ctx, label, 'missing "start" — continued from the previous word.');
+    start = fallbackStart;
+  }
+  if (start < 0) {
+    repair(ctx, label, 'negative "start" — clamped to 0.');
+    start = 0;
+  }
+  if (end === undefined) {
+    repair(ctx, label, 'missing "end" — using a minimal duration.');
+    end = start + MIN_WORD_DURATION;
+  }
+  if (end <= start) {
+    if (ctx.strict) {
+      throw new Error(`${label}: "end" must be greater than "start", both in seconds.`);
     }
-
-    // Partition words inside this segment by (surah, ayah)
-    const groupKeyMap = new Map<string, AlignedWord[]>();
-
-    for (let wIdx = 0; wIdx < rawWords.length; wIdx++) {
-      const w = rawWords[wIdx];
-      const wRelStart = Number(w.start ?? 0);
-      const wRelEnd = Number(w.end ?? Math.max(wRelStart + 0.1, wRelStart));
-      const absStart = Number((segStart + wRelStart).toFixed(3));
-      const absEnd = Number((segStart + wRelEnd).toFixed(3));
-
-      const locStr = String(w.location || seg.ref_from || "1:1:1");
-      const parts = locStr.split(':').map(Number);
-      const sNum = (parts.length >= 2 && !isNaN(parts[0]) && parts[0] > 0) ? parts[0] : 1;
-      const aNum = (parts.length >= 2 && !isNaN(parts[1]) && parts[1] > 0) ? parts[1] : 1;
-
-      const alignedWord: AlignedWord = {
-        word: String(w.word || ''),
-        location: locStr,
-        ref: String(w.ref || w.word || ''),
-        start: absStart,
-        end: Math.max(absStart + 0.04, absEnd),
-        score: Number(seg.confidence ?? 1.0),
-        is_edited: false,
-        is_repetition: !!w.is_repetition,
-        phonemes: (w.phonemes || []).map((p: any) => {
-          const pStart = p.start !== undefined ? (Number(p.start) < segStart ? segStart + Number(p.start) : Number(p.start)) : absStart;
-          const pEnd = p.end !== undefined ? (Number(p.end) < segStart ? segStart + Number(p.end) : Number(p.end)) : absEnd;
-          return {
-            phoneme: String(p.phoneme || ''),
-            start: Number(pStart.toFixed(3)),
-            end: Number(pEnd.toFixed(3)),
-          };
-        }),
-      };
-
-      const key = `${sNum}:${aNum}`;
-      if (!groupKeyMap.has(key)) {
-        groupKeyMap.set(key, []);
-      }
-      groupKeyMap.get(key)!.push(alignedWord);
-    }
-
-    if (rawWords.length === 0) {
-      const locStr = String(seg.ref_from || "1:1:1");
-      const parts = locStr.split(':').map(Number);
-      const sNum = (parts.length >= 2 && !isNaN(parts[0]) && parts[0] > 0) ? parts[0] : 1;
-      const aNum = (parts.length >= 2 && !isNaN(parts[1]) && parts[1] > 0) ? parts[1] : 1;
-
-      if (!surahsMap.has(sNum)) {
-        surahsMap.set(sNum, { ayahsMap: new Map(), introWords: [] });
-      }
-      const sEntry = surahsMap.get(sNum)!;
-      if (!sEntry.ayahsMap.has(aNum)) {
-        sEntry.ayahsMap.set(aNum, []);
-      }
-      sEntry.ayahsMap.get(aNum)!.push({
-        segment: seg.segment || (sEntry.ayahsMap.get(aNum)!.length + 1),
-        start: segStart,
-        end: segEnd,
-        transcribed_text: seg.matched_text || '',
-        is_repetition: !!seg.is_repetition,
-        words: [],
-      });
-    } else {
-      for (const [key, wordGroup] of groupKeyMap.entries()) {
-        const [sNum, aNum] = key.split(':').map(Number);
-        if (!surahsMap.has(sNum)) {
-          surahsMap.set(sNum, { ayahsMap: new Map(), introWords: [] });
-        }
-        const sEntry = surahsMap.get(sNum)!;
-        if (!sEntry.ayahsMap.has(aNum)) {
-          sEntry.ayahsMap.set(aNum, []);
-        }
-
-        const subStart = wordGroup[0].start;
-        const subEnd = wordGroup[wordGroup.length - 1].end;
-
-        sEntry.ayahsMap.get(aNum)!.push({
-          segment: seg.segment || (sEntry.ayahsMap.get(aNum)!.length + 1),
-          start: subStart,
-          end: subEnd,
-          transcribed_text: wordGroup.map(w => w.word).join(' '),
-          is_repetition: !!seg.is_repetition,
-          words: wordGroup,
-        });
-      }
-    }
+    ctx.warnings.push(`${label}: "end" was not after "start" — using a minimal duration.`);
+    end = start + MIN_WORD_DURATION;
   }
 
-  if (surahsMap.size === 0) {
-    return { surahs: [], firstAddedSurahNum: null };
+  const score = numberOr(value.score);
+  if (score !== undefined && (score < 0 || score > 1)) {
+    // Confidence score is metadata; only the timings decide the import.
+    ctx.warnings.push(`${label}: score must be between 0 and 1 — ignored.`);
   }
 
-  // Ensure intro words are never orphaned if assigned to a surah number without ayahs
-  const primarySurahKey = Array.from(surahsMap.keys()).find(k => (surahsMap.get(k)?.ayahsMap.size ?? 0) > 0);
-  if (primarySurahKey !== undefined) {
-    const primaryEntry = surahsMap.get(primarySurahKey)!;
-    for (const [k, v] of surahsMap.entries()) {
-      if (k !== primarySurahKey && v.ayahsMap.size === 0 && v.introWords.length > 0) {
-        primaryEntry.introWords.push(...v.introWords);
-        primaryEntry.introWords.sort((a, b) => a.start - b.start);
-        v.introWords = [];
-      }
-    }
-  }
-
-  let firstAddedSurahNum: number | null = null;
-  const effectiveUrl = resolveAudioSourceUrl({ audio_file: audioPath, audio_url: audioUrl }) || undefined;
-  const resultSurahs: SurahItem[] = [];
-
-  for (const [sNum, data] of surahsMap.entries()) {
-    if (data.ayahsMap.size === 0 && data.introWords.length === 0) continue;
-    const meta = QURAN_SURAHS.find(m => m.surah_number === sNum);
-    const ayahsList: AyahItem[] = [];
-
-    for (const [aNum, segList] of data.ayahsMap.entries()) {
-      segList.sort((a, b) => a.start - b.start);
-      const aStart = segList[0].start;
-      const aEnd = segList[segList.length - 1].end;
-
-      ayahsList.push({
-        ayah: aNum,
-        start: aStart,
-        end: aEnd,
-        segments: segList.map((s, idx) => ({
-          segment: idx + 1,
-          start: s.start,
-          end: s.end,
-          transcribed_text: s.transcribed_text,
-          is_repetition: s.is_repetition,
-          words: s.words,
-        })),
-      });
-    }
-
-    ayahsList.sort((a, b) => a.ayah - b.ayah);
-    const lastAyah = ayahsList[ayahsList.length - 1];
-    const totalDur = lastAyah ? Math.ceil(lastAyah.end) + 1.0 : 60.0;
-
-    const introObj: SurahIntro | undefined = data.introWords.length > 0 ? {
-      text: data.introWords.map(w => w.word).join(' '),
-      start: data.introWords[0].start,
-      end: data.introWords[data.introWords.length - 1].end,
-      words: data.introWords,
-    } : undefined;
-
-    const newSurahObj: SurahItem = {
-      surah_number: sNum,
-      surah_name_arabic: meta ? meta.surah_name_arabic : `سورة ${sNum}`,
-      surah_name_english: meta ? meta.surah_name_english : `Surah ${sNum}`,
-      audio_file: audioPath,
-      audio_url: effectiveUrl,
-      audio_duration_seconds: totalDur,
-      status: 'needs_review',
-      intro: introObj,
-      ayahs: ayahsList,
-    };
-
-    resultSurahs.push(newSurahObj);
-
-    if (firstAddedSurahNum === null) {
-      firstAddedSurahNum = sNum;
-    }
-  }
-
-  return {
-    surahs: resultSurahs,
-    firstAddedSurahNum,
+  const word: AlignedWord = {
+    word: wordText,
+    location: `${surah}:${ayah}:${position}`,
+    start: round(start),
+    end: round(end),
+    is_edited: false,
+    is_repetition: value.is_repetition === true,
   };
+  if (typeof value.ref === 'string' && value.ref.trim()) word.ref = value.ref.trim();
+  if (score !== undefined && score >= 0 && score <= 1) word.score = score;
+  const phonemes = parsePhonemes(value.phonemes, `${label} phonemes`, ctx);
+  if (phonemes.length > 0) word.phonemes = phonemes;
+  return word;
 }
 
-/**
- * Ingest Canonical Pipeline Output JSON Directly (Supports Multi-Surah Recitations)
- */
-export function parseCanonicalSurahs(
-  canonicalOutput: any, 
-  audioPath?: string, 
-  audioUrl?: string
-): IngestResult {
-  if (!canonicalOutput) {
-    return { surahs: [], firstAddedSurahNum: null };
-  }
-
-  const hasSegments = Array.isArray(canonicalOutput.segments) && canonicalOutput.segments.length > 0;
-
-  let surahList: any[] = [];
-  if (Array.isArray(canonicalOutput.surahs) && canonicalOutput.surahs.length > 0) {
-    surahList = canonicalOutput.surahs.filter((s: any) => s && (s.surah || s.surah_number) && Array.isArray(s.ayahs) && s.ayahs.length > 0);
-  } else if (canonicalOutput.surah && Array.isArray(canonicalOutput.ayahs) && canonicalOutput.ayahs.length > 0) {
-    surahList = [canonicalOutput];
-  } else if (Array.isArray(canonicalOutput) && canonicalOutput.length > 0) {
-    surahList = canonicalOutput;
-  }
-
-  if (surahList.length === 0 && hasSegments) {
-    return parseQuranCaptionSegments(canonicalOutput.segments, audioPath, audioUrl);
-  }
-
-  if (surahList.length === 0) {
-    return { surahs: [], firstAddedSurahNum: null };
-  }
-
-  let firstAddedSurahNum: number | null = null;
-  const resultSurahs: SurahItem[] = [];
-
-  for (const sData of surahList) {
-    const rawNum = sData.surah ?? sData.surah_number;
-    const sNum = typeof rawNum === 'number' ? rawNum : parseInt(rawNum, 10);
-    if (isNaN(sNum) || sNum <= 0) continue;
-
-    const meta = QURAN_SURAHS.find(m => m.surah_number === sNum);
-
-    let totalDur = 42.0;
-    if (sData.ayahs && sData.ayahs.length > 0) {
-      const lastAyah = sData.ayahs[sData.ayahs.length - 1];
-      totalDur = Math.ceil(lastAyah.end) + 1.0;
+function parseWords(
+  list: unknown[],
+  ctx: Context,
+  surah: number,
+  ayah: number,
+  fallbackStart: number,
+): AlignedWord[] {
+  const words: AlignedWord[] = [];
+  let cursor = fallbackStart;
+  list.forEach((raw, index) => {
+    const word = parseWord(raw, ctx, surah, ayah, index, cursor);
+    if (word) {
+      words.push(word);
+      cursor = word.end;
     }
+  });
+  return words;
+}
 
-    const effectiveUrl = resolveAudioSourceUrl({ audio_file: audioPath, audio_url: audioUrl }) || undefined;
+/** Segment/ayah bounds come from explicit fields when valid, otherwise from their words. */
+function boundsOf(
+  raw: Raw,
+  words: AlignedWord[],
+  label: string,
+  ctx: Context,
+  strictFlag: boolean,
+): { start: number; end: number } {
+  const explicitStart = numberOr(raw.start) ?? numberOr(raw.time_from);
+  const explicitEnd = numberOr(raw.end) ?? numberOr(raw.time_to);
+  let start = explicitStart ?? words[0]?.start;
+  let end = explicitEnd ?? words[words.length - 1]?.end;
 
-    let effectiveIntro: SurahIntro | undefined = undefined;
-    if (sData.intro && sData.intro.words && sData.intro.words.length > 0) {
-      effectiveIntro = {
-        text: sData.intro.text || sData.intro.transcribed_text || sData.intro.words.map((w: any) => w.word || w.text || '').join(' '),
-        start: sData.intro.start ?? sData.intro.words[0].start,
-        end: sData.intro.end ?? sData.intro.words[sData.intro.words.length - 1].end,
-        words: sData.intro.words.map((w: any, idx: number) => ({
-          word: String(w.word || w.text || ''),
-          location: String(w.location || `0:1:${w.w || idx + 1}`),
-          ref: String(w.ref || w.word || w.text || ''),
-          start: Number(w.start ?? 0),
-          end: Number(w.end ?? 0),
-          score: Number(w.score ?? 1.0),
-          is_edited: false,
-          phonemes: cleanPhonemes(w.phonemes || []),
-        })),
-      };
-    } else if (hasSegments) {
-      const introSegs = canonicalOutput.segments.filter(isIntroSegment);
-      if (introSegs.length > 0) {
-        const introWords: AlignedWord[] = [];
-        for (const seg of introSegs) {
-          const segStart = Number(seg.time_from ?? 0);
-          for (const w of (seg.words || [])) {
-            const wRelStart = Number(w.start ?? 0);
-            const wRelEnd = Number(w.end ?? Math.max(wRelStart + 0.1, wRelStart));
-            introWords.push({
-              word: String(w.word || w.text || ''),
-              location: String(w.location || `0:1:${introWords.length + 1}`),
-              ref: String(w.ref || w.word || w.text || ''),
-              start: Number((segStart + wRelStart).toFixed(3)),
-              end: Number((segStart + wRelEnd).toFixed(3)),
-              score: Number(seg.confidence ?? 1.0),
-              is_edited: false,
-              phonemes: cleanPhonemes(w.phonemes || []),
-            });
-          }
+  if (start === undefined || end === undefined) {
+    if (strictFlag) throw new Error(`${label}: explicit "start" and "end" are required.`);
+    start = start ?? 0;
+    end = end ?? start + MIN_WORD_DURATION;
+  }
+  if (start < 0) {
+    repair(ctx, label, 'negative "start" — clamped to 0.');
+    start = 0;
+  }
+  if (end <= start) {
+    if (strictFlag) throw new Error(`${label}: "end" must be greater than "start".`);
+    ctx.warnings.push(`${label}: "end" was not after "start" — using the word bounds.`);
+    end = Math.max(words[words.length - 1]?.end ?? start + MIN_WORD_DURATION, start + MIN_WORD_DURATION);
+  }
+  return { start: round(start), end: round(end) };
+}
+
+function segmentNumber(raw: Raw, index: number): number {
+  const value = numberOr(raw.segment) ?? numberOr(raw.phrase);
+  return value !== undefined && Number.isInteger(value) && value >= 1 ? value : index + 1;
+}
+
+function parseAyah(value: unknown, ctx: Context, surah: number, index: number): AyahItem | null {
+  const label = `Surah ${surah} ayah #${index + 1}`;
+  if (!isObject(value)) {
+    repair(ctx, label, 'ayah must be a JSON object — skipped.');
+    return null;
+  }
+
+  let ayah = numberOr(value.ayah);
+  if (ayah === undefined || !Number.isInteger(ayah) || ayah < 1) {
+    if (ctx.strict) throw new Error(`${label}: "ayah" must be an integer of 1 or greater.`);
+    ayah = index + 1;
+    ctx.warnings.push(`${label}: no valid "ayah" number — used position ${ayah}.`);
+  }
+
+  const flatWordsRaw = Array.isArray(value.words) ? value.words : undefined;
+  const segmentBlocks = Array.isArray(value.segments) ? value.segments : undefined;
+  const phraseBlocks = Array.isArray(value.phrases) ? value.phrases : undefined;
+
+  let segments: AyahSegment[] = [];
+
+  if (segmentBlocks) {
+    const baseStart = numberOr(value.start) ?? 0;
+    segments = segmentBlocks
+      .map((rawSeg, segIndex): AyahSegment | null => {
+        const segLabel = `Surah ${surah} ayah ${ayah} segment ${segIndex + 1}`;
+        if (!isObject(rawSeg)) {
+          repair(ctx, segLabel, 'segment must be a JSON object — skipped.');
+          return null;
         }
-        if (introWords.length > 0) {
-          introWords.sort((a, b) => a.start - b.start);
-          effectiveIntro = {
-            text: introWords.map(w => w.word).join(' '),
-            start: introWords[0].start,
-            end: introWords[introWords.length - 1].end,
-            words: introWords,
-          };
+        const wordsRaw = Array.isArray(rawSeg.words) ? rawSeg.words : [];
+        if (wordsRaw.length === 0) {
+          repair(ctx, segLabel, 'segment has no words — skipped.');
+          return null;
         }
-      }
-    }
-
-    const normalizedAyahs: AyahItem[] = (sData.ayahs || []).map((a: any) => {
-      const aNum = a.ayah || a.ayah_number || 1;
-      let segs: any[] = [];
-
-      if (Array.isArray(a.segments) && a.segments.length > 0) {
-        segs = a.segments.map((seg: any, sIdx: number) => ({
-          ...seg,
-          segment: seg.segment || sIdx + 1,
-          start: Number(seg.start ?? 0),
-          end: Number(seg.end ?? 0),
-          transcribed_text: seg.transcribed_text || (seg.words || []).map((w: any) => w.word || w.text || '').join(' '),
-          words: (seg.words || []).map((w: any, idx: number) => ({
-            word: String(w.word || w.text || ''),
-            location: String(w.location || `${sNum}:${aNum}:${w.w || idx + 1}`),
-            ref: String(w.ref || w.word || w.text || ''),
-            start: Number(w.start ?? 0),
-            end: Number(w.end ?? 0),
-            score: Number(w.score ?? 1.0),
-            is_edited: false,
-            is_repetition: !!w.is_repetition,
-            phonemes: cleanPhonemes(w.phonemes || []),
-          })),
-        }));
-      } else if (Array.isArray(a.phrases) && a.phrases.length > 0 && Array.isArray(a.words)) {
-        const allWords = a.words.map((w: any, idx: number) => ({
-          word: String(w.word || w.text || ''),
-          location: String(w.location || `${sNum}:${aNum}:${w.w || idx + 1}`),
-          ref: String(w.ref || w.word || w.text || ''),
-          start: Number(w.start ?? 0),
-          end: Number(w.end ?? 0),
-          score: Number(w.score ?? 1.0),
-          is_edited: false,
-          is_repetition: !!w.is_repetition,
-          phonemes: cleanPhonemes(w.phonemes || []),
-        }));
-        segs = a.phrases.map((p: any, pIdx: number) => {
-          const pStart = Number(p.start ?? 0);
-          const pEnd = Number(p.end ?? 0);
-          const pWords = allWords.filter((w: AlignedWord) => w.start >= pStart - 0.05 && w.end <= pEnd + 0.05);
-          return {
-            segment: p.phrase || pIdx + 1,
-            start: pStart,
-            end: pEnd,
-            transcribed_text: pWords.map((w: AlignedWord) => w.word).join(' '),
-            words: pWords.length > 0 ? pWords : allWords,
-          };
-        });
-      } else if (Array.isArray(a.words) && a.words.length > 0) {
-        const words: AlignedWord[] = a.words.map((w: any, idx: number) => ({
-          word: String(w.word || w.text || ''),
-          location: String(w.location || `${sNum}:${aNum}:${w.w || idx + 1}`),
-          ref: String(w.ref || w.word || w.text || ''),
-          start: Number(w.start ?? 0),
-          end: Number(w.end ?? 0),
-          score: Number(w.score ?? 1.0),
-          is_edited: false,
-          is_repetition: !!w.is_repetition,
-          phonemes: cleanPhonemes(w.phonemes || []),
-        }));
-        segs = [{
-          segment: 1,
-          start: a.start ?? words[0]?.start ?? 0,
-          end: a.end ?? words[words.length - 1]?.end ?? 0,
-          transcribed_text: words.map((w) => w.word).join(' '),
+        const words = parseWords(wordsRaw, ctx, surah, ayah, baseStart);
+        if (words.length === 0) {
+          repair(ctx, segLabel, 'segment has no usable words — skipped.');
+          return null;
+        }
+        const bounds = boundsOf(rawSeg, words, segLabel, ctx, false);
+        return {
+          segment: segmentNumber(rawSeg, segIndex),
+          start: bounds.start,
+          end: Math.max(bounds.end, words[words.length - 1].end),
+          transcribed_text:
+            textOf(rawSeg.transcribed_text) ?? textOf(rawSeg.text) ?? words.map(w => w.word).join(' '),
+          is_repetition: rawSeg.is_repetition === true,
           words,
-        }];
-      }
+        };
+      })
+      .filter((segment): segment is AyahSegment => segment !== null);
+  } else if (flatWordsRaw) {
+    const words = parseWords(flatWordsRaw, ctx, surah, ayah, numberOr(value.start) ?? 0);
+    if (words.length === 0) {
+      repair(ctx, label, 'ayah has no usable words — skipped.');
+      return null;
+    }
 
-      return {
-        ...a,
-        ayah: aNum,
-        start: a.start ?? (segs[0]?.start ?? 0),
-        end: a.end ?? (segs[segs.length - 1]?.end ?? 0),
-        segments: segs,
-      };
-    });
+    if (phraseBlocks) {
+      segments = phraseBlocks
+        .map((rawPhrase, phraseIndex): AyahSegment | null => {
+          const phraseLabel = `Surah ${surah} ayah ${ayah} phrase ${phraseIndex + 1}`;
+          if (!isObject(rawPhrase)) {
+            repair(ctx, phraseLabel, 'phrase must be a JSON object — skipped.');
+            return null;
+          }
+          const start = numberOr(rawPhrase.start);
+          const end = numberOr(rawPhrase.end);
+          if (start === undefined || end === undefined || end <= start) {
+            repair(ctx, phraseLabel, 'phrase needs start < end in seconds — skipped.');
+            return null;
+          }
+          const phraseWords = words.filter(w => w.start >= start - 0.001 && w.end <= end + 0.001);
+          if (phraseWords.length === 0) {
+            repair(ctx, phraseLabel, 'no word falls inside the phrase bounds — skipped.');
+            return null;
+          }
+          return {
+            segment: segmentNumber(rawPhrase, phraseIndex),
+            start: round(start),
+            end: round(end),
+            transcribed_text: phraseWords.map(w => w.word).join(' '),
+            is_repetition: rawPhrase.is_repetition === true,
+            words: phraseWords,
+          };
+        })
+        .filter((segment): segment is AyahSegment => segment !== null);
+    }
 
-    const newSurahObj: SurahItem = {
-      surah_number: sNum,
-      surah_name_arabic: meta ? meta.surah_name_arabic : `سورة ${sNum}`,
-      surah_name_english: meta ? meta.surah_name_english : `Surah ${sNum}`,
-      audio_file: audioPath,
-      audio_url: effectiveUrl,
-      audio_duration_seconds: totalDur,
-      status: sData.status || 'verified',
-      intro: effectiveIntro,
-      ayahs: normalizedAyahs,
-    };
-
-    resultSurahs.push(newSurahObj);
-
-    if (firstAddedSurahNum === null) {
-      firstAddedSurahNum = sNum;
+    if (segments.length === 0) {
+      segments = [{
+        segment: 1,
+        start: words[0].start,
+        end: words[words.length - 1].end,
+        transcribed_text: words.map(w => w.word).join(' '),
+        words,
+      }];
     }
   }
 
-  return {
-    surahs: resultSurahs,
-    firstAddedSurahNum,
+  if (segments.length === 0) {
+    repair(ctx, label, 'ayah has neither segments nor words — skipped.');
+    return null;
+  }
+
+  const allWords = segments.flatMap(segment => segment.words);
+  const ayahItem: AyahItem = {
+    ayah,
+    start: round(Math.min(...allWords.map(w => w.start))),
+    end: round(Math.max(...allWords.map(w => w.end))),
+    segments,
   };
+  if (typeof value.matched_ref === 'string') ayahItem.matched_ref = value.matched_ref;
+  if (Array.isArray(value.repeated_ranges)) ayahItem.repeated_ranges = value.repeated_ranges as string[];
+  if (Array.isArray(value.repeated_text)) ayahItem.repeated_text = value.repeated_text as string[];
+  if (typeof value.is_repetition === 'boolean') ayahItem.is_repetition = value.is_repetition;
+  return ayahItem;
+}
+
+function parseIntro(value: unknown, ctx: Context, surah: number): SurahIntro | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (!isObject(value)) {
+    repair(ctx, `Surah ${surah} intro`, 'intro must be a JSON object — ignored.');
+    return undefined;
+  }
+
+  const label = `Surah ${surah} intro`;
+  const wordsRaw = Array.isArray(value.words) ? value.words : [];
+  const explicitStart = numberOr(value.start);
+  const words = wordsRaw.length > 0
+    ? parseWords(wordsRaw, ctx, surah, 0, explicitStart ?? 0)
+    : [];
+
+  if (words.length === 0 && explicitStart === undefined) {
+    repair(ctx, label, 'intro has neither words nor explicit bounds — ignored.');
+    return undefined;
+  }
+
+  const bounds = boundsOf(value, words, label, ctx, false);
+  const text = textOf(value.text) ?? textOf(value.transcribed_text) ?? words.map(w => w.word).join(' ');
+  return {
+    text,
+    start: bounds.start,
+    end: bounds.end,
+    ...(words.length > 0 ? { words } : {}),
+  };
+}
+
+function parseStatus(value: unknown, label: string, ctx: Context): SurahStatus {
+  if (value === undefined) return 'needs_review';
+  const status = VALID_STATUSES.find(candidate => candidate === value);
+  if (status) return status;
+  repair(ctx, label, 'unrecognized status — using needs_review.');
+  return 'needs_review';
+}
+
+/** Optional waveform peaks: useful for fast, streaming playback, never a reason to reject timings. */
+function parseWaveformPeaks(value: unknown): number[] | undefined {
+  if (!Array.isArray(value) || value.length === 0) return undefined;
+  if (value.some(item => typeof item !== 'number' || !Number.isFinite(item))) return undefined;
+  return value as number[];
+}
+
+function parseSurahBlock(value: unknown, ctx: Context, index: number): SurahItem {
+  const label = `Surah block #${index + 1}`;
+  const block = objectAt(value, label);
+  const surahValue = numberOr(block.surah) ?? numberOr(block.surah_number);
+  const surah = surahValue;
+  if (surah === undefined || !Number.isInteger(surah) || surah < 1 || surah > 114) {
+    throw new Error(`${label}: "surah" must be a number between 1 and 114.`);
+  }
+  const meta = QURAN_SURAHS.find(item => item.surah_number === surah)!;
+
+  const rawAyahs = arrayAt(block.ayahs, `${label}.ayahs`);
+  const ayahs = rawAyahs
+    .map((rawAyah, ayahIndex) => parseAyah(rawAyah, ctx, surah, ayahIndex))
+    .filter((ayah): ayah is AyahItem => ayah !== null);
+
+  if (ayahs.length === 0) {
+    throw new Error(`${label}: Surah ${surah} has no usable word timings.`);
+  }
+
+  const intro = parseIntro(block.intro, ctx, surah);
+  const peaks = parseWaveformPeaks(block.peaks);
+  const declaredDuration = numberOr(block.duration) ?? numberOr(block.audio_duration_seconds);
+
+  return {
+    surah_number: surah,
+    surah_name_arabic: meta.surah_name_arabic,
+    surah_name_english: meta.surah_name_english,
+    status: parseStatus(block.status, `${label}.status`, ctx),
+    ...(declaredDuration !== undefined && declaredDuration > 0
+      ? { audio_duration_seconds: declaredDuration }
+      : {}),
+    ...(peaks ? { peaks } : {}),
+    ...(intro ? { intro } : {}),
+    ayahs,
+  };
+}
+
+export function parseCanonicalSurahs(
+  canonicalOutput: unknown,
+  audioPath?: string,
+  audioUrl?: string,
+  expectedAudioDurationSeconds?: number,
+  options: IngestOptions = {},
+): IngestResult {
+  const ctx: Context = { strict: options.strict ?? true, warnings: [] };
+  const root = objectAt(canonicalOutput, 'Timings JSON');
+
+  const blocks: unknown[] = Array.isArray(root.surahs)
+    ? root.surahs
+    : Array.isArray(root.ayahs)
+      ? [root]
+      : [];
+  if (blocks.length === 0) {
+    throw new Error('Timings JSON must be { "surah": n, "ayahs": [...] } or { "surahs": [...] }.');
+  }
+
+  const parsed = blocks.map((block, index) => parseSurahBlock(block, ctx, index));
+
+  const seen = new Set<number>();
+  for (const surah of parsed) {
+    if (seen.has(surah.surah_number)) {
+      throw new Error(`Surah ${surah.surah_number} appears more than once in the JSON.`);
+    }
+    seen.add(surah.surah_number);
+  }
+
+  if (expectedAudioDurationSeconds !== undefined) {
+    const duration = numberOr(expectedAudioDurationSeconds);
+    if (duration === undefined || duration <= 0) throw new Error('Audio duration must be greater than zero.');
+    for (const surah of parsed) {
+      const end = Math.max(
+        ...surah.ayahs.map(ayah => ayah.end),
+        ...(surah.intro ? [surah.intro.end] : []),
+      );
+      if (end > duration + 0.001) {
+        const message = `Surah ${surah.surah_number} ends at ${end.toFixed(3)}s, after the paired audio ends at ` +
+          `${duration.toFixed(3)}s. Check the audio/JSON pairing.`;
+        if (ctx.strict) throw new Error(message);
+        ctx.warnings.push(message);
+      }
+    }
+  }
+
+  let effectiveUrl: string | undefined;
+  try {
+    effectiveUrl = resolveAudioSourceUrl({ audio_file: audioPath, audio_url: audioUrl }) || undefined;
+  } catch (error) {
+    // Audio attachment must never block importing timings.
+    ctx.warnings.push(error instanceof Error ? error.message : String(error));
+  }
+  const surahs: SurahItem[] = parsed.map(surah => {
+    const end = Math.max(
+      ...surah.ayahs.map(ayah => ayah.end),
+      ...(surah.intro ? [surah.intro.end] : []),
+    );
+    const declared = surah.audio_duration_seconds;
+    return {
+      ...surah,
+      audio_file: audioPath,
+      audio_url: effectiveUrl,
+      audio_duration_seconds: declared !== undefined && declared > 0 ? round(declared) : round(end),
+    };
+  });
+
+  return { surahs, firstAddedSurahNum: surahs[0].surah_number, warnings: ctx.warnings };
 }
