@@ -5,7 +5,7 @@
 </div>
 
 <p align="center">
-  <img src="assets/banner.png" alt="QuranReciteToText" width="100%" />
+<img width="2400" height="720" alt="banner" src="https://github.com/user-attachments/assets/fb31bb34-8c2d-47fc-9087-e67a2c5e9f17" />
 </p>
 
 <div align="center">
@@ -13,11 +13,11 @@
 [![Web Editor](https://img.shields.io/badge/Web%20App-quranrecite.pages.dev-10b981?style=flat-square)](https://quranrecite.pages.dev)
 [![Desktop Releases](https://img.shields.io/badge/Desktop%20App-.exe%20%7C%20Linux-0f172a?style=flat-square&logo=github)](https://github.com/Iam-Muslim/QuranReciteToText/releases)
 [![Python](https://img.shields.io/badge/Python-3.11+-3776AB?style=flat-square&logo=python&logoColor=white)](https://python.org)
-[![Engine](https://img.shields.io/badge/ONNX-Zipformer2%20INT8%20(CPU)-005CED?style=flat-square)](https://onnxruntime.ai)
+[![Engine](https://img.shields.io/badge/ONNX-Zipformer%20INT8%20(CPU)-005CED?style=flat-square)]([https://onnxruntime.ai](https://huggingface.co/Quran-Lab/zipformer_p-arabic-v3))
 
 <p>
-  <a href="#aligner-studio-web--desktop">Studio App</a> &bull;
-  <a href="#core-capabilities">Capabilities</a> &bull;
+  <a href="#aligner-studio-web--desktop">App</a> &bull;
+  <a href="#core-capabilities">Features</a> &bull;
   <a href="#building-the-app">Build App</a> &bull;
   <a href="#cli--python-api">CLI &amp; Python</a> &bull;
   <a href="#output-schema">Output Schema</a> &bull;
@@ -28,7 +28,7 @@
 
 ---
 
-Fast, offline Quranic forced alignment on **CPU** powered by **Zipformer2 INT8 ONNX** (`zipformer_p_arabic_v3.int8.onnx`) and **Silero VAD**. Aligns any recitation audio or video down to **word-level and letter/phoneme-level timestamps**—built for **word-by-word Mushaf highlighting** and **creating reciter training datasets**.
+Fast, offline Quranic forced alignment on **CPU** powered by **Zipformer INT8 ONNX** (`zipformer_p_arabic_v3.int8.onnx`) and **Silero VAD**. Aligns any recitation audio or video down to **word-level and letter/phoneme-level timestamps**—built for **word-by-word Mushaf highlighting** and **creating reciter training datasets**.
 
 ## Aligner Studio (Web & Desktop)
 
@@ -215,5 +215,5 @@ Before viewing, using, distributing, or modifying any part of this repository, y
 
 **Alhamdulillah — guidance and success are from Allah alone.**
 
-- [Qiraat Mapping](https://github.com/Iam-Muslim/ReciteQuran/pull/5)
+- [Qiraat Mapping](https://github.com/Iam-Muslim/ReciteQuran/pull/5)   
 - Projects using this pipeline: [QuranCaption](https://github.com/zonetecde/QuranCaption) &bull; [Qalun-Timing](https://github.com/Jawad18750/qalun-timing)
