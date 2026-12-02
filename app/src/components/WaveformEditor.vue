@@ -51,23 +51,20 @@
         <span v-if="timelineSegments.length === 0" class="empty-formats">Click here or drop an audio file · mp3, wav, m4a, opus…</span>
       </button>
 
-      <!-- WaveSurfer Waveform Mount (Peaks Layer Only, Zero Memory Allocation) -->
-      <div id="waveform-mount" ref="waveformMount" v-show="hasAudioLoaded || timelineSegments.length > 0"></div>
-
-      <!-- Single smooth playhead over the waveform (driven by the playback clock) -->
+      <!-- Unified Tracks Stage so one viewport-space laser needle spans Waveform + Segments + Words -->
       <div
-        ref="waveformPlayheadLine"
-        class="waveform-playhead"
+        class="timeline-tracks-stage"
         v-show="hasAudioLoaded || timelineSegments.length > 0"
-      ></div>
-
-      <!-- Track 1: Segments Lane (QuranCaption Multi-Segment Architecture) -->
-      <div 
-        class="track-viewport ayah-track-viewport" 
-        ref="ayahTrackViewport"
-        v-show="hasAudioLoaded || timelineSegments.length > 0"
-        @scroll.passive="onTrackViewportScroll"
       >
+        <!-- WaveSurfer Waveform Mount (Peaks Layer Only, Zero Memory Allocation) -->
+        <div id="waveform-mount" ref="waveformMount"></div>
+
+        <!-- Track 1: Segments Lane (QuranCaption Multi-Segment Architecture) -->
+        <div 
+          class="track-viewport ayah-track-viewport" 
+          ref="ayahTrackViewport"
+          @scroll.passive="onTrackViewportScroll"
+        >
         <div 
           class="track-canvas" 
           :style="{ width: `${totalTimelineWidth}px` }"
@@ -124,12 +121,6 @@
               {{ activeDraggingBoundary.time.toFixed(2) }}s
             </div>
           </div>
-
-          <!-- Playhead Line across Segment lane (Direct GPU translation, zero Vue diffing lag) -->
-          <div 
-            ref="segmentPlayheadLine"
-            class="track-playhead-line"
-          ></div>
         </div>
       </div>
 
@@ -137,7 +128,6 @@
       <div 
         class="track-viewport word-track-viewport" 
         ref="wordTrackViewport"
-        v-show="hasAudioLoaded || timelineSegments.length > 0"
         @scroll.passive="onTrackViewportScroll"
       >
         <div 
@@ -242,14 +232,15 @@
               {{ divider.time.toFixed(2) }}s
             </div>
           </div>
-
-          <!-- Playhead Line across Word lane (Direct GPU translation, zero Vue diffing lag) -->
-          <div 
-            ref="wordPlayheadLine"
-            class="track-playhead-line"
-          ></div>
         </div>
       </div>
+
+      <!-- Single continuous playhead across Waveform + Segments + Word tracks (viewport space) -->
+      <div
+        ref="waveformPlayheadLine"
+        class="waveform-playhead"
+      ></div>
+    </div>
 
       <!-- Interactive DAW Timeline Scrollbar (QuranCaption Pattern) -->
       <div 
@@ -401,15 +392,23 @@
         <!-- Revise Button -->
         <button
           class="bar-auditor-btn"
-          :class="{ 'active': projectStore.issuesDrawerOpen.value, 'has-issues': projectStore.issues.value.length > 0 }"
+          :class="{
+            'active': projectStore.issuesDrawerOpen.value,
+            'has-issues': projectStore.surahStats.value.unresolvedIssues > 0,
+            'has-critical': projectStore.surahStats.value.criticalWords > 0,
+          }"
           @click="projectStore.issuesDrawerOpen.value = !projectStore.issuesDrawerOpen.value"
           title="Revise & Check Issues"
         >
-          <ShieldAlert :size="13" v-if="projectStore.issues.value.length > 0" class="auditor-icon text-amber" />
+          <ShieldAlert :size="13" v-if="projectStore.surahStats.value.unresolvedIssues > 0" class="auditor-icon" :class="projectStore.surahStats.value.criticalWords > 0 ? 'text-ruby' : 'text-normal'" />
           <ShieldCheck :size="13" v-else class="auditor-icon text-emerald" />
           <span class="bar-auditor-label">Revise</span>
-          <span v-if="projectStore.issues.value.length > 0" class="bar-auditor-badge">
-            {{ projectStore.issues.value.length }}
+          <span
+            v-if="projectStore.surahStats.value.unresolvedIssues > 0"
+            class="bar-auditor-badge"
+            :class="{ critical: projectStore.surahStats.value.criticalWords > 0 }"
+          >
+            {{ projectStore.surahStats.value.unresolvedIssues }}
           </span>
         </button>
 
@@ -1047,7 +1046,7 @@ onMounted(() => {
             const s = projectStore.activeSurah.value;
             const url = resolveSurahAudioUrl(s);
             if (url) {
-              loadAudioUrl(url, s.audio_file, s.waveform_url, s.audio_duration_seconds);
+              loadAudioUrl(url, s.audio_file, s.waveform_url, s.audio_duration_seconds, s.peaks);
             }
           }
         });

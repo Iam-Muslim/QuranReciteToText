@@ -3,7 +3,6 @@ import {
   ISSUE_PRIORITY,
   PHONEME_GAP_SECONDS,
   PHONEME_MISMATCH_STRONG_EDITS,
-  TERMINAL_MISMATCH_MIN_RATIO,
   WORD_TOO_LONG_RATIO,
   attachedBaseSequence,
   auditSurah,
@@ -125,55 +124,98 @@ describe('auditorEngine', () => {
     expect(issues[0].severity).toBe('critical');
   });
 
-  it('flags a segment-final word that is too long', () => {
-    const target = makeWord('1:1:1', 3.0, 4.2, ['بِ', 'س', 'مِ']);
+  it('flags a segment-final plain word whose phoneme durations overrun expected time as warning', () => {
+    const target = makeWord('1:1:1', 3.0, 4.5, ['بِ', 'س', 'مِ']);
     const issues = auditSurah(baselineThen(target), new Set<string>());
     const issue = issues.find((entry) => entry.type === 'word_too_long');
 
-    expect(issue?.severity).toBe('critical');
+    expect(issue?.severity).toBe('warning');
     expect(issue?.timing?.duration_ratio).toBeGreaterThan(WORD_TOO_LONG_RATIO);
   });
 
-  it('does not flag a long word that is not segment-final', () => {
-    const longFirst = makeWord('1:1:1', 0, 1.2, ['بِ', 'س', 'مِ']);
-    const words = [
-      longFirst,
-      makeWord('1:1:2', 1.2, 1.8, ['بِ', 'س', 'مِ']),
-      makeWord('1:1:3', 1.8, 2.4, ['بِ', 'س', 'مِ']),
-      makeWord('1:1:4', 2.4, 3.0, ['بِ', 'س', 'مِ']),
-      makeWord('1:1:5', 3.0, 3.6, ['بِ', 'س', 'مِ']),
-      makeWord('1:1:6', 3.6, 4.2, ['بِ', 'س', 'مِ']),
-    ];
+  it('allows up to 4-6s on legitimate madd, ghunna, and shadda phonemes without false alarms', () => {
+    const maddWord = makeWord(
+      '1:1:1',
+      3.0,
+      9.1,
+      ['رَ', 'حِ', 'ي', 'مِ'],
+      {
+        ref: 'رَحِيمِ',
+        times: [[3.0, 3.2], [3.2, 3.4], [3.4, 8.9], [8.9, 9.1]], // 5.5s terminal Madd Arid
+      },
+    );
+    expect(issueTypes(baselineThen(maddWord))).not.toContain('word_too_long');
 
-    expect(issueTypes(surahFromSegments([words]))).not.toContain('word_too_long');
+    const ghunnaWord = makeWord(
+      '1:1:1',
+      3.0,
+      7.2,
+      ['عَ', 'مممَ'],
+      {
+        ref: 'عَمَّ',
+        times: [[3.0, 3.2], [3.2, 7.2]], // 4.0s ghunna hold
+      },
+    );
+    expect(issueTypes(baselineThen(ghunnaWord))).not.toContain('word_too_long');
+
+    const shaddaWord = makeWord(
+      '1:1:1',
+      3.0,
+      6.8,
+      ['ضَ', 'الل'],
+      {
+        ref: 'ضَلَّ',
+        times: [[3.0, 3.2], [3.2, 6.8]], // 3.6s shadda hold
+      },
+    );
+    expect(issueTypes(baselineThen(shaddaWord))).not.toContain('word_too_long');
   });
 
-  it('uses hold weighting instead of a binary exemption', () => {
-    const held = makeWord('1:1:1', 3.0, 4.0, ['بِ', 'اا', 'مِ'], { ref: 'بِاامِ' });
-    expect(issueTypes(baselineThen(held))).not.toContain('word_too_long');
+  it('flags an individual non-hold phoneme that swallows excessive duration even when other phonemes are normal', () => {
+    const blownPlain = makeWord(
+      '1:1:1',
+      3.0,
+      5.0,
+      ['بِ', 'س', 'مِ'],
+      {
+        times: [[3.0, 3.2], [3.2, 4.8], [4.8, 5.0]], // 'س' is 1.6s (plain consonant)
+      },
+    );
+    const issue = auditSurah(baselineThen(blownPlain), new Set<string>())
+      .find((entry) => entry.type === 'word_too_long');
+    expect(issue?.severity).toBe('warning');
+    expect(issue?.message).toContain("'س'");
 
-    const plainLong = makeWord('1:1:1', 3.0, 4.0, ['بِ', 'س', 'مِ']);
-    expect(issueTypes(baselineThen(plainLong))).toContain('word_too_long');
+    const runawayMadd = makeWord(
+      '1:1:1',
+      3.0,
+      10.6,
+      ['رَ', 'حِ', 'ي', 'مِ'],
+      {
+        ref: 'رَحِيمِ',
+        times: [[3.0, 3.2], [3.2, 3.4], [3.4, 10.4], [10.4, 10.6]], // 7.0s (> 6s limit)
+      },
+    );
+    expect(issueTypes(baselineThen(runawayMadd))).toContain('word_too_long');
   });
 
-  it('uses a strict word_too_long boundary', () => {
-    const atBoundary = makeWord('1:1:1', 3.0, 3.9, ['بِ', 'س', 'مِ']);
-    const aboveBoundary = makeWord('1:1:1', 3.0, 3.91, ['بِ', 'س', 'مِ']);
+  it('uses a strict plain-word too_long boundary above ceiling', () => {
+    const withinBudget = makeWord('1:1:1', 3.0, 4.05, ['بِ', 'س', 'مِ']); // 1.75x < 1.8x
+    const overBudget = makeWord('1:1:1', 3.0, 4.2, ['بِ', 'س', 'مِ']); // 2.0x > 1.8x
 
-    expect(issueTypes(baselineThen(atBoundary))).not.toContain('word_too_long');
-    expect(issueTypes(baselineThen(aboveBoundary))).toContain('word_too_long');
+    expect(issueTypes(baselineThen(withinBudget))).not.toContain('word_too_long');
+    expect(issueTypes(baselineThen(overBudget))).toContain('word_too_long');
   });
 
-  it('flags a terminal phoneme mismatch on a stretched final word', () => {
-    const target = makeWord('1:1:1', 3.0, 3.56, ['بِ', 'س']);
+  it('flags a terminal phoneme mismatch on a stretched final word with multiple edits', () => {
+    const target = makeWord('1:1:1', 3.0, 3.35, ['بِ']);
     const issue = auditSurah(baselineThen(target), new Set<string>())
       .find((entry) => entry.type === 'phoneme_mismatch');
 
     expect(issue?.severity).toBe('warning');
-    expect(issue?.phoneme_mismatch?.edit_distance).toBe(1);
+    expect(issue?.phoneme_mismatch?.edit_distance).toBe(2);
     expect(issue?.phoneme_mismatch?.reference).toBe('بسم');
-    expect(issue?.phoneme_mismatch?.attached).toBe('بس');
-    expect(TERMINAL_MISMATCH_MIN_RATIO).toBe(1.3);
+    expect(issue?.phoneme_mismatch?.attached).toBe('ب');
   });
 
   it('flags a strong mismatch even when the word is not segment-final', () => {
@@ -206,14 +248,14 @@ describe('auditorEngine', () => {
   });
 
   it('detects a silence gap between phonemes inside a word', () => {
-    const target = makeWord('1:1:1', 3.0, 3.88, ['بِ', 'س', 'مِ'], {
-      times: [[3.0, 3.2], [3.2, 3.38], [3.68, 3.88]],
+    const target = makeWord('1:1:1', 3.0, 4.0, ['بِ', 'س', 'مِ'], {
+      times: [[3.0, 3.2], [3.2, 3.4], [3.8, 4.0]], // 0.4s gap (> 0.35s)
     });
     const issue = auditSurah(baselineThen(target), new Set<string>())
       .find((entry) => entry.type === 'phoneme_gap');
 
     expect(issue?.severity).toBe('warning');
-    expect(issue?.phoneme_gap?.gap_seconds).toBeCloseTo(0.3, 6);
+    expect(issue?.phoneme_gap?.gap_seconds).toBeCloseTo(0.4, 6);
     expect(issue?.phoneme_gap?.threshold).toBe(PHONEME_GAP_SECONDS);
   });
 

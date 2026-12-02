@@ -150,6 +150,8 @@ export interface AlignerProject {
   settings: ProjectSettings;
   surahs: SurahItem[];
   resolved_issue_ids?: string[];
+  /** Review state of the whole project; persisted in the .qproj document. */
+  status?: SurahStatus;
 }
 
 export interface ProjectSummary {

@@ -29,7 +29,54 @@ export interface AudioLoadPlan {
 }
 
 export function isRemoteAudioUrl(url: string): boolean {
-  return /^https?:/i.test(url.trim());
+  const trimmed = url.trim();
+  // Local loopback proxy URLs (http://127.0.0.1:.../stream/...) serve cached remote streams.
+  return /^https?:/i.test(trimmed);
+}
+
+/**
+ * Builds a lightweight waveform envelope directly from aligned word/intro timings
+ * so remote streams render meaningful speech activity without downloading the audio file.
+ */
+export function deriveTimingEnvelopePeaks(
+  surah: {
+    intro?: { words?: ReadonlyArray<{ start: number; end: number }> };
+    ayahs?: ReadonlyArray<{ segments?: ReadonlyArray<{ words?: ReadonlyArray<{ start: number; end: number }> }> }>;
+  } | null | undefined,
+  durationSeconds: number,
+  maxBuckets = 2400,
+): number[] | null {
+  if (!surah || !(durationSeconds > 0)) return null;
+  const intervals: Array<{ start: number; end: number }> = [];
+  for (const w of surah.intro?.words ?? []) {
+    if (Number.isFinite(w.start) && Number.isFinite(w.end) && w.end > w.start) {
+      intervals.push({ start: w.start, end: w.end });
+    }
+  }
+  for (const ayah of surah.ayahs ?? []) {
+    for (const seg of ayah.segments ?? []) {
+      for (const w of seg.words ?? []) {
+        if (Number.isFinite(w.start) && Number.isFinite(w.end) && w.end > w.start) {
+          intervals.push({ start: w.start, end: w.end });
+        }
+      }
+    }
+  }
+  if (intervals.length === 0) return null;
+
+  const buckets = Math.max(120, Math.min(maxBuckets, Math.round(durationSeconds * 8)));
+  const peaks = new Array<number>(buckets).fill(0.04);
+  for (const { start, end } of intervals) {
+    const from = Math.max(0, Math.floor((start / durationSeconds) * buckets));
+    const to = Math.min(buckets - 1, Math.ceil((end / durationSeconds) * buckets));
+    for (let i = from; i <= to; i++) {
+      // Gentle speech envelope per word rather than a uniform solid bar.
+      const progress = to > from ? (i - from) / (to - from) : 0.5;
+      const shape = 0.35 + 0.45 * Math.sin(Math.PI * progress);
+      if (shape > peaks[i]) peaks[i] = Number(shape.toFixed(3));
+    }
+  }
+  return peaks;
 }
 
 export function planAudioLoad(input: AudioLoadInput): AudioLoadPlan {

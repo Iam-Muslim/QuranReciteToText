@@ -1,6 +1,16 @@
-numpy
-onnxruntime
-numba
-miniaudio
-scipy
+# Runtime dependencies for the QuranReciteToText alignment engine.
+#
+# Bounds (not ==) are intentional: the launcher accepts Python 3.10-3.12
+# (see app/src-tauri/src/engine_manager.rs), and the newest wheels of
+# numpy/onnxruntime/scipy require >= 3.11. Ranges let pip pick a compatible
+# wheel per interpreter. For a byte-identical environment use
 
+numpy>=1.26,<3
+onnxruntime>=1.17,<2
+numba>=0.59,<0.66
+miniaudio>=1.60,<2
+scipy>=1.11,<2
+
+# Root CA bundle. Used by src/vad.py for the model download fallback so we
+# never have to disable TLS verification process-wide.
+certifi>=2023.7.22

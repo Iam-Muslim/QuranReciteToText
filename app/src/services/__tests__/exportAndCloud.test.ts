@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { exportCanonicalJson, exportAllCanonicalJson, cleanPhonemes, cleanWordItem } from '../exporters';
+import { exportCanonicalJson, exportAllCanonicalJson, exportPeaksJson, cleanPhonemes, cleanWordItem } from '../exporters';
 import {
   normalizeHfRepoInput,
   normalizeRawAyahsToStudio,
@@ -66,13 +66,16 @@ describe('Canonical JSON Exporter & Cloud Helpers', () => {
     const parsed = JSON.parse(jsonStr);
 
     expect(parsed.surah).toBe(1);
-    // Verified: names/status are stripped, but duration + peaks travel with the
-    // timings so a re-import can stream audio instead of decoding it first.
+    // Verified: names/status/peaks are stripped from timing JSON; duration stays
+    // as scalar timing metadata while peaks move to sidecar `peaks/NNN.json`.
     expect(parsed.surah_name_arabic).toBeUndefined();
     expect(parsed.surah_name_english).toBeUndefined();
     expect(parsed.status).toBeUndefined();
     expect(parsed.duration).toBe(35.5);
-    expect(parsed.peaks).toEqual([0.12, 0.45, 0.78, 0.23]);
+    expect(parsed.peaks).toBeUndefined();
+
+    const peaksSidecar = JSON.parse(exportPeaksJson(dummySurah)!);
+    expect(peaksSidecar).toEqual({ duration: 35.5, peaks: [0.12, 0.45, 0.78, 0.23] });
 
     expect(parsed.intro?.text).toBe('أعوذ بالله من الشيطان الرجيم');
     expect(parsed.ayahs).toHaveLength(1);
@@ -93,8 +96,23 @@ describe('Canonical JSON Exporter & Cloud Helpers', () => {
     expect(parsed.surahs[0].surah).toBe(1);
     expect(parsed.surahs[0].surah_name_arabic).toBeUndefined();
     expect(parsed.surahs[0].duration).toBe(35.5);
-    expect(parsed.surahs[0].peaks).toEqual([0.12, 0.45, 0.78, 0.23]);
+    expect(parsed.surahs[0].peaks).toBeUndefined();
     expect(parsed.surahs[0].ayahs[0].words).toHaveLength(4);
+  });
+
+  it('ignores peaks/NNN.json sidecar files when discovering projects from repo paths', () => {
+    const discovered = buildCloudProjectsFromFilePaths(
+      [
+        'reciters/Alafasy/json/001.json',
+        'reciters/Alafasy/peaks/001.json',
+        'reciters/Alafasy/audio/001.mp3',
+      ],
+      'owner/repo',
+    );
+    expect(discovered).toHaveLength(1);
+    expect(discovered[0].folder).toBe('reciters/Alafasy');
+    expect(discovered[0].available_surahs).toEqual([1]);
+    expect(discovered[0].audio_format).toBe('mp3');
   });
 
   it('strips peak_frame and peak_timestamp from phonemes and round-trips correctly', () => {
@@ -244,7 +262,7 @@ describe('Canonical JSON Exporter & Cloud Helpers', () => {
     const s = surahs[0];
     expect(s.surah_number).toBe(1);
     expect(s.audio_duration_seconds).toBe(35.5);
-    expect(s.peaks).toEqual([0.12, 0.45, 0.78, 0.23]);
+    expect(s.peaks).toBeUndefined();
     expect(s.surah_name_arabic).toBe('الفاتحة');
     expect(s.surah_name_english).toBe('Al-Fatihah');
     expect(s.ayahs).toHaveLength(1);

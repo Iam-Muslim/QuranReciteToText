@@ -173,7 +173,17 @@ defineEmits<{
 }>();
 
 /* ---- Light/dark theme toggle ---- */
-const theme = ref<string>(localStorage.getItem('quran_theme') ?? 'dark');
+/** Storage can throw (Safari private mode, blocked cookies); a theme must never break rendering. */
+function readStoredTheme(): string {
+  try {
+    return localStorage.getItem('quran_theme') ?? 'dark';
+  } catch (error) {
+    console.warn('Could not read theme:', error);
+    return 'dark';
+  }
+}
+
+const theme = ref<string>(readStoredTheme());
 
 function applyTheme() {
   document.documentElement.dataset.theme = theme.value;

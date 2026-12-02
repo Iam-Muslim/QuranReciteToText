@@ -2,67 +2,156 @@ use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::path::{Path, PathBuf};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use crate::process_utils::configure_command_no_window;
 
-fn resolve_media_tool(tool_name: &str, fallback_paths: &[&str]) -> Option<String> {
-    let mut cmd = Command::new(tool_name);
+fn verify_media_binary(candidate: &str) -> bool {
+    let mut cmd = Command::new(candidate);
     cmd.arg("-version");
     configure_command_no_window(&mut cmd);
-    if let Ok(output) = cmd.output() {
-        if output.status.success() {
-            return Some(tool_name.to_string());
-        }
-    }
-    for candidate in fallback_paths {
-        if Path::new(candidate).exists() {
-            return Some((*candidate).to_string());
-        }
-    }
-    None
+    matches!(cmd.output(), Ok(output) if output.status.success())
 }
 
-/// Resolves ffmpeg executable path from PATH or common bundled locations.
-pub fn resolve_ffmpeg() -> Option<String> {
-    resolve_media_tool(
-        "ffmpeg",
+fn collect_media_tool_candidates(
+    resource_dir: Option<&Path>,
+    exe_dir: Option<&Path>,
+    tool_name: &str,
+    exe_name: &str,
+    fallback_paths: &[&str],
+) -> Vec<String> {
+    let mut candidates = Vec::new();
+    let mut push_unique = |value: String| {
+        if !value.is_empty() && !candidates.contains(&value) {
+            candidates.push(value);
+        }
+    };
+
+    // Prefer binaries bundled alongside the app so Linux/Windows installs work
+    // even when FFmpeg is not installed globally on PATH.
+    if let Some(res_dir) = resource_dir {
+        for rel in [PathBuf::from("binaries").join(exe_name), PathBuf::from(exe_name)] {
+            let candidate = res_dir.join(rel);
+            if candidate.is_file() {
+                push_unique(candidate.to_string_lossy().to_string());
+            }
+        }
+    }
+
+    if let Some(dir) = exe_dir {
+        for rel in [
+            PathBuf::from("binaries").join(exe_name),
+            PathBuf::from("resources").join("binaries").join(exe_name),
+            PathBuf::from(exe_name),
+        ] {
+            let candidate = dir.join(rel);
+            if candidate.is_file() {
+                push_unique(candidate.to_string_lossy().to_string());
+            }
+        }
+    }
+
+    for candidate in fallback_paths {
+        if Path::new(candidate).is_file() {
+            push_unique((*candidate).to_string());
+        }
+    }
+
+    push_unique(tool_name.to_string());
+    candidates
+}
+
+fn resolve_media_tool(
+    app_handle: Option<&AppHandle>,
+    tool_name: &str,
+    exe_name: &str,
+    fallback_paths: &[&str],
+) -> Option<String> {
+    let resource_dir = app_handle.and_then(|handle| handle.path().resource_dir().ok());
+    let exe_path = std::env::current_exe().ok();
+    let exe_dir = exe_path.as_deref().and_then(|p| p.parent());
+
+    let candidates = collect_media_tool_candidates(
+        resource_dir.as_deref(),
+        exe_dir,
+        tool_name,
+        exe_name,
+        fallback_paths,
+    );
+
+    candidates.into_iter().find(|c| verify_media_binary(c))
+}
+
+/// Resolves ffmpeg executable path from bundled resources, known locations, or PATH.
+pub fn resolve_ffmpeg(app_handle: Option<&AppHandle>) -> Option<String> {
+    #[cfg(target_os = "windows")]
+    let (exe_name, fallbacks): (&str, &[&str]) = (
+        "ffmpeg.exe",
         &[
             "C:\\ffmpeg\\ffmpeg.exe",
             "binaries/ffmpeg.exe",
             "resources/binaries/ffmpeg.exe",
         ],
-    )
+    );
+    #[cfg(not(target_os = "windows"))]
+    let (exe_name, fallbacks): (&str, &[&str]) = (
+        "ffmpeg",
+        &[
+            "binaries/ffmpeg",
+            "resources/binaries/ffmpeg",
+            "/usr/local/bin/ffmpeg",
+            "/usr/bin/ffmpeg",
+            "/opt/homebrew/bin/ffmpeg",
+        ],
+    );
+    resolve_media_tool(app_handle, "ffmpeg", exe_name, fallbacks)
 }
 
-/// Resolves ffprobe executable path from PATH or common bundled locations.
-pub fn resolve_ffprobe() -> Option<String> {
-    resolve_media_tool(
-        "ffprobe",
+/// Resolves ffprobe executable path from bundled resources, known locations, or PATH.
+pub fn resolve_ffprobe(app_handle: Option<&AppHandle>) -> Option<String> {
+    #[cfg(target_os = "windows")]
+    let (exe_name, fallbacks): (&str, &[&str]) = (
+        "ffprobe.exe",
         &[
             "C:\\ffmpeg\\ffprobe.exe",
             "binaries/ffprobe.exe",
             "resources/binaries/ffprobe.exe",
         ],
-    )
+    );
+    #[cfg(not(target_os = "windows"))]
+    let (exe_name, fallbacks): (&str, &[&str]) = (
+        "ffprobe",
+        &[
+            "binaries/ffprobe",
+            "resources/binaries/ffprobe",
+            "/usr/local/bin/ffprobe",
+            "/usr/bin/ffprobe",
+            "/opt/homebrew/bin/ffprobe",
+        ],
+    );
+    resolve_media_tool(app_handle, "ffprobe", exe_name, fallbacks)
 }
 
 /// Measures container PTS stretch vs decoded packet content duration (ms).
 /// Essential for eliminating timing drift on long MP3/M4A Quran recitations.
 /// Runs off the main thread so the UI stays responsive while ffprobe scans.
 #[tauri::command]
-pub async fn audio_timestamp_stretch_ms(file_path: String) -> Result<i64, String> {
-    tauri::async_runtime::spawn_blocking(move || audio_timestamp_stretch_ms_impl(file_path))
+pub async fn audio_timestamp_stretch_ms(
+    app_handle: AppHandle,
+    file_path: String,
+) -> Result<i64, String> {
+    tauri::async_runtime::spawn_blocking(move || audio_timestamp_stretch_ms_impl(&app_handle, file_path))
         .await
         .map_err(|e| format!("Timestamp stretch task failed: {}", e))?
 }
 
-fn audio_timestamp_stretch_ms_impl(file_path: String) -> Result<i64, String> {
+fn audio_timestamp_stretch_ms_impl(app_handle: &AppHandle, file_path: String) -> Result<i64, String> {
     let path = Path::new(&file_path);
     if !path.exists() {
         return Err(format!("File not found: {}", file_path));
     }
 
-    let ffprobe_path = resolve_ffprobe().ok_or_else(|| "ffprobe binary not found".to_string())?;
+    let ffprobe_path = resolve_ffprobe(Some(app_handle))
+        .ok_or_else(|| "ffprobe binary not found".to_string())?;
 
     let mut stream_cmd = Command::new(&ffprobe_path);
     stream_cmd.args([
@@ -129,9 +218,9 @@ fn audio_timestamp_stretch_ms_impl(file_path: String) -> Result<i64, String> {
     Ok((stretch_s * 1000.0).round() as i64)
 }
 
-fn probe_audio_for_retime(file_path_str: &str) -> (String, String, u32, u32, u32, u32) {
+fn probe_audio_for_retime(app_handle: &AppHandle, file_path_str: &str) -> (String, String, u32, u32, u32, u32) {
     let empty = (String::new(), String::new(), 0u32, 0u32, 0u32, 0u32);
-    let ffprobe_path = match resolve_ffprobe() {
+    let ffprobe_path = match resolve_ffprobe(Some(app_handle)) {
         Some(p) => p,
         None => return empty,
     };
@@ -223,7 +312,8 @@ fn normalize_audio_timestamps_impl(app_handle: &AppHandle, file_path: String) ->
         return Err(format!("File not found: {}", file_path));
     }
 
-    let ffmpeg_path = resolve_ffmpeg().ok_or_else(|| "ffmpeg binary not found".to_string())?;
+    let ffmpeg_path = resolve_ffmpeg(Some(app_handle))
+        .ok_or_else(|| "ffmpeg binary not found".to_string())?;
     let extension = path
         .extension()
         .and_then(|ext| ext.to_str())
@@ -249,7 +339,7 @@ fn normalize_audio_timestamps_impl(app_handle: &AppHandle, file_path: String) ->
     );
 
     let (codec_name, profile, sample_rate, tb_num, tb_den, source_bitrate) =
-        probe_audio_for_retime(&file_path);
+        probe_audio_for_retime(app_handle, &file_path);
     if codec_name.is_empty() {
         return Ok(());
     }
@@ -370,7 +460,7 @@ fn normalize_audio_timestamps_impl(app_handle: &AppHandle, file_path: String) ->
 
     emit_prep(0.0, "Normalizing audio timestamps…");
 
-    let ffprobe_path = resolve_ffprobe().unwrap_or_else(|| "ffprobe".to_string());
+    let ffprobe_path = resolve_ffprobe(Some(app_handle)).unwrap_or_else(|| "ffprobe".to_string());
     let total_us = probe_stream_duration_seconds(&ffprobe_path, &file_path) * 1_000_000.0;
     let mut last_reported: i32 = -1;
 
@@ -426,13 +516,21 @@ fn normalize_audio_timestamps_impl(app_handle: &AppHandle, file_path: String) ->
 /// Extracts a simplified waveform peak array (100 peaks/sec normalized 0.0-1.0)
 /// downsampled to 4kHz using FFmpeg (identical to QuranCaption commands::waveform).
 #[tauri::command]
-pub async fn get_audio_waveform(file_path: String) -> Result<Vec<f32>, String> {
+pub async fn get_audio_waveform(app_handle: AppHandle, file_path: String) -> Result<Vec<f32>, String> {
+    // ffmpeg.decode + exit wait is blocking: keep it off the async runtime.
+    tauri::async_runtime::spawn_blocking(move || get_audio_waveform_impl(&app_handle, file_path))
+        .await
+        .map_err(|e| format!("Audio waveform task failed: {}", e))?
+}
+
+fn get_audio_waveform_impl(app_handle: &AppHandle, file_path: String) -> Result<Vec<f32>, String> {
     let path = Path::new(&file_path);
     if !path.exists() {
         return Err(format!("Audio file not found: {}", file_path));
     }
 
-    let ffmpeg_bin = resolve_ffmpeg().ok_or_else(|| "FFmpeg binary not found on system".to_string())?;
+    let ffmpeg_bin = resolve_ffmpeg(Some(app_handle))
+        .ok_or_else(|| "FFmpeg binary not found on system".to_string())?;
 
     let mut cmd = Command::new(&ffmpeg_bin);
     cmd.args([
@@ -486,13 +584,14 @@ pub async fn get_audio_waveform(file_path: String) -> Result<Vec<f32>, String> {
 
 /// Returns exact audio duration in milliseconds via ffprobe (matches QuranCaption commands::media::get_duration).
 #[tauri::command]
-pub fn get_duration(file_path: &str) -> Result<i64, String> {
+pub fn get_duration(app_handle: AppHandle, file_path: &str) -> Result<i64, String> {
     let path = Path::new(file_path);
     if !path.exists() {
         return Ok(-1);
     }
 
-    let ffprobe_path = resolve_ffprobe().ok_or_else(|| "ffprobe binary not found".to_string())?;
+    let ffprobe_path = resolve_ffprobe(Some(&app_handle))
+        .ok_or_else(|| "ffprobe binary not found".to_string())?;
 
     let mut cmd = Command::new(&ffprobe_path);
     cmd.args([
@@ -522,6 +621,45 @@ pub fn get_duration(file_path: &str) -> Result<i64, String> {
             }
         }
         Err(e) => Err(format!("Unable to execute ffprobe: {}", e)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::collect_media_tool_candidates;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn collect_media_tool_candidates_prefers_bundled_resource_binary() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let temp_root = std::env::temp_dir().join(format!("waveform_test_{}", nanos));
+        let res_bin = temp_root.join("resources").join("binaries");
+        let exe_bin = temp_root.join("exe").join("binaries");
+        fs::create_dir_all(&res_bin).unwrap();
+        fs::create_dir_all(&exe_bin).unwrap();
+
+        let bundled = res_bin.join("ffmpeg");
+        let adjacent = exe_bin.join("ffmpeg");
+        fs::write(&bundled, b"").unwrap();
+        fs::write(&adjacent, b"").unwrap();
+
+        let candidates = collect_media_tool_candidates(
+            Some(&temp_root.join("resources")),
+            Some(&temp_root.join("exe")),
+            "ffmpeg",
+            "ffmpeg",
+            &[],
+        );
+
+        assert_eq!(candidates.first().map(String::as_str), Some(bundled.to_string_lossy().as_ref()));
+        assert!(candidates.contains(&adjacent.to_string_lossy().to_string()));
+        assert_eq!(candidates.last().map(String::as_str), Some("ffmpeg"));
+
+        let _ = fs::remove_dir_all(&temp_root);
     }
 }
 

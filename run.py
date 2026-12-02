@@ -31,10 +31,15 @@ def _bootstrap_environment() -> None:
                     except Exception:
                         pass
 
+    # Point Python's default TLS trust store at certifi's CA bundle. A fresh
+    # Windows Python often has an empty system store, and the previous fix was
+    # to disable TLS verification process-wide -- which would also cover every
+    # connection the engine or its dependencies ever open. Installing certifi as
+    # the default trust store keeps verification on everywhere.
     try:
         import ssl
-        if hasattr(ssl, "_create_unverified_context"):
-            ssl._create_default_https_context = ssl._create_unverified_context
+        import certifi
+        ssl._create_default_https_context = lambda: ssl.create_default_context(cafile=certifi.where())
     except Exception:
         pass
 

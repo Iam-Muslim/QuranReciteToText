@@ -215,4 +215,40 @@ describe('syncProjectFromHf (pull)', () => {
     expect(local.surahs[0].ayahs[0].segments[0].words[0].word).toBe('remote');
     expect(local.settings.cloud_commit_oid).toBe(NEW_HEAD);
   });
+
+  it('fast-forwards commit oid without prompting when only another project moved HEAD', async () => {
+    const local = project([surah(1, 'local-unsynced-edit')]);
+    const origHash = gitBlobOid(exportCanonicalJson(surah(1, 'original'), true));
+    local.settings.cloud_synced_files = { 'json/001.json': origHash };
+    local.settings.cloud_remote_oids = { 'json/001.json': origHash };
+    setRemote([
+      { type: 'file', path: 'reciters/Ahmed/json/001.json', size: 10, oid: origHash },
+    ]);
+    const fetchMock = stubJsonFetch({});
+
+    const result = await syncProjectFromHf(local);
+
+    expect(result).toEqual({ success: true, upToDate: true, commitOid: NEW_HEAD });
+    expect(result.needsDecision).toBeFalsy();
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(local.settings.cloud_commit_oid).toBe(NEW_HEAD);
+    expect(local.surahs[0].ayahs[0].segments[0].words[0].word).toBe('local-unsynced-edit');
+  });
+
+  it('treats locally deleting a previously synced surah as a local edit before pulling', async () => {
+    const local = project([surah(1, 'original')]);
+    const hash1 = gitBlobOid(exportCanonicalJson(surah(1, 'original'), true));
+    const hash2 = gitBlobOid(exportCanonicalJson(surah(2, 'original'), true));
+    local.settings.cloud_synced_files = { 'json/001.json': hash1, 'json/002.json': hash2 };
+    local.settings.cloud_remote_oids = { 'json/001.json': hash1, 'json/002.json': hash2 };
+    setRemote([
+      { type: 'file', path: 'reciters/Ahmed/json/001.json', size: 10, oid: hash1 },
+      { type: 'file', path: 'reciters/Ahmed/json/002.json', size: 10, oid: 'remote_updated_2' },
+    ]);
+
+    const result = await syncProjectFromHf(local);
+
+    expect(result.needsDecision).toBe(true);
+    expect(result.localChanges).toBe(true);
+  });
 });

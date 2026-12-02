@@ -36,12 +36,13 @@
         v-for="tab in tabs"
         :key="tab.key"
         class="tab"
-        :class="{ active: activeFilter === tab.key }"
+        :class="{ active: activeFilter === tab.key, 'has-critical': tab.key === 'missing' && tab.count > 0 }"
         role="tab"
         :aria-selected="activeFilter === tab.key"
         @click="activeFilter = tab.key"
       >
-        {{ tab.label }}<span v-if="tab.count" class="tab-count">{{ tab.count }}</span>
+        <span>{{ tab.label }}</span>
+        <span v-if="tab.count" class="tab-count" :class="{ critical: tab.key === 'missing' }">{{ tab.count }}</span>
       </button>
     </div>
 
@@ -53,7 +54,8 @@
         :class="{
           selected: projectStore.activeWordLocation.value === issue.location,
           done: issue.resolved,
-          critical: !issue.resolved && issue.severity === 'critical',
+          critical: !issue.resolved && isCriticalIssue(issue),
+          normal: !issue.resolved && !isCriticalIssue(issue),
         }"
         role="button"
         tabindex="0"
@@ -61,24 +63,39 @@
         @keydown.enter.prevent="jumpToIssue(issue)"
         @keydown.space.prevent="jumpToIssue(issue)"
       >
-        <span class="mark" :class="markClass(issue)" aria-hidden="true"></span>
-        <span class="word" dir="rtl" lang="ar">{{ toDisplayArabic(issue.word) }}</span>
-        <span class="reason" :title="issue.message">{{ reasonLabel(issue.type) }}</span>
-        <span class="meta" dir="ltr">{{ issue.ayah_number }} · {{ issue.timestamp.toFixed(1) }}s</span>
-        <button
-          class="check"
-          :class="{ checked: issue.resolved }"
-          @click.stop="toggleVerify(issue)"
-          :aria-label="issue.resolved ? 'Mark unverified' : 'Mark verified'"
-          :title="issue.resolved ? 'Mark unverified (V)' : 'Mark verified (V)'"
-        >
-          <Check :size="13" />
-        </button>
+        <div class="row-top">
+          <span class="mark" :class="markClass(issue)" aria-hidden="true"></span>
+          <span v-if="issue.type === 'missing_word'" class="word word-missing" dir="ltr">
+            Missing word in Ayah {{ issue.ayah_number }}
+          </span>
+          <span v-else class="word" dir="rtl" lang="ar">{{ toDisplayArabic(issue.word) }}</span>
+          <button
+            class="check"
+            :class="{ checked: issue.resolved }"
+            @click.stop="toggleVerify(issue)"
+            :aria-label="issue.resolved ? 'Mark unverified' : 'Mark verified'"
+            :title="issue.resolved ? 'Mark unverified (V)' : 'Mark verified (V)'"
+          >
+            <Check :size="13" />
+          </button>
+        </div>
+
+        <div class="row-bottom">
+          <span
+            class="reason"
+            :class="{ critical: isCriticalIssue(issue), done: issue.resolved }"
+            :title="issue.message"
+          >
+            {{ reasonLabel(issue.type) }}
+          </span>
+          <span class="meta" dir="ltr">Ayah {{ issue.ayah_number }} · {{ issue.timestamp.toFixed(1) }}s</span>
+          <span class="detail" :title="issue.message">{{ issue.message }}</span>
+        </div>
       </div>
 
       <div v-if="visibleIssues.length === 0" class="empty">
         <CheckCircle2 :size="26" />
-        <span>{{ activeFilter === 'pending' && totalCount > 0 ? 'All clear' : 'Nothing here' }}</span>
+        <span>{{ emptyLabel }}</span>
       </div>
     </div>
   </aside>
@@ -91,12 +108,13 @@ import { toDisplayArabic } from '../services/arabicText';
 import type { ConfidenceIssue } from '../types/aligner';
 import { ChevronRight, Check, CheckCircle2, X } from 'lucide-vue-next';
 
-type FilterKey = 'pending' | 'all' | 'done';
+type FilterKey = 'pending' | 'missing' | 'done' | 'all';
 const activeFilter = ref<FilterKey>('pending');
 
 const allIssues = computed(() => projectStore.issues.value);
 const totalCount = computed(() => allIssues.value.length);
 const pendingCount = computed(() => allIssues.value.filter((issue) => !issue.resolved).length);
+const missingCount = computed(() => allIssues.value.filter((issue) => !issue.resolved && issue.type === 'missing_word').length);
 const resolvedCount = computed(() => allIssues.value.filter((issue) => issue.resolved).length);
 
 const cleanPercent = computed(() => {
@@ -108,14 +126,17 @@ const cleanPercent = computed(() => {
 
 const tabs = computed(() => [
   { key: 'pending' as const, label: 'Pending', count: pendingCount.value },
-  { key: 'all' as const, label: 'All', count: totalCount.value },
+  { key: 'missing' as const, label: 'Missing', count: missingCount.value },
   { key: 'done' as const, label: 'Done', count: resolvedCount.value },
+  { key: 'all' as const, label: 'All', count: totalCount.value },
 ]);
 
 const visibleIssues = computed(() => {
   switch (activeFilter.value) {
     case 'pending':
       return allIssues.value.filter((issue) => !issue.resolved);
+    case 'missing':
+      return allIssues.value.filter((issue) => !issue.resolved && issue.type === 'missing_word');
     case 'done':
       return allIssues.value.filter((issue) => issue.resolved);
     default:
@@ -123,18 +144,28 @@ const visibleIssues = computed(() => {
   }
 });
 
+const emptyLabel = computed(() => {
+  if (activeFilter.value === 'missing') return 'No missing words';
+  if (activeFilter.value === 'pending' && totalCount.value > 0) return 'All clear';
+  return 'Nothing here';
+});
+
+function isCriticalIssue(issue: ConfidenceIssue): boolean {
+  return issue.type === 'missing_word' || issue.severity === 'critical';
+}
+
 function markClass(issue: ConfidenceIssue): string {
   if (issue.resolved) return 'done';
-  return issue.severity === 'critical' ? 'critical' : 'warning';
+  return isCriticalIssue(issue) ? 'critical' : 'normal';
 }
 
 function reasonLabel(type: ConfidenceIssue['type']): string {
   switch (type) {
-    case 'missing_word': return 'missing';
-    case 'word_too_long': return 'too long';
-    case 'phoneme_mismatch': return 'phoneme mismatch';
-    case 'phoneme_gap': return 'gap';
-    case 'extra_segment': return 'extra';
+    case 'missing_word': return 'Missing Word';
+    case 'word_too_long': return 'Long Phoneme';
+    case 'phoneme_mismatch': return 'Phoneme Mismatch';
+    case 'phoneme_gap': return 'Silence Gap';
+    case 'extra_segment': return 'Extra Segment';
     default: return type;
   }
 }
@@ -150,7 +181,7 @@ function toggleVerify(issue: ConfidenceIssue) {
 
 <style scoped>
 .issues-drawer {
-  width: var(--drawer-width, 320px);
+  width: var(--drawer-width, 352px);
   height: 100%;
   display: flex;
   flex-direction: column;
@@ -316,8 +347,17 @@ function toggleVerify(issue: ConfidenceIssue) {
   color: var(--text-muted);
 }
 
+.tab.has-critical .tab-count.critical {
+  color: var(--ruby-primary);
+  font-weight: 700;
+}
+
 .tab.active .tab-count {
   color: var(--accent-hover);
+}
+
+.tab.active.has-critical .tab-count.critical {
+  color: var(--ruby-primary);
 }
 
 .rows {
@@ -327,21 +367,21 @@ function toggleVerify(issue: ConfidenceIssue) {
   padding: 8px 10px 14px;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 6px;
 }
 
 .row {
   display: flex;
-  align-items: center;
-  gap: 8px;
-  min-height: 46px;
-  padding: 6px 8px;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px 9px;
   border-radius: var(--radius-md);
   background: var(--bg-surface-elevated);
-  border-inline-start: 2px solid transparent;
+  border: 1px solid var(--border-subtle);
+  border-inline-start: 3px solid transparent;
   cursor: pointer;
   outline: none;
-  transition: background var(--dur-fast) var(--ease-out);
+  transition: background var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out);
 }
 
 .row:hover,
@@ -355,33 +395,60 @@ function toggleVerify(issue: ConfidenceIssue) {
 
 .row.selected {
   background: var(--accent-subtle);
+  border-color: var(--accent-primary);
 }
 
 .row.critical {
   border-inline-start-color: var(--ruby-primary);
+  background: rgba(239, 68, 68, 0.07);
+}
+
+.row.critical:hover {
+  background: rgba(239, 68, 68, 0.12);
+}
+
+.row.normal {
+  border-inline-start-color: var(--border-medium);
 }
 
 .row.done {
   background: transparent;
+  opacity: 0.72;
 }
 
 .row.done .word {
   color: var(--text-muted);
 }
 
+.row-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.row-bottom {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding-inline-start: 14px;
+}
+
 .mark {
-  width: 6px;
-  height: 6px;
+  width: 7px;
+  height: 7px;
   border-radius: 50%;
   flex-shrink: 0;
 }
 
 .mark.critical {
   background: var(--ruby-primary);
+  box-shadow: 0 0 6px rgba(239, 68, 68, 0.55);
 }
 
-.mark.warning {
-  background: var(--amber-primary);
+.mark.normal {
+  background: var(--text-muted);
 }
 
 .mark.done {
@@ -392,12 +459,21 @@ function toggleVerify(issue: ConfidenceIssue) {
   flex: 1;
   min-width: 0;
   font-family: var(--font-quran);
-  font-size: 1.15rem;
-  line-height: 1.3;
+  font-size: 1.2rem;
+  line-height: 1.9;
+  padding-block: 2px 4px;
   color: var(--text-main);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  overflow: visible;
+  white-space: normal;
+  word-break: break-word;
+}
+
+.word-missing {
+  font-family: inherit;
+  font-size: 0.82rem;
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--ruby-primary);
 }
 
 .meta {
@@ -410,16 +486,32 @@ function toggleVerify(issue: ConfidenceIssue) {
 }
 
 .reason {
-  font-size: 0.62rem;
+  font-size: 0.64rem;
   font-weight: 600;
   color: var(--text-secondary);
   background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-pill);
-  padding: 1px 6px;
+  padding: 2px 7px;
   white-space: nowrap;
   flex-shrink: 0;
   cursor: help;
+}
+
+.reason.critical:not(.done) {
+  color: var(--ruby-primary);
+  background: rgba(239, 68, 68, 0.14);
+  border-color: rgba(239, 68, 68, 0.38);
+}
+
+.detail {
+  flex: 1;
+  min-width: 0;
+  font-size: 0.66rem;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .check {

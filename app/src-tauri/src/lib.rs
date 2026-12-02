@@ -1,6 +1,7 @@
 mod process_utils;
 mod engine_manager;
 mod waveform;
+mod audio_proxy;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -382,9 +383,12 @@ fn reveal_in_explorer(app_handle: AppHandle, request: RevealRequest) -> Result<(
     #[cfg(target_os = "linux")]
     {
         use std::process::Command;
-        let _ = Command::new("xdg-open")
-            .arg(path.parent().unwrap_or(&path))
-            .spawn();
+        let target = if path.is_file() {
+            path.parent().unwrap_or(&path)
+        } else {
+            &path
+        };
+        let _ = Command::new("xdg-open").arg(target).spawn();
     }
     Ok(())
 }
@@ -482,6 +486,15 @@ pub fn run() {
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
+            let cache_dir = app
+                .path()
+                .app_data_dir()
+                .map(|d| d.join("audio_cache"))
+                .map_err(|e| format!("Failed to resolve app data dir: {}", e))?;
+            let proxy_state = audio_proxy::AudioProxyState::start(cache_dir)
+                .map_err(|e| format!("Failed to start local audio proxy: {}", e))?;
+            app.manage(proxy_state);
+
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 if let Err(err) = engine_manager::start_engine(handle, false).await {
@@ -508,6 +521,7 @@ pub fn run() {
             duplicate_project,
             // Audio
             scan_audio_dir,
+            audio_proxy::resolve_remote_audio_proxy_url,
             waveform::get_audio_waveform,
             waveform::get_duration,
             waveform::audio_timestamp_stretch_ms,

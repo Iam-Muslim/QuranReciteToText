@@ -26,6 +26,7 @@ interface RepoFile {
   path: string;
   size: number;
   oid?: string;
+  lfs?: { oid: string; size: number; pointerSize: number };
 }
 
 const HEAD = 'head_commit_1';
@@ -34,6 +35,10 @@ const NEXT = 'commit_2';
 function gitBlobOid(content: string): string {
   const bytes = Buffer.from(content, 'utf8');
   return createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
+}
+
+function sha256(content: string): string {
+  return createHash('sha256').update(Buffer.from(content, 'utf8')).digest('hex');
 }
 
 function surah(number: number): SurahItem {
@@ -125,6 +130,7 @@ beforeEach(() => {
   installStorage();
   setHfToken('hf_test_token');
   vi.spyOn(projectStore, 'scheduleAutosave').mockImplementation(() => {});
+  vi.spyOn(projectStore, 'saveActiveProject').mockResolvedValue(true);
   commitIter.mockReset().mockImplementation(async function* () {
     return { commit: { oid: NEXT, url: '' }, hookOutput: '' };
   });
@@ -446,5 +452,237 @@ describe('uploadProjectToHfDataset git-style diff', () => {
     expect(result.conflict).toBe(true);
     expect(result.error).toMatch(/newer version/i);
     expect(commitIter).not.toHaveBeenCalled();
+  });
+
+  it('does not trigger a false newer-version alarm after publishing a new project stored via LFS', async () => {
+    const local = project([1]);
+    local.id = 'brand-new-id';
+    local.settings.cloud_origin = false;
+    delete local.settings.cloud_folder;
+    delete local.settings.cloud_project_id;
+    delete local.settings.cloud_commit_oid;
+
+    const json1 = exportCanonicalJson(local.surahs[0], true);
+    const lfsDigest1 = sha256(json1);
+    const lfsPointerOid1 = 'lfs_pointer_git_oid_v1';
+
+    stubFetch(null);
+    let committed = false;
+    listFiles.mockReset().mockImplementation(() => (async function* () {
+      if (!committed) {
+        const error = new Error('Api error with status 404');
+        (error as Error & { statusCode?: number }).statusCode = 404;
+        throw error;
+      }
+      yield {
+        type: 'file',
+        path: 'reciters/Ahmed/json/001.json',
+        size: json1.length,
+        oid: lfsPointerOid1,
+        lfs: { oid: lfsDigest1, size: json1.length, pointerSize: 130 },
+      };
+    })());
+    commitIter.mockReset().mockImplementation(async function* () {
+      committed = true;
+      return { commit: { oid: NEXT, url: '' }, hookOutput: '' };
+    });
+
+    const first = await uploadProjectToHfDataset(local, {
+      repo: 'owner/dataset',
+      token: 'hf_test_token',
+      projectId: 'brand-new-id',
+      uploadAudio: false,
+    });
+
+    expect(first.success).toBe(true);
+    expect(projectStore.saveActiveProject).toHaveBeenCalled();
+    expect(local.settings.cloud_remote_oids?.['json/001.json']).toBe(lfsPointerOid1);
+
+    // Next sync: repo HEAD moved due to another project, and local surah 1 is edited.
+    const manifestAfter = [{
+      id: 'Ahmed',
+      project_id: 'brand-new-id',
+      project_name: 'Ahmed',
+      reciter: 'Ahmed',
+      riwayah: 'Hafs',
+      folder: 'reciters/Ahmed',
+      audio_format: '',
+      available_surahs: [1],
+      total_surahs: 1,
+      description: 'Aligned with Quran Recite Studio.',
+      updated_at: '2024-01-01T00:00:00.000Z',
+    }];
+    stubFetch(JSON.stringify(manifestAfter, null, 2));
+    listCommits.mockReset().mockImplementation(() => (async function* () {
+      yield { oid: NEXT, title: 'sync', message: '', authors: [], date: new Date() };
+    })());
+
+    // Without local edits: 0 files uploaded, no conflict.
+    const noChange = await uploadProjectToHfDataset(local, {
+      repo: 'owner/dataset',
+      token: 'hf_test_token',
+      projectId: 'brand-new-id',
+      uploadAudio: false,
+    });
+    expect(noChange.success).toBe(true);
+    expect(noChange.conflict).toBeFalsy();
+    expect(noChange.upToDate).toBe(true);
+
+    // With local edit: pushes cleanly with no false "newer version" block.
+    local.surahs[0].ayahs[0].segments[0].words[0].word = 'الْحَمْدُ';
+    const second = await uploadProjectToHfDataset(local, {
+      repo: 'owner/dataset',
+      token: 'hf_test_token',
+      projectId: 'brand-new-id',
+      uploadAudio: false,
+    });
+    expect(second.success).toBe(true);
+    expect(second.conflict).toBeFalsy();
+    expect(second.uploadedFiles).toContain('reciters/Ahmed/json/001.json');
+  });
+
+  it('does not treat a remote entry missing oid as deleted or newer when locally edited', async () => {
+    const local = project([1]);
+    const originalHash = gitBlobOid(exportCanonicalJson(local.surahs[0], true));
+    local.settings.cloud_remote_oids = { 'json/001.json': originalHash };
+    local.settings.cloud_synced_files = { 'json/001.json': originalHash };
+    local.surahs[0].ayahs[0].segments[0].words[0].word = 'edited';
+
+    const manifest = [{
+      id: 'Ahmed',
+      project_id: 'p1',
+      project_name: 'Ahmed',
+      reciter: 'Ahmed',
+      riwayah: 'Hafs',
+      folder: 'reciters/Ahmed',
+      audio_format: '',
+      available_surahs: [1],
+      total_surahs: 1,
+      description: 'Aligned with Quran Recite Studio.',
+      updated_at: '2024-01-01T00:00:00.000Z',
+    }];
+    stubFetch(JSON.stringify(manifest, null, 2));
+    setRemoteFiles([
+      { type: 'file', path: 'reciters/Ahmed/json/001.json', size: 10 },
+    ]);
+
+    const result = await uploadProjectToHfDataset(local, {
+      repo: 'owner/dataset',
+      token: 'hf_test_token',
+      projectId: 'p1',
+      uploadAudio: false,
+    });
+
+    expect(result.success).toBe(true);
+    expect(result.conflict).toBeFalsy();
+    expect(commitIter).toHaveBeenCalledTimes(1);
+  });
+
+  it('blocks push when Hugging Face deleted a synced surah even without local edits', async () => {
+    const local = project([1, 2]);
+    const hash1 = gitBlobOid(exportCanonicalJson(local.surahs[0], true));
+    const hash2 = gitBlobOid(exportCanonicalJson(local.surahs[1], true));
+    local.settings.cloud_remote_oids = { 'json/001.json': hash1, 'json/002.json': hash2 };
+    local.settings.cloud_synced_files = { 'json/001.json': hash1, 'json/002.json': hash2 };
+    const manifest = [{
+      id: 'Ahmed',
+      project_id: 'p1',
+      project_name: 'Ahmed',
+      reciter: 'Ahmed',
+      riwayah: 'Hafs',
+      folder: 'reciters/Ahmed',
+      audio_format: '',
+      available_surahs: [1],
+      total_surahs: 1,
+      description: 'Aligned with Quran Recite Studio.',
+      updated_at: '2024-01-01T00:00:00.000Z',
+    }];
+    stubFetch(JSON.stringify(manifest, null, 2));
+    setRemoteFiles([
+      { type: 'file', path: 'reciters/Ahmed/json/001.json', size: 10, oid: hash1 },
+    ]);
+
+    const result = await uploadProjectToHfDataset(local, {
+      repo: 'owner/dataset',
+      token: 'hf_test_token',
+      projectId: 'p1',
+      uploadAudio: false,
+    });
+
+    expect(result.success).toBe(false);
+    expect(result.conflict).toBe(true);
+    expect(commitIter).not.toHaveBeenCalled();
+  });
+
+  it('skips untouched surahs and externally formatted manifests on incremental sync', async () => {
+    const local = project([1, 2]);
+    const origHash1 = gitBlobOid(exportCanonicalJson(local.surahs[0], true));
+    const externalOid1 = 'external_non_canonical_blob_oid';
+    const hash2 = gitBlobOid(exportCanonicalJson(local.surahs[1], true));
+    local.settings.cloud_remote_oids = { 'json/001.json': externalOid1, 'json/002.json': hash2 };
+    local.settings.cloud_synced_files = { 'json/001.json': origHash1, 'json/002.json': hash2 };
+
+    // External key order in projects.json should not trigger an empty commit when nothing changed.
+    const externalManifestRaw = JSON.stringify([{
+      folder: 'reciters/Ahmed',
+      project_id: 'p1',
+      id: 'Ahmed',
+      project_name: 'Ahmed',
+      reciter: 'Ahmed',
+      riwayah: 'Hafs',
+      audio_format: '',
+      available_surahs: [1, 2],
+      total_surahs: 2,
+      description: 'Aligned with Quran Recite Studio.',
+      updated_at: '2024-01-01T00:00:00.000Z',
+    }]);
+    stubFetch(externalManifestRaw);
+    setRemoteFiles([
+      { type: 'file', path: 'reciters/Ahmed/json/001.json', size: 10, oid: externalOid1 },
+      { type: 'file', path: 'reciters/Ahmed/json/002.json', size: 10, oid: hash2 },
+    ]);
+
+    const upToDate = await uploadProjectToHfDataset(local, {
+      repo: 'owner/dataset',
+      token: 'hf_test_token',
+      projectId: 'p1',
+      uploadAudio: false,
+    });
+    expect(upToDate.success).toBe(true);
+    expect(upToDate.upToDate).toBe(true);
+    expect(commitIter).not.toHaveBeenCalled();
+
+    // Edit only surah 2: externally formatted surah 1 stays skipped!
+    local.surahs[1].ayahs[0].segments[0].words[0].word = 'الرَّحِيمِ';
+    const pushed = await uploadProjectToHfDataset(local, {
+      repo: 'owner/dataset',
+      token: 'hf_test_token',
+      projectId: 'p1',
+      uploadAudio: false,
+    });
+    expect(pushed.success).toBe(true);
+    expect(pushed.uploadedFiles).toEqual(['reciters/Ahmed/json/002.json', 'projects.json']);
+    expect(pushed.skippedFiles).toContain('reciters/Ahmed/json/001.json');
+  });
+
+  it('reuses already-published remote audio when a local audio blob URL is no longer readable', async () => {
+    const local = project([1]);
+    local.surahs[0].audio_url = 'blob:http://localhost/expired-session-url';
+    local.surahs[0].ayahs[0].segments[0].words[0].word = 'edited';
+    stubFetch(null);
+    setRemoteFiles([
+      { type: 'file', path: 'reciters/Ahmed/json/001.json', size: 10, oid: 'old' },
+      { type: 'file', path: 'reciters/Ahmed/audio/001.mp3', size: 4096 },
+    ]);
+
+    const result = await uploadProjectToHfDataset(local, {
+      repo: 'owner/dataset',
+      token: 'hf_test_token',
+      projectId: 'p1',
+      uploadAudio: true,
+    });
+
+    expect(result.success).toBe(true);
+    expect(result.uploadedFiles).toEqual(['reciters/Ahmed/json/001.json', 'projects.json']);
   });
 });

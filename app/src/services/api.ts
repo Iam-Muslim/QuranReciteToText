@@ -215,6 +215,26 @@ export function getAudioStreamUrl(filePath: string): string {
   return convertFileSrc(source);
 }
 
+/**
+ * Wraps a remote HTTP(S) audio URL in the desktop loopback Range proxy so
+ * playback streams in cached 512 KB chunks and carries HF auth tokens when set.
+ */
+export async function resolveRemoteAudioProxyUrl(url: string, token?: string): Promise<string> {
+  const trimmed = url.trim();
+  if (!trimmed || !isTauriEnvironment()) return trimmed;
+  if (!/^https?:/i.test(trimmed)) return trimmed;
+  try {
+    const invoke = await getInvoke();
+    return await invoke<string>('resolve_remote_audio_proxy_url', {
+      url: trimmed,
+      token: token?.trim() || null,
+    });
+  } catch (error) {
+    console.warn('Could not initialize local audio stream proxy, falling back to direct URL:', error);
+    return trimmed;
+  }
+}
+
 // ── System ────────────────────────────────────────────────────────────────────
 
 export async function revealInExplorer(path: string): Promise<void> {

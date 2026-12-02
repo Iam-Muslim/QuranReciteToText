@@ -48,10 +48,16 @@ def fix_windows_console() -> None:
 
 
 def fix_ssl_certificates() -> None:
-    """Bypasses missing root CA certificates on fresh Windows Python installs."""
+    """Points Python's default trust store at certifi's CA bundle.
+
+    Fresh Windows Python installs frequently have an empty system trust store,
+    which used to be worked around by disabling TLS verification entirely.
+    Using certifi keeps certificate checks enabled for pip and every other
+    outbound request in this process.
+    """
     try:
-        if hasattr(ssl, "_create_unverified_context"):
-            ssl._create_default_https_context = ssl._create_unverified_context
+        import certifi
+        ssl._create_default_https_context = lambda: ssl.create_default_context(cafile=certifi.where())
     except Exception:
         pass
 

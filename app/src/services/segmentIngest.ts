@@ -9,6 +9,7 @@ import type {
 } from '../types/aligner';
 import { QURAN_SURAHS } from '../data/quranMetadata';
 import { resolveAudioSourceUrl } from './api';
+import { numberOr, secondsOf } from './jsonGuards';
 
 /**
  * Timings ingest.
@@ -58,22 +59,6 @@ function objectAt(value: unknown, label: string): Raw {
 function arrayAt(value: unknown, label: string): unknown[] {
   if (!Array.isArray(value)) throw new Error(`${label} must be an array.`);
   return value;
-}
-
-function numberOr(value: unknown): number | undefined {
-  if (typeof value === 'number' && Number.isFinite(value)) return value;
-  if (typeof value === 'string' && value.trim() !== '') {
-    const parsed = Number(value);
-    if (Number.isFinite(parsed)) return parsed;
-  }
-  return undefined;
-}
-
-function secondsOf(raw: Raw, key: string): number | undefined {
-  const direct = numberOr(raw[key]);
-  if (direct !== undefined) return direct;
-  const millis = numberOr(raw[`${key}_ms`]);
-  return millis === undefined ? undefined : millis / 1000;
 }
 
 function textOf(value: unknown): string | undefined {

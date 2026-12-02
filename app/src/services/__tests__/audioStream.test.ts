@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  deriveTimingEnvelopePeaks,
   isRemoteAudioUrl,
   planAudioLoad,
   probeRemoteAudioDuration,
@@ -149,5 +150,29 @@ describe('probeRemoteAudioDuration', () => {
 
     await expect(pending).resolves.toBe(0);
     expect(audio().src).toBe('');
+  });
+});
+
+describe('deriveTimingEnvelopePeaks', () => {
+  it('builds speech activity envelope from word timings without fetching audio', () => {
+    const peaks = deriveTimingEnvelopePeaks({
+      ayahs: [{
+        segments: [{
+          words: [
+            { start: 1.0, end: 2.0 },
+            { start: 5.0, end: 6.5 },
+          ],
+        }],
+      }],
+    }, 10);
+
+    expect(peaks).not.toBeNull();
+    expect(peaks!.length).toBeGreaterThanOrEqual(80);
+    expect(Math.max(...peaks!)).toBeGreaterThan(0.5);
+    expect(Math.min(...peaks!)).toBeLessThan(0.1);
+  });
+
+  it('returns null when no word timings exist', () => {
+    expect(deriveTimingEnvelopePeaks({ ayahs: [] }, 10)).toBeNull();
   });
 });

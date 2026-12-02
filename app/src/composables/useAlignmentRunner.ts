@@ -10,6 +10,7 @@ import {
   normalizeAudioTimestamps,
 } from '../services/api';
 import { normalizeRiwayahKey } from '../services/RiwayahProvider';
+import { isRecord } from '../services/jsonGuards';
 import type { AlignEvent, AlignPrepEvent, AlignmentProgressEvent } from '../types/aligner';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
 
@@ -32,12 +33,6 @@ export interface ScannedAudioFile {
 export interface LogEntry {
   text: string;
   type: 'info' | 'success' | 'warn' | 'error';
-}
-
-type UnknownRecord = Record<string, unknown>;
-
-function isRecord(value: unknown): value is UnknownRecord {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function messageOf(error: unknown): string {

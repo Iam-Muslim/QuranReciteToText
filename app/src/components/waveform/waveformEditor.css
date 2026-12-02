@@ -285,6 +285,12 @@
   cursor: grab;
 }
 
+.timeline-tracks-stage {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+}
+
 #waveform-mount {
   height: 90px;
   position: relative;
@@ -292,13 +298,13 @@
   overflow: hidden;
 }
 
-/* One playhead line across the waveform, moved by the smoothed playback clock. */
+/* One continuous playhead line across waveform, ayah segments, and word boxes in viewport space. */
 .waveform-playhead {
   position: absolute;
   top: 0;
+  bottom: 0;
   left: 0;
   width: 1px;
-  height: 90px;
   background: var(--playhead-color, var(--ruby-primary));
   pointer-events: none;
   z-index: 40;
@@ -951,11 +957,15 @@ html[data-theme='light'] .word-selected {
   color: var(--accent-primary);
 }
 .bar-auditor-btn.has-issues {
-  border-color: var(--amber-border);
+  border-color: var(--border-medium);
+}
+.bar-auditor-btn.has-critical {
+  border-color: rgba(239, 68, 68, 0.45);
 }
 .bar-auditor-badge {
-  background: var(--ruby-primary);
-  color: #ffffff;
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  border: 1px solid var(--border-medium);
   font-size: 9px;
   font-weight: 700;
   min-width: 14px;
@@ -966,6 +976,17 @@ html[data-theme='light'] .word-selected {
   align-items: center;
   justify-content: center;
   line-height: 1;
+}
+.bar-auditor-badge.critical {
+  background: var(--ruby-primary);
+  color: #ffffff;
+  border-color: transparent;
+}
+.auditor-icon.text-ruby {
+  color: var(--ruby-primary);
+}
+.auditor-icon.text-normal {
+  color: var(--text-secondary);
 }
 .auditor-icon.text-amber {
   color: var(--amber-primary);

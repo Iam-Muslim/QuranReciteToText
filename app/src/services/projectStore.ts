@@ -23,6 +23,19 @@ function generateProjectId(): string {
   return `p_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
 }
 
+/**
+ * Storage access can throw (Safari private mode, blocked cookies), so every
+ * read is guarded and falls back to the default size.
+ */
+function readStoredFontSize(): number {
+  try {
+    return Number(localStorage.getItem('quran_mushaf_font_size')) || 1.95;
+  } catch (error) {
+    console.warn('Could not read mushaf font size:', error);
+    return 1.95;
+  }
+}
+
 const EMPTY_PROJECT: AlignerProject = {
   project_name: 'مشروع جديد',
   app_version: '2.0.0',
@@ -47,7 +60,6 @@ import {
 } from './api';
 import { vaultSave, vaultLoad, vaultDelete, vaultDuplicate, persistProjectAudio, safeProjectFileName, uniqueVaultFileName, vaultList } from './projectVault';
 import { auditSurah } from './auditorEngine';
-import type { ProjectAudit } from './projectAudit';
 import { AutosaveService, type SaveStatus } from './autosaveService';
 import { parseCanonicalSurahs } from './segmentIngest';
 import type { Ref } from 'vue';
@@ -93,13 +105,9 @@ class ProjectStore {
   public sidebarCollapsed = ref<boolean>(false);
   public isAuditing = ref<boolean>(true);
   public resolvedIssueIds = ref<Set<string>>(new Set());
-  /** Opt-in cross-surah scan; `issues` stays per-surah so editing never lags. */
-  public projectAudit = ref<ProjectAudit | null>(null);
 
   // Typography Sizing
-  public mushafFontSize = ref<number>(
-    typeof localStorage !== 'undefined' ? (Number(localStorage.getItem('quran_mushaf_font_size')) || 1.95) : 1.95
-  );
+  public mushafFontSize = ref<number>(readStoredFontSize());
 
   public setMushafFontSize(size: number) {
     const clamped = Math.max(1.3, Math.min(3.2, Number(size.toFixed(2))));
@@ -1453,10 +1461,10 @@ class ProjectStore {
         }
         if (!vaultData?.project) return false;
 
-        const curStatus = (vaultData.project as any).status;
+        const curStatus = vaultData.project.status;
         targetVerified = curStatus !== 'verified';
         const targetStatus: SurahStatus = targetVerified ? 'verified' : 'needs_review';
-        (vaultData.project as any).status = targetStatus;
+        vaultData.project.status = targetStatus;
         vaultData.project.updated_at = new Date().toISOString();
         await vaultSave(actualKey, vaultData.project);
       } else {
@@ -1466,11 +1474,11 @@ class ProjectStore {
         }
         if (!data) return false;
 
-        const curStatus = (data as any).status;
+        const curStatus = data.status;
         targetVerified = curStatus !== 'verified';
         const targetStatus: SurahStatus = targetVerified ? 'verified' : 'needs_review';
-        (data as any).status = targetStatus;
-        (data as any).updated_at = new Date().toISOString();
+        data.status = targetStatus;
+        data.updated_at = new Date().toISOString();
         await saveProject(fileName, data);
       }
 
@@ -1482,7 +1490,7 @@ class ProjectStore {
         (activeName && (activeName === fileName.replace(/\.qproj$/i, '') || safeProjectFileName(activeName) === safeProjectFileName(fileName)));
 
       if (isCurrentProject && this.project) {
-        (this.project as any).status = targetVerified ? 'verified' : 'needs_review';
+        this.project.status = targetVerified ? 'verified' : 'needs_review';
         this.isDirty.value = false;
       }
 
@@ -1723,10 +1731,10 @@ class ProjectStore {
     this.autosave.clearDebounce();
     this.autosave.markClean();
     for (const key of Object.keys(this.project)) {
-      delete (this.project as any)[key];
+      delete this.project[key as keyof typeof this.project];
     }
     Object.assign(this.project, JSON.parse(JSON.stringify(EMPTY_PROJECT)));
-    delete (this.project as any).file_name;
+    delete this.project.file_name;
     this.activeSurahNumber.value = null;
     this.activeAyahNumber.value = null;
     this.activeWordLocation.value = null;
@@ -1779,7 +1787,7 @@ class ProjectStore {
   public loadProject(newProject: AlignerProject) {
     this.documentEpoch++;
     for (const key of Object.keys(this.project)) {
-      delete (this.project as any)[key];
+      delete this.project[key as keyof typeof this.project];
     }
     Object.assign(this.project, JSON.parse(JSON.stringify(EMPTY_PROJECT)), JSON.parse(JSON.stringify(newProject)));
     this.ensureProjectId();
@@ -1788,7 +1796,7 @@ class ProjectStore {
     // Hydrate embedded (portable) audio: data URLs are valid everywhere,
     // and getAudioStreamUrl passes them through untouched.
     for (const s of this.project.surahs || []) {
-      const emb = (s as any).audio_embedded;
+      const emb = s.audio_embedded;
       if (emb?.base64 && typeof emb.mime === 'string' && emb.mime.length > 0 && !(typeof s.audio_url === 'string' && /^(blob|data):/.test(s.audio_url))) {
         s.audio_url = `data:${emb.mime};base64,${emb.base64}`;
       }

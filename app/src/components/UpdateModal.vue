@@ -915,6 +915,8 @@ defineExpose({
   font-size: 0.72rem;
   line-height: 1.45;
   color: var(--text-secondary);
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .recovery-reason {

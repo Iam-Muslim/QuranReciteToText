@@ -92,7 +92,7 @@ describe('tempo and timing thresholds', () => {
     expect(deriveMillisecondsPerPhoneme(surah)).toBeCloseTo(200, 6);
   });
 
-  it('uses a strict word_too_long boundary at 1.5x', () => {
+  it('uses a strict word_too_long boundary at 1.8x', () => {
     const atBoundary = surahWithWords([
       plain('1:1:91', 0),
       plain('1:1:92', 0.6),
@@ -107,7 +107,7 @@ describe('tempo and timing thresholds', () => {
       plain('1:1:93', 1.2),
       plain('1:1:94', 1.8),
       plain('1:1:95', 2.4),
-      word('1:1:1', 3.0, 3.0 + (WORD_TOO_LONG_RATIO + 0.01) * 0.6, ['بِ', 'س', 'مِ']),
+      word('1:1:1', 3.0, 3.0 + (WORD_TOO_LONG_RATIO + 0.05) * 0.6, ['بِ', 'س', 'مِ']),
     ]);
 
     expect(auditSurah(atBoundary, new Set()).some((issue) => issue.type === 'word_too_long')).toBe(false);

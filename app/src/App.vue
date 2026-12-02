@@ -107,6 +107,11 @@ const exportModalRef = ref<InstanceType<typeof ExportModal> | null>(null);
 const alignmentModalRef = ref<InstanceType<typeof AlignmentModal> | null>(null);
 const updateModalRef = ref<InstanceType<typeof UpdateModal> | null>(null);
 
+/** Opened by the Rust side once Python setup is confirmed missing. */
+function openEngineSetup() {
+ updateModalRef.value?.open('app_init', { autoStart: true });
+}
+
 onMounted(async () => {
   projectStore.currentTab.value = 'projects';
 
@@ -131,20 +136,14 @@ onMounted(async () => {
       versionService.init();
     }
     window.addEventListener('keydown', handleGlobalKeydown);
-
-    const openEngineSetup = () => updateModalRef.value?.open('app_init', { autoStart: true });
     window.addEventListener('quran-open-setup', openEngineSetup);
-    (window as any).__quranRemoveEngineSetup = () => window.removeEventListener('quran-open-setup', openEngineSetup);
+   
   }
 });
 
 onUnmounted(() => {
-  if (isTauri) {
-    try { (window as any).__quranRemoveEngineSetup?.(); } catch (error) {
-      console.warn('Engine setup cleanup failed:', error);
-    }
-    window.removeEventListener('keydown', handleGlobalKeydown);
-  }
+  window.removeEventListener('keydown', handleGlobalKeydown);
+  window.removeEventListener('quran-open-setup', openEngineSetup);
 });
 
 function handleWordContextMenu(e: MouseEvent | TouchEvent, word: AlignedWord) {

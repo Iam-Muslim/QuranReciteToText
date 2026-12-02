@@ -32,7 +32,7 @@
               @touchstart.passive="onWordTouchStart($event, w)"
               @touchmove.passive="onWordTouchMove"
               @touchend="onWordTouchEnd"
-              :id="`word_el_${wordDomKey(w)}`"
+              :id="`word_el_${w.location}`"
             >
               {{ arabic(w.word) }}
             </span>
@@ -56,7 +56,7 @@
                 @touchstart.passive="onWordTouchStart($event, word)"
                 @touchmove.passive="onWordTouchMove"
                 @touchend="onWordTouchEnd"
-                :id="`word_el_${wordDomKey(word)}`"
+                :id="`word_el_${word.location}`"
               >
                 {{ arabic(word.word) }}
               </span>
@@ -108,7 +108,7 @@
             @touchstart.passive="onWordTouchStart($event, word)"
             @touchmove.passive="onWordTouchMove"
             @touchend="onWordTouchEnd"
-            :id="`verse_word_el_${wordDomKey(word)}`"
+            :id="`verse_word_el_${word.location}`"
           >
             {{ arabic(word.word) }}
           </span>
@@ -177,6 +177,11 @@
 import { ref, watch, nextTick, onUnmounted } from 'vue';
 import { projectStore } from '../services/projectStore';
 import { formatPhonemeLabel, toDisplayArabic } from '../services/arabicText';
+import {
+  getCanonicalAyahWords,
+  resolveWordDomTarget,
+  wordDomKey,
+} from '../services/mushafHighlight';
 import { 
   RiwayahProvider, 
   isNonHafsRiwayah
@@ -222,23 +227,15 @@ let highlightedEls: HTMLElement[] = [];
 let followFrame = 0;
 let pendingScrollWord: AlignedWord | null = null;
 
-/**
- * A repeated verse/segment makes the aligner emit the same `location` for two
- * different words (e.g. 78:25:1 twice). Location alone therefore cannot
- * identify a word: the start time is appended so exactly one element lights up.
- */
-function wordDomKey(word: { location: string; start: number }): string {
-  return `${word.location}#${word.start.toFixed(3)}`;
-}
-
-function wordElements(key: string | null): HTMLElement[] {
-  if (!key) return [];
-  const found: HTMLElement[] = [];
-  for (const id of [`word_el_${key}`, `verse_word_el_${key}`]) {
-    const el = document.getElementById(id);
-    if (el) found.push(el);
+function wordElements(word: AlignedWord | null): HTMLElement[] {
+  if (!word) return [];
+  const target = resolveWordDomTarget(projectStore.viewMode.value, word);
+  if (!target) return [];
+  if (target.kind === 'phAttr') {
+    return Array.from(document.querySelectorAll<HTMLElement>(`[data-ph-word="${target.value}"]`));
   }
-  return found;
+  const el = document.getElementById(target.value);
+  return el ? [el] : [];
 }
 
 let highlightClass = 'active-karaoke';
@@ -246,17 +243,9 @@ let highlightClass = 'active-karaoke';
 function applyHighlight() {
   const mode = projectStore.viewMode.value;
   const active = mode === 'mushaf_page' || mode === 'ayah_studio' || mode === 'phoneme_inspector';
-  // Only the word under the playhead is karaoke-lit, identified by object/key
-  // rather than by location alone, so a duplicated location cannot light two
-  // words at the same time (and a stale click selection never stays lit).
   const word = active ? (projectStore.currentWordAtPlayhead.value ?? null) : null;
-  const key = word ? wordDomKey(word) : null;
 
-  const next = key
-    ? (mode === 'phoneme_inspector'
-      ? Array.from(document.querySelectorAll<HTMLElement>(`[data-ph-word="${key}"]`))
-      : wordElements(key))
-    : [];
+  const next = wordElements(word);
   const cls = mode === 'phoneme_inspector' ? 'ph-active' : 'active-karaoke';
 
   if (cls === highlightClass && next.length === highlightedEls.length && next.every((el, i) => el === highlightedEls[i])) return;
@@ -321,35 +310,11 @@ function keepInComfortZone(el: HTMLElement | null) {
  * word a different element.
  */
 function activeWordElement(word: AlignedWord): HTMLElement | null {
-  const key = wordDomKey(word);
-  if (projectStore.viewMode.value === 'phoneme_inspector') {
-    return document.querySelector<HTMLElement>(`[data-ph-word="${key}"]`);
-  }
-  return document.getElementById(`word_el_${key}`)
-    || document.getElementById(`verse_word_el_${key}`);
+  return wordElements(word)[0] ?? null;
 }
 
 function ayahElement(ayahNum: string | number): HTMLElement | null {
   return document.getElementById(`ayah_card_${ayahNum}`) || document.getElementById(`ayah_block_${ayahNum}`);
-}
-
-function getCanonicalAyahWords(ayah: AyahItem): AlignedWord[] {
-  if (!ayah.segments || ayah.segments.length === 0) return [];
-  const wordMap = new Map<string, AlignedWord>();
-  for (const seg of ayah.segments) {
-    for (const w of (seg.words || [])) {
-      if (!wordMap.has(w.location)) {
-        wordMap.set(w.location, w);
-      }
-    }
-  }
-  return Array.from(wordMap.values()).sort((a, b) => {
-    const partsA = a.location.split(':');
-    const partsB = b.location.split(':');
-    const idxA = parseInt(partsA[2] || '0', 10);
-    const idxB = parseInt(partsB[2] || '0', 10);
-    return idxA - idxB;
-  });
 }
 
 function isPhonemeActive(ph: PhonemeItem): boolean {

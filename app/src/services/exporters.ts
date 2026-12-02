@@ -103,7 +103,7 @@ export function cleanWordItem(value: RawWord) {
 }
 
 /** Surah -> ayah -> word (+ phrases when an ayah was recorded in several takes). */
-export function buildCleanAyahs(surah: SurahItem) {
+function buildCleanAyahs(surah: SurahItem) {
   return (surah.ayahs || []).map(ayah => {
     const segments = Array.isArray(ayah.segments) ? ayah.segments : [];
     const words = segments.flatMap(segment => segment.words || []);
@@ -147,23 +147,35 @@ function cleanIntro(intro: SurahItem['intro']) {
 }
 
 /**
- * Duration + waveform peaks travel with the timings. They let a client that
- * imports this JSON draw the waveform and stream the audio (HTTP range)
- * instead of downloading and decoding the whole recitation first.
+ * Timing JSON stays focused on surah/ayah/word timings (plus scalar audio
+ * duration). Waveform visualization peaks live separately (see exportPeaksJson
+ * and Hugging Face `peaks/NNN.json` sidecars) so timing files stay compact.
  */
 function canonicalSurahDocument(surah: SurahItem) {
   const intro = cleanIntro(surah.intro);
   const duration = surah.audio_duration_seconds;
-  const peaks = Array.isArray(surah.peaks) && surah.peaks.length > 0 ? surah.peaks : undefined;
   return {
     surah: surah.surah_number,
     ...(typeof duration === 'number' && Number.isFinite(duration) && duration > 0
       ? { duration: Number(duration.toFixed(3)) }
       : {}),
-    ...(peaks ? { peaks } : {}),
     ayahs: buildCleanAyahs(surah),
     ...(intro ? { intro } : {}),
   };
+}
+
+/** Sidecar waveform peaks document (`peaks/NNN.json`) for instant remote streaming. */
+export function exportPeaksJson(surah: SurahItem, minify: boolean = true): string | null {
+  const peaks = Array.isArray(surah.peaks) && surah.peaks.length > 0 ? surah.peaks : null;
+  if (!peaks) return null;
+  const duration = surah.audio_duration_seconds;
+  const doc = {
+    ...(typeof duration === 'number' && Number.isFinite(duration) && duration > 0
+      ? { duration: Number(duration.toFixed(3)) }
+      : {}),
+    peaks,
+  };
+  return minify ? JSON.stringify(doc) : JSON.stringify(doc, null, 2);
 }
 
 export function exportCanonicalJson(surah: SurahItem, minify: boolean = true): string {
@@ -183,7 +195,7 @@ export function exportAllCanonicalJson(project: AlignerProject, minify: boolean 
   return minify ? JSON.stringify(doc) : JSON.stringify(doc, null, 2);
 }
 
-export function manifestEntry(project: AlignerProject, folder: string, audioFormat: string) {
+function manifestEntry(project: AlignerProject, folder: string, audioFormat: string) {
   const reciter = project.reciter ?? project.settings?.reciter_name ?? project.project_name;
   const number = project.surahs.map(surah => surah.surah_number).sort((a, b) => a - b);
   return {

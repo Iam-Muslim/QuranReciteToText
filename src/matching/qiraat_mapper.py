@@ -66,7 +66,8 @@ RAWI_REGISTRY: Dict[str, Tuple[str, str]] = {
     # ── 2. Nafi' (Madani Last) ──
     "warsh": (QuranCountingSystem.MADANI_LAST, "warsh-to-hafs"),
     "qaloon": (QuranCountingSystem.MADANI_LAST, "qaloon-to-hafs"),
-    "qalun": (QuranCountingSystem.MADANI_LAST, "qalun-to-hafs"),
+    # Same recitation, alternate transliteration: share the one canonical file.
+    "qalun": (QuranCountingSystem.MADANI_LAST, "qaloon-to-hafs"),
     "nafi": (QuranCountingSystem.MADANI_LAST, "warsh-to-hafs"),
 
     # ── 3. Abu Ja'far (Madani First) ──

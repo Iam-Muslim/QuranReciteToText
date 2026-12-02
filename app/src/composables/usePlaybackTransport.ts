@@ -3,8 +3,9 @@ import WaveSurfer from 'wavesurfer.js';
 import MinimapPlugin from 'wavesurfer.js/dist/plugins/minimap.esm.js';
 import { projectStore } from '../services/projectStore';
 import { drawPeakEnvelope, type WaveformChannelData } from '../components/waveform/peakEnvelope';
-import { isTauriEnvironment, getAudioStreamUrl, getAudioWaveform, getDuration } from '../services/api';
-import { isRemoteAudioUrl, planAudioLoad, probeRemoteAudioDuration } from '../services/audioStream';
+import { isTauriEnvironment, getAudioStreamUrl, getAudioWaveform, getDuration, resolveRemoteAudioProxyUrl } from '../services/api';
+import { deriveTimingEnvelopePeaks, isRemoteAudioUrl, planAudioLoad, probeRemoteAudioDuration } from '../services/audioStream';
+import { getHfToken } from '../services/cloudDataset';
 import type { AlignedWord } from '../types/aligner';
 
 // Stored peaks describe amplitude over time; they are not audio. They are drawn
@@ -13,11 +14,6 @@ import type { AlignedWord } from '../types/aligner';
 // as audio rather than a coarse envelope. Projects stay a few hundred KB.
 const PEAKS_PER_SECOND = 100;
 const MAX_STORED_PEAKS = 60000;
-// A real waveform needs at least this many peaks per second; anything coarser
-// renders as blocks, so it is treated as missing and rebuilt from the audio.
-// Decoding a whole file costs ~4 bytes per sample; don't do it for very long
-// recitations (they keep their stored peaks instead).
-const MAX_BACKGROUND_DECODE_SECONDS = 1800;
 
 /** Peak JSON is small; keep the last few per session instead of refetching. */
 const waveformJsonCache = new Map<string, { peaks: number[]; duration: number }>();
@@ -136,7 +132,7 @@ export function usePlaybackTransport(
 
   let lastDisplayTime = 0;
 
-  /** The waveform line lives in viewport space, so it follows the scroll offset. */
+  /** The waveform + track playhead lives in viewport space, so it follows scroll cleanly. */
   function positionWaveformPlayhead() {
     const el = waveformPlayheadLine.value;
     if (!el) return;
@@ -150,10 +146,10 @@ export function usePlaybackTransport(
     lastDisplayTime = t;
     const px = t * zoomLevel.value;
     if (segmentPlayheadLine.value) {
-      segmentPlayheadLine.value.style.transform = `translateX(${px}px)`;
+      segmentPlayheadLine.value.style.transform = `translateX(${Math.round(px * 2) / 2}px)`;
     }
     if (wordPlayheadLine.value) {
-      wordPlayheadLine.value.style.transform = `translateX(${px}px)`;
+      wordPlayheadLine.value.style.transform = `translateX(${Math.round(px * 2) / 2}px)`;
     }
     positionWaveformPlayhead();
   }
@@ -166,20 +162,40 @@ export function usePlaybackTransport(
   let clockAnchorPerf = 0;
   let clockRate = 1;
   let clockStarted = false;
+  let mediaBuffering = false;
+  let lastObservedActual = -1;
+  let lastActualProgressAt = 0;
 
   function syncPlaybackClock(audioTime: number) {
     clockAnchorTime = audioTime;
     clockAnchorPerf = performance.now();
     clockRate = playbackRate.value || 1;
     clockStarted = true;
+    lastObservedActual = audioTime;
+    lastActualProgressAt = clockAnchorPerf;
   }
 
   function advancePlaybackClock(actual: number): number {
     const now = performance.now();
-    if (!clockStarted) {
-      syncPlaybackClock(actual);
+    const media = wavesurfer?.getMediaElement();
+    if (Math.abs(actual - lastObservedActual) > 0.0005) {
+      lastObservedActual = actual;
+      lastActualProgressAt = now;
+      mediaBuffering = false;
+    }
+
+    // Never drift forward while <audio> is still buffering / paused before first audio frame.
+    const isStalledWaiting = media
+      ? (mediaBuffering || media.readyState < 3 || media.paused || now - lastActualProgressAt > 250)
+      : false;
+    if (!clockStarted || isStalledWaiting) {
+      clockAnchorTime = actual;
+      clockAnchorPerf = now;
+      clockRate = playbackRate.value || 1;
+      clockStarted = true;
       return actual;
     }
+
     const predicted = clockAnchorTime + ((now - clockAnchorPerf) / 1000) * clockRate;
     const drift = actual - predicted;
     // A real seek/jump: re-anchor instead of trying to correct it gradually.
@@ -402,15 +418,20 @@ export function usePlaybackTransport(
    * scrollers from echoing scroll events back at each other.
    */
   let isSyncingScroll = false;
+  let lastProgrammaticScrollLeft = 0;
+  let suppressScrollEchoUntil = 0;
+
   function syncTrackScroll() {
     if (!wavesurfer || isSyncingScroll) return;
     isSyncingScroll = true;
     const scrollLeft = wavesurfer.getScroll();
+    lastProgrammaticScrollLeft = scrollLeft;
+    suppressScrollEchoUntil = performance.now() + 80;
     onScrollSync?.(scrollLeft);
-    if (wordTrackViewport.value && Math.abs(wordTrackViewport.value.scrollLeft - scrollLeft) > 1) {
+    if (wordTrackViewport.value && Math.abs(wordTrackViewport.value.scrollLeft - scrollLeft) >= 0.25) {
       wordTrackViewport.value.scrollLeft = scrollLeft;
     }
-    if (ayahTrackViewport.value && Math.abs(ayahTrackViewport.value.scrollLeft - scrollLeft) > 1) {
+    if (ayahTrackViewport.value && Math.abs(ayahTrackViewport.value.scrollLeft - scrollLeft) >= 0.25) {
       ayahTrackViewport.value.scrollLeft = scrollLeft;
     }
     isSyncingScroll = false;
@@ -420,7 +441,15 @@ export function usePlaybackTransport(
   function onTrackViewportScroll(event: Event) {
     const el = event.target as HTMLElement;
     if (!el || !wavesurfer || isSyncingScroll) return;
-    if (Math.abs(wavesurfer.getScroll() - el.scrollLeft) > 1) {
+    // Ignore asynchronous native scroll events caused by programmatic syncTrackScroll
+    // (including 1px browser integer/DPI scrollLeft quantization).
+    if (
+      performance.now() < suppressScrollEchoUntil &&
+      Math.abs(el.scrollLeft - lastProgrammaticScrollLeft) <= 2.5
+    ) {
+      return;
+    }
+    if (Math.abs(wavesurfer.getScroll() - el.scrollLeft) > 1.5) {
       // A real user scroll: let them look around without playback snapping back.
       pauseFollow();
       wavesurfer.setScroll(el.scrollLeft);
@@ -521,9 +550,10 @@ export function usePlaybackTransport(
     });
 
     const mediaElement = wavesurfer.getMediaElement();
+    let stallRecoveryAttemptedForSrc = '';
     if (mediaElement) {
-      // Let the browser stream and cache a forward window instead of fetching
-      // the whole file. Ranges keep seeking responsive without bulk download.
+      // Always stream with preload='auto' so Chromium/WebView2 buffers the opening chunk
+      // immediately instead of suspending at HAVE_METADATA and stalling on first Play.
       mediaElement.preload = 'auto';
       mediaElement.setAttribute('playsinline', '');
       mediaElement.addEventListener('loadedmetadata', () => {
@@ -533,7 +563,37 @@ export function usePlaybackTransport(
         updateViewportDimensions();
         syncTrackScroll();
       });
+      mediaElement.addEventListener('waiting', () => {
+        mediaBuffering = true;
+      });
+      mediaElement.addEventListener('stalled', () => {
+        mediaBuffering = true;
+      });
+      mediaElement.addEventListener('canplay', () => {
+        mediaBuffering = false;
+        if (wavesurfer) syncPlaybackClock(wavesurfer.getCurrentTime());
+      });
+      mediaElement.addEventListener('playing', () => {
+        mediaBuffering = false;
+        stallRecoveryAttemptedForSrc = '';
+        if (wavesurfer) syncPlaybackClock(wavesurfer.getCurrentTime());
+      });
     }
+
+    const recoverIdlePlayStall = () => {
+      if (!wavesurfer || !mediaElement) return;
+      const src = mediaElement.currentSrc || mediaElement.src;
+      if (!src || mediaElement.paused || mediaElement.ended) return;
+      if (mediaElement.readyState >= 3) return;
+      if (stallRecoveryAttemptedForSrc === src) return;
+      stallRecoveryAttemptedForSrc = src;
+
+      const resumeAt = wavesurfer.getCurrentTime();
+      mediaElement.preload = 'auto';
+      mediaElement.load();
+      if (resumeAt > 0) wavesurfer.setTime(resumeAt);
+      void mediaElement.play().catch(() => {});
+    };
 
     if (import.meta.env.DEV) (window as unknown as { __ws?: WaveSurfer }).__ws = wavesurfer;
 
@@ -541,6 +601,19 @@ export function usePlaybackTransport(
     projectStore.setPlaybackSeekHandler(seekToTime);
 
     wavesurfer.on('play', () => {
+      if (mediaElement && mediaElement.preload !== 'auto') {
+        mediaElement.preload = 'auto';
+      }
+      if (mediaElement && mediaElement.readyState < 3) {
+        mediaBuffering = true;
+        // If Chromium suspended the fetch (NETWORK_IDLE while unbuffered), auto-kick
+        // playback cleanly instead of leaving the user stuck until Stop + Play.
+        if (mediaElement.networkState === HTMLMediaElement.NETWORK_IDLE) {
+          recoverIdlePlayStall();
+        }
+      } else {
+        mediaBuffering = false;
+      }
       hasAudioLoaded.value = true;
       isPlaying.value = true;
       projectStore.isPlaying.value = true;
@@ -645,6 +718,8 @@ export function usePlaybackTransport(
   }
 
   let inFlightLoadUrl: string | null = null;
+  let inFlightLoadPromise: Promise<void> | null = null;
+  let pendingPlayAfterLoad = false;
 
   function validatePeaks(value: unknown): number[] {
     if (!Array.isArray(value) || value.length === 0 || value.some(peak =>
@@ -655,7 +730,12 @@ export function usePlaybackTransport(
   }
 
   async function fetchRemotePeaks(waveformUrl: string): Promise<{ peaks: number[]; duration: number }> {
-    const response = await fetch(waveformUrl);
+    const token = getHfToken().trim();
+    const headers: Record<string, string> = {};
+    if (token && /^https:\/\/([^/]+\.)?(huggingface\.co|hf\.co)\//i.test(waveformUrl)) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+    const response = await fetch(waveformUrl, Object.keys(headers).length ? { headers } : undefined);
     if (!response.ok) throw new Error(`Could not read waveform peaks (HTTP ${response.status}).`);
     const data: unknown = await response.json();
 
@@ -776,14 +856,17 @@ export function usePlaybackTransport(
   }
 
   /**
-   * Remote audio is never downloaded to build peaks. Use stored peaks, the
-   * dataset waveform JSON, or an envelope derived from the word timings, so the
-   * <audio> element can start streaming immediately.
+   * Remote audio is NEVER downloaded in full to build peaks. Use stored peaks,
+   * the dataset waveform JSON, or a lightweight envelope from word timings, so
+   * `<audio>` streams only 512 KB range chunks around the playback cursor.
    */
   async function loadRemoteFromPeaks(streamUrl: string, waveformUrl: string | null | undefined, seconds: number) {
     const remote = waveformUrl ? await fetchCachedPeaks(waveformUrl) : null;
     const total = seconds || remote?.duration || 0;
-    const peaks = choosePeaks(remote?.peaks, total);
+    const timingEnvelope = total > 0
+      ? deriveTimingEnvelopePeaks(projectStore.activeSurah.value, total)
+      : null;
+    const peaks = choosePeaks(remote?.peaks, total) ?? timingEnvelope;
 
     if (peaks && total > 0) {
       await loadWithPeaks(streamUrl, peaks, total);
@@ -791,39 +874,12 @@ export function usePlaybackTransport(
     }
 
     if (total > 0) {
-      // No usable peaks. Start streaming with a *flat* baseline (never a band of
-      // constant values: that is what painted one solid strip across the track)
-      // and draw the real waveform from the decoded audio right after.
-      if (total <= MAX_BACKGROUND_DECODE_SECONDS) {
-        await loadWithPeaks(streamUrl, [0.0001, 0.0001], total);
-        void hydratePeaksFromAudio(streamUrl, total);
-      } else {
-        // Too long to decode in memory: let WaveSurfer decode the real audio.
-        await wavesurfer?.load(streamUrl);
-      }
+      await loadWithPeaks(streamUrl, [0.0001, 0.0001], total);
       return;
     }
-    // No duration available from JSON and metadata probing failed. This is the
-    // only path that lets WaveSurfer fetch the file, and it is intentionally
-    // last so a normal dataset never takes it.
+
+    // Last resort when even duration could not be probed from metadata.
     await wavesurfer?.load(streamUrl);
-  }
-
-  const peaksHydration = new Set<string>();
-
-  /** Decodes the audio once and replaces the placeholder with a true waveform. */
-  async function hydratePeaksFromAudio(streamUrl: string, seconds: number) {
-    if (peaksHydration.has(streamUrl)) return;
-    if (seconds > MAX_BACKGROUND_DECODE_SECONDS) return;
-    peaksHydration.add(streamUrl);
-    try {
-      const decoded = await decodeLocalPeaks(streamUrl);
-      if (!decoded) return;
-      if (currentlyLoadedAudioUrl !== streamUrl) return;
-      await renderPeaks(decoded.peaks, decoded.seconds || seconds);
-    } finally {
-      peaksHydration.delete(streamUrl);
-    }
   }
 
   async function loadAudioUrl(
@@ -837,73 +893,133 @@ export function usePlaybackTransport(
 
     const streamUrl = resolveStreamUrl(url, filePath);
     if (currentlyLoadedAudioUrl === streamUrl && hasAudioLoaded.value) return;
-    if (inFlightLoadUrl === streamUrl) return;
-    inFlightLoadUrl = streamUrl;
-    currentlyLoadedAudioUrl = streamUrl;
-    // A real audio load must normalise against its own decoded buffer.
-    renderSourceBuffer = null;
-
-    const surah = projectStore.activeSurah.value;
-    let seconds = knownDuration ?? surah?.audio_duration_seconds ?? 0;
-    const storedPeaks = choosePeaks(
-      precomputedPeaks && precomputedPeaks.length ? precomputedPeaks : surah?.peaks,
-      seconds,
-    );
-    const nativePath = filePath?.trim() ?? '';
-    const isNativeFile = isTauriEnvironment()
-      && nativePath.length > 0
-      && !/^(blob|data|https?):/.test(nativePath);
-    const isRemote = isRemoteAudioUrl(streamUrl);
-
-    try {
-      if (isRemote && !(seconds > 0)) {
-        // A metadata probe costs a few KB; a WebAudio load would cost the file.
-        seconds = await probeRemoteAudioDuration(streamUrl);
-      }
-
-      const plan = planAudioLoad({
-        isRemote,
-        isNativeFile,
-        knownDuration: seconds,
-        hasStoredPeaks: Boolean(storedPeaks && storedPeaks.length >= 2),
-      });
-
-      if (plan.strategy === 'native-peaks') {
-        await loadNativePeaks(streamUrl, nativePath);
-      } else if (plan.strategy === 'local-decode') {
-        // blob:/data: audio is local; decode once for the real waveform.
-        const decoded = await decodeLocalPeaks(streamUrl);
-        if (decoded) {
-          duration.value = decoded.seconds;
-          await loadWithPeaks(streamUrl, decoded.peaks, decoded.seconds);
-        } else if (storedPeaks && storedPeaks.length >= 2 && seconds > 0) {
-          await loadWithPeaks(streamUrl, storedPeaks, seconds);
-        } else {
-          await wavesurfer.load(streamUrl);
-        }
-      } else if (plan.strategy === 'stored-peaks' && storedPeaks) {
-        await loadWithPeaks(streamUrl, storedPeaks, seconds);
-      } else {
-        await loadRemoteFromPeaks(streamUrl, waveformUrl, seconds);
-      }
-      hasAudioLoaded.value = true;
-    } catch (loadError) {
-      if (!(loadError instanceof Error && loadError.name === 'AbortError')) {
-        console.error('Failed to load audio:', loadError);
-      }
-    } finally {
-      if (inFlightLoadUrl === streamUrl) inFlightLoadUrl = null;
+    if (inFlightLoadUrl === streamUrl && inFlightLoadPromise) {
+      await inFlightLoadPromise;
+      return;
     }
+
+    inFlightLoadUrl = streamUrl;
+    const requestedSeek = projectStore.currentTime.value > 0 ? projectStore.currentTime.value : 0;
+
+    const loadTask = (async () => {
+      // A real audio load must normalise against its own decoded buffer.
+      renderSourceBuffer = null;
+
+      const surah = projectStore.activeSurah.value;
+      let seconds = knownDuration ?? surah?.audio_duration_seconds ?? 0;
+      const storedPeaks = choosePeaks(
+        precomputedPeaks && precomputedPeaks.length ? precomputedPeaks : surah?.peaks,
+        seconds,
+      );
+      const nativePath = filePath?.trim() ?? '';
+      const isNativeFile = isTauriEnvironment()
+        && nativePath.length > 0
+        && !/^(blob|data|https?):/.test(nativePath);
+      const isRemote = isRemoteAudioUrl(streamUrl);
+      const media = wavesurfer!.getMediaElement();
+      if (media) {
+        // Keep preload='auto' so the proxy / CDN buffers the opening chunk around the cursor
+        // immediately rather than suspending after metadata and stalling on first Play.
+        media.preload = 'auto';
+      }
+
+      try {
+        const playbackUrl = isRemote && isTauriEnvironment()
+          ? await resolveRemoteAudioProxyUrl(streamUrl, getHfToken())
+          : streamUrl;
+
+        if (isRemote && !(seconds > 0)) {
+          // A metadata probe costs only the container header chunk; never the full file.
+          seconds = await probeRemoteAudioDuration(playbackUrl);
+        }
+
+        const plan = planAudioLoad({
+          isRemote,
+          isNativeFile,
+          knownDuration: seconds,
+          hasStoredPeaks: Boolean(storedPeaks && storedPeaks.length >= 2),
+        });
+
+        if (plan.strategy === 'native-peaks') {
+          await loadNativePeaks(playbackUrl, nativePath);
+        } else if (plan.strategy === 'local-decode') {
+          // blob:/data: audio is local; decode once for the real waveform.
+          const decoded = await decodeLocalPeaks(playbackUrl);
+          if (decoded) {
+            duration.value = decoded.seconds;
+            await loadWithPeaks(playbackUrl, decoded.peaks, decoded.seconds);
+          } else if (storedPeaks && storedPeaks.length >= 2 && seconds > 0) {
+            await loadWithPeaks(playbackUrl, storedPeaks, seconds);
+          } else {
+            await wavesurfer!.load(playbackUrl);
+          }
+        } else if (plan.strategy === 'stored-peaks' && storedPeaks) {
+          await loadWithPeaks(playbackUrl, storedPeaks, seconds);
+        } else {
+          await loadRemoteFromPeaks(playbackUrl, waveformUrl, seconds);
+        }
+        currentlyLoadedAudioUrl = streamUrl;
+        hasAudioLoaded.value = true;
+
+        // Re-apply any cursor position set before WaveSurfer's player.setSrc() cleared pendingTime.
+        const preserveTime = projectStore.currentTime.value > 0
+          ? projectStore.currentTime.value
+          : requestedSeek;
+        if (preserveTime > 0) {
+          wavesurfer!.setTime(preserveTime);
+          updatePlayheadDirect(preserveTime);
+        }
+
+        if (pendingPlayAfterLoad) {
+          pendingPlayAfterLoad = false;
+          void wavesurfer!.play();
+        }
+      } catch (loadError) {
+        if (!(loadError instanceof Error && loadError.name === 'AbortError')) {
+          console.error('Failed to load audio:', loadError);
+        }
+      } finally {
+        if (inFlightLoadUrl === streamUrl) {
+          inFlightLoadUrl = null;
+          inFlightLoadPromise = null;
+        }
+      }
+    })();
+
+    inFlightLoadPromise = loadTask;
+    await loadTask;
   }
 
   function togglePlay() {
     if (!wavesurfer) return;
-    const media = (wavesurfer as any).getMediaElement?.();
-    const hasSource = !!(media?.src || currentlyLoadedAudioUrl);
+    const media = (wavesurfer as any).getMediaElement?.() as HTMLAudioElement | null | undefined;
+    if (inFlightLoadPromise && !(media?.currentSrc || media?.src)) {
+      pendingPlayAfterLoad = !pendingPlayAfterLoad;
+      return;
+    }
+    const hasSource = !!(media?.currentSrc || media?.src || currentlyLoadedAudioUrl);
     if (!hasSource) return;
+
+    if (media && media.preload !== 'auto') {
+      media.preload = 'auto';
+    }
 
     if (!hasAudioLoaded.value && wavesurfer.getDuration() > 0) {
       hasAudioLoaded.value = true;
+    }
+
+    // If Chromium suspended a remote <audio> fetch at NETWORK_IDLE before buffering frames,
+    // reload and restore cursor position before calling play() so audio starts immediately.
+    if (
+      media &&
+      media.paused &&
+      media.readyState < 3 &&
+      media.networkState === HTMLMediaElement.NETWORK_IDLE
+    ) {
+      const resumeAt = wavesurfer.getCurrentTime();
+      media.preload = 'auto';
+      media.load();
+      if (resumeAt > 0) wavesurfer.setTime(resumeAt);
     }
 
     wavesurfer.playPause();
@@ -988,8 +1104,16 @@ export function usePlaybackTransport(
     const clampStart = Math.max(0, startTime);
     const clampEnd = Math.max(clampStart, endTime);
 
+    const media = wavesurfer.getMediaElement();
+    if (media) {
+      if (media.preload !== 'auto') media.preload = 'auto';
+      if (media.readyState < 3 && media.networkState === HTMLMediaElement.NETWORK_IDLE) {
+        media.load();
+      }
+    }
+
     seekToTime(clampStart);
-    wavesurfer.play();
+    void wavesurfer.play().catch(() => {});
 
     activeRangeListener = (t: number) => {
       if (t >= clampEnd) {

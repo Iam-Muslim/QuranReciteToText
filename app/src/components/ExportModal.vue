@@ -590,8 +590,9 @@ async function startUpload() {
     return;
   }
   // The upload service reads the manifest and returns a collision itself, so
-  // there is no separate round-trip just to check the folder.
-  await upload(false, proposedFolder.value);
+  // there is no separate round-trip just to check the folder. Only pass an
+  // explicit folder for already-linked projects or collision-suggested folders.
+  await upload(false, isCloudOrigin.value ? proposedFolder.value : '');
 }
 
 async function upload(overwrite: boolean, folder: string, force = false) {
@@ -608,7 +609,7 @@ async function upload(overwrite: boolean, folder: string, force = false) {
   try {
     const result = await uploadProjectToHfDataset(project.value, {
       overwrite,
-      targetFolder: folder,
+      ...(folder ? { targetFolder: folder } : {}),
       repo: currentHfRepo.value,
       token: currentHfToken.value,
       uploadAudio: includeAudio.value,
@@ -674,6 +675,10 @@ async function startSync(strategy?: CloudSyncStrategy) {
   }
   uploadAbort?.abort();
   uploadAbort = new AbortController();
+  conflict.value = false;
+  collision.value = false;
+  success.value = false;
+  syncSummary.value = null;
   syncDecision.value = false;
   syncMessage.value = '';
   syncOk.value = false;

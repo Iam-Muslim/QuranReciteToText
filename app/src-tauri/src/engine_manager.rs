@@ -79,6 +79,18 @@ lazy_static! {
 
 // ── Status helpers ────────────────────────────────────────────────────────────
 
+/// Recovers the guard from a poisoned mutex instead of panicking.
+///
+/// A panic while a lock is held poisons it; with plain `.unwrap()` every
+/// subsequent call panics too, which would break the status poll the UI runs
+/// continuously. The guarded values here are plain strings/flags, so the data
+/// is still coherent and safe to read after a panic.
+macro_rules! lock_or_recover {
+    ($mutex:expr) => {
+        $mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    };
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EngineStatus {
     pub ready: bool,
@@ -94,11 +106,11 @@ pub fn get_engine_status() -> EngineStatus {
     EngineStatus {
         ready: STATE.ready.load(Ordering::Relaxed),
         installing: STATE.installing.load(Ordering::Relaxed),
-        progress: *STATE.progress.lock().unwrap(),
-        python: STATE.python_exe.lock().unwrap().clone(),
-        message: STATE.status_message.lock().unwrap().clone(),
-        error: STATE.last_error.lock().unwrap().clone(),
-        missing_items: STATE.missing_items.lock().unwrap().clone(),
+        progress: *lock_or_recover!(STATE.progress),
+        python: lock_or_recover!(STATE.python_exe).clone(),
+        message: lock_or_recover!(STATE.status_message).clone(),
+        error: lock_or_recover!(STATE.last_error).clone(),
+        missing_items: lock_or_recover!(STATE.missing_items).clone(),
     }
 }
 
@@ -232,13 +244,16 @@ fn resolve_aligner_script(app_handle: &AppHandle) -> Result<PathBuf, String> {
         .path()
         .resolve(ALIGNER_SCRIPT_RESOURCE, BaseDirectory::Resource)
     {
+        let resource = clean_windows_path(resource);
         if resource.is_file() {
             return Ok(resource);
         }
     }
-    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("python")
-        .join(ALIGNER_SCRIPT_NAME);
+    let source = clean_windows_path(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("python")
+            .join(ALIGNER_SCRIPT_NAME),
+    );
     if source.is_file() {
         return Ok(source);
     }
@@ -254,13 +269,16 @@ fn resolve_word_timing_requirements(app_handle: &AppHandle) -> Result<PathBuf, S
         .path()
         .resolve(WORD_TIMING_REQUIREMENTS_RESOURCE, BaseDirectory::Resource)
     {
+        let resource = clean_windows_path(resource);
         if resource.is_file() {
             return Ok(resource);
         }
     }
-    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("python")
-        .join(WORD_TIMING_REQUIREMENTS_NAME);
+    let source = clean_windows_path(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("python")
+            .join(WORD_TIMING_REQUIREMENTS_NAME),
+    );
     if source.is_file() {
         return Ok(source);
     }
@@ -498,6 +516,13 @@ pub fn resolve_system_python() -> Option<PathBuf> {
             ]
         } else {
             vec![
+                "/usr/local/bin/python3.12",
+                "/usr/local/bin/python3.11",
+                "/usr/local/bin/python3.10",
+                "/usr/bin/python3.12",
+                "/usr/bin/python3.11",
+                "/usr/bin/python3.10",
+                "/usr/bin/python3",
                 "python3.12",
                 "python3.11",
                 "python3.10",
@@ -563,10 +588,17 @@ pub fn get_portable_python_download_info() -> Result<(&'static str, &'static str
             ))
         }
     } else if cfg!(target_os = "linux") {
-        Ok((
-            "https://github.com/astral-sh/python-build-standalone/releases/download/20241016/cpython-3.11.10%2B20241016-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz",
-            "cpython-3.11-linux-x64.tar.gz",
-        ))
+        if cfg!(target_arch = "aarch64") {
+            Ok((
+                "https://github.com/astral-sh/python-build-standalone/releases/download/20241016/cpython-3.11.10%2B20241016-aarch64-unknown-linux-gnu-install_only_stripped.tar.gz",
+                "cpython-3.11-linux-arm64.tar.gz",
+            ))
+        } else {
+            Ok((
+                "https://github.com/astral-sh/python-build-standalone/releases/download/20241016/cpython-3.11.10%2B20241016-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz",
+                "cpython-3.11-linux-x64.tar.gz",
+            ))
+        }
     } else {
         Err("Unsupported operating system for portable Python.".to_string())
     }
@@ -1144,26 +1176,148 @@ fn read_requirement_modules(path: &Path) -> Result<Vec<String>, String> {
     Ok(modules)
 }
 
-fn check_modules_importable(python_exe: &Path, modules: &[String]) -> Result<bool, String> {
+fn collect_bundled_msvc_dll_dirs(app_handle: &AppHandle) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut push_if_dir = |candidate: PathBuf| {
+        let cleaned = clean_windows_path(candidate);
+        if cleaned.is_dir() && !dirs.contains(&cleaned) {
+            dirs.push(cleaned);
+        }
+    };
+
+    if let Ok(root) = resolve_project_root(app_handle) {
+        push_if_dir(root.join("data").join("bin"));
+        push_if_dir(root.join("binaries"));
+    }
+    if let Ok(res_dir) = app_handle.path().resource_dir() {
+        push_if_dir(res_dir.join("data").join("bin"));
+        push_if_dir(res_dir.join("binaries"));
+    }
+    dirs
+}
+
+/// Verifies every required Python module can actually be imported.
+///
+/// On Windows, fresh PCs may lack a global VC++ Redistributable even when the
+/// app bundles `msvcp140.dll` / `vcruntime140_1.dll` in `data/bin`. Preloading
+/// those bundled DLLs (and copying missing ones into `onnxruntime/capi`)
+/// before `__import__("onnxruntime")` avoids spurious verification failures and
+/// surfaces the exact Python error message if an import still fails.
+fn verify_modules_importable(
+    app_handle: &AppHandle,
+    python_exe: &Path,
+    modules: &[String],
+) -> Result<(), String> {
     let modules_json = serde_json::to_string(modules).map_err(|e| e.to_string())?;
+    let dll_dirs: Vec<String> = collect_bundled_msvc_dll_dirs(app_handle)
+        .into_iter()
+        .map(|p| p.to_string_lossy().to_string())
+        .collect();
+    let dll_dirs_json = serde_json::to_string(&dll_dirs).map_err(|e| e.to_string())?;
+
     let check_script = format!(
-        "import sys\nfor mod in {}:\n    try:\n        __import__(mod)\n    except Exception:\n        sys.exit(1)\nsys.exit(0)\n",
-        modules_json
+        r#"import ctypes, importlib, importlib.util, os, pathlib, shutil, sys
+if sys.platform == "win32":
+    dll_names = (
+        "vcruntime140.dll",
+        "vcruntime140_1.dll",
+        "msvcp140.dll",
+        "msvcp140_1.dll",
+        "msvcp140_2.dll",
+        "msvcp140_codecvt_ids.dll",
+        "vcomp140.dll",
+    )
+    bin_dirs = [pathlib.Path(p) for p in {dll_dirs_json} if p and os.path.isdir(p)]
+    for bin_dir in bin_dirs:
+        if hasattr(os, "add_dll_directory"):
+            try:
+                os.add_dll_directory(str(bin_dir))
+            except Exception:
+                pass
+        for name in dll_names:
+            dll_file = bin_dir / name
+            if dll_file.is_file():
+                try:
+                    ctypes.CDLL(str(dll_file))
+                except Exception:
+                    pass
+    try:
+        ort_spec = importlib.util.find_spec("onnxruntime")
+        if ort_spec and ort_spec.submodule_search_locations:
+            capi_dir = pathlib.Path(list(ort_spec.submodule_search_locations)[0]) / "capi"
+            if capi_dir.is_dir():
+                for bin_dir in bin_dirs:
+                    for name in dll_names:
+                        src = bin_dir / name
+                        dst = capi_dir / name
+                        if src.is_file() and not dst.is_file():
+                            try:
+                                shutil.copy2(str(src), str(dst))
+                            except Exception:
+                                pass
+    except Exception:
+        pass
+
+errors = []
+for mod in {modules_json}:
+    try:
+        importlib.import_module(mod)
+    except Exception as exc:
+        errors.append(f"{{mod}}: {{type(exc).__name__}}: {{exc}}")
+if errors:
+    sys.stderr.write(" | ".join(errors) + "\n")
+    sys.exit(1)
+sys.exit(0)
+"#,
+        dll_dirs_json = dll_dirs_json,
+        modules_json = modules_json
     );
+
     let mut check_cmd = Command::new(python_exe);
     check_cmd.args(["-c", check_script.as_str()]);
     check_cmd.env("PYTHONUTF8", "1");
+    check_cmd.env("PYTHONIOENCODING", "utf-8");
+    if cfg!(target_os = "windows") && !dll_dirs.is_empty() {
+        let existing_path = std::env::var("PATH").unwrap_or_default();
+        let joined_bins = dll_dirs.join(";");
+        let new_path = if existing_path.is_empty() {
+            joined_bins
+        } else {
+            format!("{};{}", joined_bins, existing_path)
+        };
+        check_cmd.env("PATH", new_path);
+    }
     configure_command_no_window(&mut check_cmd);
-    Ok(run_command_with_timeout(&mut check_cmd, Duration::from_secs(20))
-        .map(|out| out.status.success())
-        .unwrap_or(false))
+
+    let output = run_command_with_timeout(&mut check_cmd, Duration::from_secs(60))
+        .ok_or_else(|| {
+            format!(
+                "Timed out after 60s verifying Python imports ({}).",
+                modules.join(", ")
+            )
+        })?;
+
+    if output.status.success() {
+        Ok(())
+    } else {
+        let detail = sanitize_cmd_error(&output);
+        if detail.is_empty() {
+            Err(format!(
+                "Verification exited with code {:?} while importing ({}).",
+                output.status.code(),
+                modules.join(", ")
+            ))
+        } else {
+            Err(detail)
+        }
+    }
 }
 
 pub fn ensure_dependencies(app_handle: &AppHandle, python_exe: &Path) -> Result<(), String> {
     let requirements_path = resolve_word_timing_requirements(app_handle)?;
     let modules = read_requirement_modules(&requirements_path)?;
 
-    if check_modules_importable(python_exe, &modules)? {
+    if verify_modules_importable(app_handle, python_exe, &modules).is_ok() {
         set_status_progress(Some(app_handle), "Python packages ready.", 85, false);
         return Ok(());
     }
@@ -1191,8 +1345,11 @@ pub fn ensure_dependencies(app_handle: &AppHandle, python_exe: &Path) -> Result<
         "Failed to install Python dependencies",
     )?;
 
-    if !check_modules_importable(python_exe, &modules)? {
-        return Err("Python dependencies installed, but verification import failed.".to_string());
+    if let Err(verify_err) = verify_modules_importable(app_handle, python_exe, &modules) {
+        return Err(format!(
+            "Python dependencies installed, but verification import failed: {}",
+            verify_err
+        ));
     }
 
     set_status_progress(
@@ -1206,10 +1363,27 @@ pub fn ensure_dependencies(app_handle: &AppHandle, python_exe: &Path) -> Result<
 
 // ── Project root & model directory resolution ─────────────────────────────────
 
+/// Strips Windows extended-length path prefixes (`\\?\` / `\\?\UNC\`) so paths
+/// shown to users or passed to Python/pip work cleanly in standard shells.
+fn clean_windows_path(path: PathBuf) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        let raw = path.to_string_lossy();
+        if let Some(unc_rest) = raw.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{}", unc_rest));
+        }
+        if let Some(local_rest) = raw.strip_prefix(r"\\?\") {
+            return PathBuf::from(local_rest);
+        }
+    }
+    path
+}
+
 /// Locates the repository root containing `run.py`.
 pub fn resolve_project_root(app_handle: &AppHandle) -> Result<PathBuf, String> {
     // 1. Bundled resources
     if let Ok(res_dir) = app_handle.path().resource_dir() {
+        let res_dir = clean_windows_path(res_dir);
         if res_dir.join("run.py").exists() {
             return Ok(res_dir);
         }
@@ -1219,12 +1393,12 @@ pub fn resolve_project_root(app_handle: &AppHandle) -> Result<PathBuf, String> {
     if let Ok(exe_path) = std::env::current_exe() {
         for ancestor in exe_path.ancestors().skip(1).take(6) {
             if ancestor.join("run.py").exists() {
-                return Ok(ancestor.to_path_buf());
+                return Ok(clean_windows_path(ancestor.to_path_buf()));
             }
             if ancestor.join("app").join("src-tauri").exists() {
                 if let Some(parent) = ancestor.parent() {
                     if parent.join("run.py").exists() {
-                        return Ok(parent.to_path_buf());
+                        return Ok(clean_windows_path(parent.to_path_buf()));
                     }
                 }
             }
@@ -1234,11 +1408,11 @@ pub fn resolve_project_root(app_handle: &AppHandle) -> Result<PathBuf, String> {
     // 3. CWD
     if let Ok(cwd) = std::env::current_dir() {
         if cwd.join("run.py").exists() {
-            return Ok(cwd);
+            return Ok(clean_windows_path(cwd));
         }
         if let Some(parent) = cwd.parent() {
             if parent.join("run.py").exists() {
-                return Ok(parent.to_path_buf());
+                return Ok(clean_windows_path(parent.to_path_buf()));
             }
         }
     }
@@ -1328,7 +1502,7 @@ fn try_system_python_with_existing_deps(app_handle: &AppHandle) -> Option<PathBu
     let req_path = resolve_word_timing_requirements(app_handle).ok()?;
     let modules = read_requirement_modules(&req_path).ok()?;
     let sys_py = resolve_system_python()?;
-    if check_modules_importable(&sys_py, &modules).unwrap_or(false) {
+    if verify_modules_importable(app_handle, &sys_py, &modules).is_ok() {
         write_system_python_override(app_handle, &sys_py);
         Some(sys_py)
     } else {
@@ -1530,7 +1704,7 @@ async fn setup_python_and_deps(
         if let Ok(Some(existing_py)) =
             tauri::async_runtime::spawn_blocking(move || try_system_python_with_existing_deps(&app_for_sys)).await
         {
-            *STATE.python_exe.lock().unwrap() = existing_py.to_string_lossy().to_string();
+            *lock_or_recover!(STATE.python_exe) = existing_py.to_string_lossy().to_string();
             set_status_progress(
                 Some(app_handle),
                 "Using existing Python environment with installed dependencies.",
@@ -1601,7 +1775,7 @@ async fn setup_python_and_deps(
             if let Ok(Some(existing_py)) =
                 tauri::async_runtime::spawn_blocking(move || try_system_python_with_existing_deps(&app_for_sys)).await
             {
-                *STATE.python_exe.lock().unwrap() = existing_py.to_string_lossy().to_string();
+                *lock_or_recover!(STATE.python_exe) = existing_py.to_string_lossy().to_string();
                 return Some(existing_py);
             }
             let target_dir = get_engine_venv_path(app_handle)
@@ -1621,7 +1795,7 @@ async fn setup_python_and_deps(
     };
 
     let venv_python_exe = get_venv_python_exe(&venv_dir);
-    *STATE.python_exe.lock().unwrap() = venv_python_exe.to_string_lossy().to_string();
+    *lock_or_recover!(STATE.python_exe) = venv_python_exe.to_string_lossy().to_string();
 
     // pip install with streaming progress (offload blocking I/O off Tokio runtime)
     let app_for_deps = app_handle.clone();
@@ -1639,7 +1813,7 @@ async fn setup_python_and_deps(
         if let Ok(Some(existing_py)) =
             tauri::async_runtime::spawn_blocking(move || try_system_python_with_existing_deps(&app_for_sys)).await
         {
-            *STATE.python_exe.lock().unwrap() = existing_py.to_string_lossy().to_string();
+            *lock_or_recover!(STATE.python_exe) = existing_py.to_string_lossy().to_string();
             set_status_progress(
                 Some(app_handle),
                 "Using existing Python environment with installed dependencies.",
@@ -1649,6 +1823,12 @@ async fn setup_python_and_deps(
             return Some(existing_py);
         }
 
+        let clean_py_path = clean_windows_path(venv_python_exe.clone())
+            .to_string_lossy()
+            .to_string();
+        let clean_venv_dir = clean_windows_path(venv_dir.clone())
+            .to_string_lossy()
+            .to_string();
         let req_path = resolve_word_timing_requirements(app_handle)
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|_| "word_timing_requirements.txt".to_string());
@@ -1656,12 +1836,13 @@ async fn setup_python_and_deps(
             id: "python_deps".to_string(),
             title: "Python Packages (numpy, onnxruntime, numba, miniaudio, scipy)".to_string(),
             url: "https://pypi.org/".to_string(),
-            target_path: venv_python_exe.to_string_lossy().to_string(),
-            target_dir: venv_dir.to_string_lossy().to_string(),
+            target_path: clean_py_path.clone(),
+            target_dir: clean_venv_dir,
             instructions: format!(
-                "Run: \"{}\" -m pip install numpy onnxruntime numba miniaudio scipy (or pip install -r \"{}\"), then click Retry Setup.",
-                venv_python_exe.to_string_lossy(),
-                req_path
+                "Run: \"{}\" -m pip install -r \"{}\" (or \"{}\" -m pip install numpy onnxruntime numba miniaudio scipy), then click Retry Setup.",
+                clean_py_path,
+                req_path,
+                clean_py_path
             ),
             reason: deps_err,
         });
@@ -1742,7 +1923,7 @@ async fn run_engine_setup_steps(
 pub async fn start_engine(app_handle: AppHandle, force: bool) -> Result<(), String> {
     if !force && is_environment_fully_installed(&app_handle) {
         if let Some(ready_py) = resolve_ready_python_exe(&app_handle) {
-            *STATE.python_exe.lock().unwrap() = ready_py.to_string_lossy().to_string();
+            *lock_or_recover!(STATE.python_exe) = ready_py.to_string_lossy().to_string();
             set_status_progress(Some(&app_handle), "Alignment Engine Ready", 100, true);
             return Ok(());
         }
@@ -1753,7 +1934,7 @@ pub async fn start_engine(app_handle: AppHandle, force: bool) -> Result<(), Stri
     // Re-check after acquiring the lock: another concurrent `start_engine` may have just finished it.
     if !force && is_environment_fully_installed(&app_handle) {
         if let Some(ready_py) = resolve_ready_python_exe(&app_handle) {
-            *STATE.python_exe.lock().unwrap() = ready_py.to_string_lossy().to_string();
+            *lock_or_recover!(STATE.python_exe) = ready_py.to_string_lossy().to_string();
             set_status_progress(Some(&app_handle), "Alignment Engine Ready", 100, true);
             return Ok(());
         }
@@ -1821,11 +2002,11 @@ pub fn run_alignment(
         );
     }
 
-    let mut python_exe_str = STATE.python_exe.lock().unwrap().clone();
+    let mut python_exe_str = lock_or_recover!(STATE.python_exe).clone();
     if python_exe_str.is_empty() || !PathBuf::from(&python_exe_str).exists() {
         if let Some(ready_exe) = resolve_ready_python_exe(&app_handle) {
             python_exe_str = ready_exe.to_string_lossy().to_string();
-            *STATE.python_exe.lock().unwrap() = python_exe_str.clone();
+            *lock_or_recover!(STATE.python_exe) = python_exe_str.clone();
         }
     }
     if python_exe_str.is_empty() {
@@ -1988,7 +2169,7 @@ pub fn run_alignment(
     });
 
     // Store child for potential cancellation
-    *STATE.child.lock().unwrap() = Some(child);
+    *lock_or_recover!(STATE.child) = Some(child);
 
     // Read stdout in background thread, deserialize JSON payload directly in memory
     let app_clone_stdout = app_handle.clone();
@@ -2007,7 +2188,7 @@ pub fn run_alignment(
         let wait_deadline = Instant::now() + Duration::from_secs(15);
         loop {
             let poll_state = {
-                let mut lock = STATE.child.lock().unwrap();
+                let mut lock = lock_or_recover!(STATE.child);
                 match *lock {
                     Some(ref mut child) => child.try_wait(),
                     None => break,
@@ -2028,7 +2209,7 @@ pub fn run_alignment(
                 Err(_) => break,
             }
         }
-        *STATE.child.lock().unwrap() = None;
+        *lock_or_recover!(STATE.child) = None;
         let _ = stderr_handle.join();
 
         if exit_code == 0 {
@@ -2111,5 +2292,38 @@ pub fn stop_engine() {
             let _ = child.kill();
             let _ = child.wait();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clean_windows_path_strips_extended_prefixes() {
+        let local = PathBuf::from(r"\\?\C:\Users\Administrator\AppData\Local\Quran Recite2Text\python\word_timing_requirements.txt");
+        let cleaned = clean_windows_path(local);
+        #[cfg(target_os = "windows")]
+        assert_eq!(
+            cleaned,
+            PathBuf::from(r"C:\Users\Administrator\AppData\Local\Quran Recite2Text\python\word_timing_requirements.txt")
+        );
+
+        let unc = PathBuf::from(r"\\?\UNC\server\share\file.txt");
+        let cleaned_unc = clean_windows_path(unc);
+        #[cfg(target_os = "windows")]
+        assert_eq!(cleaned_unc, PathBuf::from(r"\\server\share\file.txt"));
+    }
+
+    #[test]
+    fn bundled_requirements_match_exact_aligner_packages() {
+        let req_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("python")
+            .join(WORD_TIMING_REQUIREMENTS_NAME);
+        let modules = read_requirement_modules(&req_path).expect("requirements readable");
+        assert_eq!(
+            modules,
+            vec!["numpy", "onnxruntime", "numba", "miniaudio", "scipy"]
+        );
     }
 }

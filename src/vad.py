@@ -74,7 +74,15 @@ def _get_silero_session():
                 try:
                     import ssl
                     import shutil
-                    ctx = ssl._create_unverified_context() if hasattr(ssl, "_create_unverified_context") else None
+                    # Verify TLS against certifi's CA bundle. A fresh Windows Python
+                    # often ships an empty system store, which is why this fallback
+                    # previously used an *unverified* context; certifi fixes the root
+                    # cause without ever switching certificate checks off.
+                    try:
+                        import certifi
+                        ctx = ssl.create_default_context(cafile=certifi.where())
+                    except Exception:
+                        ctx = ssl.create_default_context()
                     req = urllib.request.Request(SILERO_VAD_URL, headers={"User-Agent": "Mozilla/5.0"})
                     with urllib.request.urlopen(req, context=ctx) as resp, open(model_path, "wb") as out:
                         shutil.copyfileobj(resp, out)
