@@ -375,31 +375,50 @@ export interface RepoFileEntry {
 }
 
 /** Raw file listing; one paginated call to the Hugging Face tree API. */
+/** True for a Hub API 404 (empty repo, or a folder that does not exist yet). */
+function isHubNotFound(error: unknown): boolean {
+  return Boolean(
+    error
+    && typeof error === 'object'
+    && (error as { statusCode?: number }).statusCode === 404,
+  );
+}
+
 async function listRepoFiles(
   repo: string,
   token?: string,
   path?: string,
+  revision?: string,
 ): Promise<RepoFileEntry[]> {
   const accessToken = (token ?? getHfToken()).trim();
   const params: {
     repo: { type: 'dataset'; name: string };
     recursive: true;
     path?: string;
+    revision?: string;
     accessToken?: string;
   } = { repo: { type: 'dataset', name: repo }, recursive: true };
   if (path) params.path = stripFolderSlashes(path);
+  if (revision) params.revision = revision;
   if (accessToken.length > 0) params.accessToken = accessToken;
 
   const files: RepoFileEntry[] = [];
-  for await (const entry of listFiles(params)) {
-    files.push({
-      type: entry.type,
-      path: entry.path,
-      size: entry.size ?? 0,
-      oid: entry.oid,
-      lfsOid: entry.lfs?.oid,
-      xetHash: entry.xetHash,
-    });
+  try {
+    for await (const entry of listFiles(params)) {
+      files.push({
+        type: entry.type,
+        path: entry.path,
+        size: entry.size ?? 0,
+        oid: entry.oid,
+        lfsOid: entry.lfs?.oid,
+        xetHash: entry.xetHash,
+      });
+    }
+  } catch (error) {
+    // A brand-new project folder (or an empty dataset) does not exist yet.
+    // Uploading must treat that as "no remote files", not as a failure.
+    if (isHubNotFound(error)) return [];
+    throw error;
   }
   return files;
 }
@@ -442,12 +461,23 @@ export async function fetchCloudProjects(repoOverride?: string): Promise<CloudRe
   return projects;
 }
 
-function cloudUrls(repo: string, folder: string, audioFormat: string, surahNumber: number) {
-  const base = `https://huggingface.co/datasets/${repo}/resolve/main${folder ? `/${encodeRepoPath(folder)}` : ''}`;
+function cloudUrls(
+  repo: string,
+  folder: string,
+  audioFormat: string,
+  surahNumber: number,
+  jsonRevision = 'main',
+) {
+  const prefix = `https://huggingface.co/datasets/${repo}/resolve`;
+  const folderPath = folder ? `/${encodeRepoPath(folder)}` : '';
   const padded = String(surahNumber).padStart(3, '0');
   return {
-    jsonUrl: `${base}/json/${padded}.json`,
-    audioUrl: audioFormat ? `${base}/audio/${padded}.${audioFormat}` : '',
+    // Timings may be pinned to a commit during a pull; audio always streams
+    // from the latest commit so later audio updates are picked up automatically.
+    jsonUrl: `${prefix}/${encodeURIComponent(jsonRevision)}${folderPath}/json/${padded}.json`,
+    audioUrl: audioFormat
+      ? `${prefix}/main${folderPath}/audio/${padded}.${audioFormat}`
+      : '',
   };
 }
 
@@ -715,16 +745,21 @@ export async function openAndImportHfProject(
   const reciter = project.reciter?.trim() || project.reciter_english?.trim() || displayName;
   const riwayah = project.riwayah?.trim() || 'Hafs';
 
+  // Pin to the current remote HEAD so the tree listing and downloaded JSON belong
+  // to the exact same commit snapshot for atomic future syncs and conflict checks.
+  const remoteHead = await remoteHeadOid(repo, getHfToken()).catch(() => '');
+
   // Timings are the only files downloaded. Audio stays on Hugging Face and is
   // streamed by the studio (HTTP range) instead of being fetched in bulk.
   // One tree call also captures the object ids needed for cheap future syncs.
   let remoteFiles: RepoFileEntry[] = [];
   try {
-    remoteFiles = await listRepoFiles(repo, getHfToken(), folder);
+    remoteFiles = await listRepoFiles(repo, getHfToken(), folder, remoteHead || undefined);
   } catch (error) {
     console.warn('Could not list the dataset before importing:', error);
   }
   const remoteJsonOids: Record<string, string> = {};
+  const remoteAudioHashes: Record<string, string> = {};
   let treeAudioFormat = '';
   for (const file of remoteFiles) {
     if (file.type !== 'file') continue;
@@ -732,9 +767,10 @@ export async function openAndImportHfProject(
     if (!relative) continue;
     const jsonMatch = /^json\/(\d{1,3})\.json$/i.exec(relative);
     if (jsonMatch && file.oid) remoteJsonOids[`json/${paddedSurah(Number(jsonMatch[1]))}.json`] = file.oid;
-    if (!treeAudioFormat) {
-      const audioMatch = new RegExp(`^audio/\\d{1,3}\\.(${AUDIO_EXTENSION_PATTERN})$`, 'i').exec(relative);
-      if (audioMatch) treeAudioFormat = audioMatch[1].toLowerCase();
+    const audioMatch = new RegExp(`^audio/(\\d{1,3})\\.(${AUDIO_EXTENSION_PATTERN})$`, 'i').exec(relative);
+    if (audioMatch) {
+      if (!treeAudioFormat) treeAudioFormat = audioMatch[2].toLowerCase();
+      if (file.lfsOid) remoteAudioHashes[String(Number(audioMatch[1]))] = file.lfsOid;
     }
   }
 
@@ -761,7 +797,8 @@ export async function openAndImportHfProject(
   let loaded = 0;
   onProgress?.(0, surahNumbers.length);
   const surahs = await mapWithConcurrency(surahNumbers, 6, async surahNumber => {
-    const urls = cloudUrls(repo, folder, audioFormat, surahNumber);
+    const urls = cloudUrls(repo, folder, audioFormat, surahNumber, remoteHead || undefined);
+    const streamUrls = cloudUrls(repo, folder, audioFormat, surahNumber);
     let document: ParsedSurahDocument;
     try {
       document = parseCloudSurahDocument(
@@ -774,7 +811,7 @@ export async function openAndImportHfProject(
     }
     loaded += 1;
     onProgress?.(loaded, surahNumbers.length);
-    return surahFromDocument(document, surahNumber, urls.audioUrl, project.status);
+    return surahFromDocument(document, surahNumber, streamUrls.audioUrl, project.status);
   }, signal);
 
   throwIfAborted(signal);
@@ -784,9 +821,6 @@ export async function openAndImportHfProject(
   // foreign collision. New entries get a real project_id.
   const identity = project.project_id || project.id || folder;
   const syncedHashes = await syncedHashesFor(surahs);
-  // Capture the current remote HEAD so the very first "Sync" is a one-request
-  // up-to-date check instead of a full tree comparison.
-  const remoteHead = await remoteHeadOid(repo, getHfToken()).catch(() => '');
   const projectData: AlignerProject = {
     id: identity,
     project_name: displayName,
@@ -808,6 +842,7 @@ export async function openAndImportHfProject(
       cloud_last_sync: new Date().toISOString(),
       cloud_synced_files: syncedHashes,
       cloud_remote_oids: remoteJsonOids,
+      cloud_audio_hashes: remoteAudioHashes,
     },
     surahs,
   };
@@ -946,12 +981,18 @@ function identityOf(project: AlignerProject): string {
 }
 
 async function remoteHeadOid(repo: string, token: string): Promise<string> {
-  for await (const commit of listCommits({
-    repo: { type: 'dataset', name: repo },
-    accessToken: token,
-    batchSize: 1,
-  })) {
-    return commit.oid;
+  try {
+    for await (const commit of listCommits({
+      repo: { type: 'dataset', name: repo },
+      accessToken: token,
+      batchSize: 1,
+    })) {
+      return commit.oid;
+    }
+  } catch (error) {
+    // An existing but still-empty dataset has no commits yet.
+    if (isHubNotFound(error)) return '';
+    throw error;
   }
   return '';
 }
@@ -1112,12 +1153,20 @@ function targetFolderFor(project: AlignerProject, options: UploadHfProjectOption
 async function readManifestDocument(
   repo: string,
   token: string,
+  revision?: string,
 ): Promise<{ entries: CloudReciterProject[]; raw: string | null }> {
-  const response = await fetch(`https://huggingface.co/datasets/${repo}/resolve/main/projects.json`, {
-    headers: { Authorization: `Bearer ${token}` },
-    // Never merge into a stale cached manifest: that is how entries vanish.
-    cache: 'no-store',
-  });
+  // Pin the manifest to the commit we are about to use as the commit parent.
+  // If HEAD moved afterwards the commit is rejected instead of silently
+  // dropping another client's manifest entry.
+  const ref = revision && revision.length > 0 ? revision : 'main';
+  const response = await fetch(
+    `https://huggingface.co/datasets/${repo}/resolve/${encodeURIComponent(ref)}/projects.json`,
+    {
+      headers: { Authorization: `Bearer ${token}` },
+      // Never merge into a stale cached manifest: that is how entries vanish.
+      cache: 'no-store',
+    },
+  );
   if (response.status === 404) return { entries: [], raw: null };
   if (!response.ok) throw new Error(`Could not read projects.json (HTTP ${response.status}).${authHint(response.status)}`);
 
@@ -1175,13 +1224,125 @@ function operationSize(operation: CommitOperation): number {
   return operation.content instanceof Blob ? operation.content.size || 0 : 0;
 }
 
+interface UploadProgressHint {
+  progressCallback: (progress: number) => void;
+  part?: number;
+  numParts?: number;
+}
+
+const multipartUploadTracking = new WeakMap<
+  (progress: number) => void,
+  { numParts: number; partsProgress: Record<number, number> }
+>();
+
+/**
+ * `fetch` with real upload progress.
+ *
+ * The Hub only reports upload progress through the non-standard `progressHint`
+ * option, and plain `fetch` ignores it. Routing those PUT/POST bodies through
+ * XMLHttpRequest gives byte-accurate progress (and makes stalls visible instead
+ * of freezing the bar for minutes during one large request).
+ *
+ * Every other request is forwarded untouched to the platform `fetch`.
+ */
+async function fetchWithUploadProgress(
+  input: RequestInfo | URL,
+  init?: RequestInit,
+  onActivity?: () => void,
+): Promise<Response> {
+  const hint = (init as (RequestInit & { progressHint?: UploadProgressHint }) | undefined)?.progressHint;
+  const body = init?.body;
+  const bodyIsSendable = typeof body === 'string'
+    || body instanceof ArrayBuffer
+    || ArrayBuffer.isView(body)
+    || body instanceof Blob
+    || (typeof File !== 'undefined' && body instanceof File);
+  const canTrack = Boolean(
+    hint
+    && init
+    && bodyIsSendable
+    && (init.method === 'PUT' || init.method === 'POST')
+    && typeof XMLHttpRequest !== 'undefined'
+    && typeof input === 'string',
+  );
+  if (!canTrack) {
+    const response = await fetch(input, init);
+    onActivity?.();
+    return response;
+  }
+
+  const progressHint = hint as UploadProgressHint;
+  const xhr = new XMLHttpRequest();
+  xhr.open(init!.method!, input as string, true);
+
+  if (init!.headers) {
+    new Headers(init!.headers).forEach((value, key) => {
+      if (key) xhr.setRequestHeader(key, value);
+    });
+  }
+
+  xhr.upload.addEventListener('progress', event => {
+    onActivity?.();
+    if (!event.lengthComputable || event.total <= 0) return;
+    if (progressHint.part !== undefined && progressHint.numParts !== undefined) {
+      let tracking = multipartUploadTracking.get(progressHint.progressCallback);
+      if (!tracking) {
+        tracking = { numParts: progressHint.numParts, partsProgress: {} };
+        multipartUploadTracking.set(progressHint.progressCallback, tracking);
+      }
+      tracking.partsProgress[progressHint.part] = event.loaded / event.total;
+      const total = Object.values(tracking.partsProgress).reduce((sum, value) => sum + value, 0);
+      progressHint.progressCallback(total >= tracking.numParts ? 0.9999999999 : total / tracking.numParts);
+      return;
+    }
+    progressHint.progressCallback(event.loaded === event.total ? 0.9999999999 : event.loaded / event.total);
+  });
+
+  const signal = init!.signal;
+  const onAbort = () => xhr.abort();
+  signal?.addEventListener('abort', onAbort, { once: true });
+  if (signal?.aborted) {
+    signal.removeEventListener('abort', onAbort);
+    throw new DOMException('Aborted', 'AbortError');
+  }
+
+  try {
+    return await new Promise<Response>((resolve, reject) => {
+      xhr.addEventListener('load', () => {
+        onActivity?.();
+        const headers = new Headers();
+        for (const line of xhr.getAllResponseHeaders().trim().split(/[\r\n]+/)) {
+          const index = line.indexOf(':');
+          if (index <= 0) continue;
+          headers.set(line.slice(0, index).trim(), line.slice(index + 1).trim());
+        }
+        resolve(new Response(xhr.responseText || null, {
+          status: xhr.status,
+          statusText: xhr.statusText,
+          headers,
+        }));
+      });
+      xhr.addEventListener('error', () => reject(new Error('Network error while uploading a file.')));
+      xhr.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
+      xhr.send(body as XMLHttpRequestBodyInit);
+    });
+  } finally {
+    signal?.removeEventListener('abort', onAbort);
+  }
+}
+
+/** Abort an upload that has made no progress for this long. */
+const UPLOAD_STALL_TIMEOUT_MS = 120_000;
+const UPLOAD_STALL_CHECK_MS = 2_000;
+
 /**
  * One atomic commit carrying upserts AND deletions, streamed with real progress.
  *
- * Xet (the Hub's chunk-deduplicating transfer protocol) is enabled by default.
- * Its WASM chunker is vendored inside @huggingface/hub, so no external runtime
- * is needed; both the web and Tauri CSPs must allow `wasm-unsafe-eval`. If a
- * webview still refuses to instantiate WASM, we retry once on the plain LFS path.
+ * We deliberately use the plain LFS/multipart transfer instead of Xet by default.
+ * Xet uploads one large xorb per request with no browser upload-progress events,
+ * which made a 20 MB file look frozen at ~10% for minutes; LFS multipart is the
+ * mature, resumable-by-part path. Files that did not change are already filtered
+ * out before this point, so no bandwidth is wasted either way.
  */
 async function commitOperationsWithProgress(
   repo: string,
@@ -1197,6 +1358,25 @@ async function commitOperationsWithProgress(
   const sizeByPath = new Map(operations.map(op => [operationPath(op), operationSize(op)]));
   const sent = new Map<string, number>();
   let reportedPercent = -1;
+  let lastActivityAt = Date.now();
+  let stalled = false;
+
+  const transferAbort = new AbortController();
+  const onCallerAbort = () => transferAbort.abort();
+  abortSignal?.addEventListener('abort', onCallerAbort, { once: true });
+  if (abortSignal?.aborted) transferAbort.abort();
+
+  const touchActivity = () => {
+    lastActivityAt = Date.now();
+  };
+
+  const stallTimer = setInterval(() => {
+    if (transferAbort.signal.aborted) return;
+    if (Date.now() - lastActivityAt >= UPLOAD_STALL_TIMEOUT_MS) {
+      stalled = true;
+      transferAbort.abort();
+    }
+  }, UPLOAD_STALL_CHECK_MS);
 
   const publish = (label: string, force = false) => {
     if (!onUploadProgress) return;
@@ -1210,6 +1390,8 @@ async function commitOperationsWithProgress(
     onUploadProgress({ percent, uploadedBytes: Math.round(uploadedBytes), totalBytes, label });
   };
 
+  const trackedFetch: typeof fetch = (input, init) => fetchWithUploadProgress(input, init, touchActivity);
+
   const run = async (useXet: boolean): Promise<CommitOutput | undefined> => {
     const iterator = commitIter({
       repo: { type: 'dataset', name: repo },
@@ -1220,11 +1402,13 @@ async function commitOperationsWithProgress(
       useXet,
       // SHA-256 off the main thread so editing stays responsive during a sync.
       useWebWorkers: true,
-      abortSignal,
+      fetch: trackedFetch,
+      abortSignal: transferAbort.signal,
     });
 
     while (true) {
       const next = await iterator.next();
+      touchActivity();
       if (next.done) return next.value;
       const event = next.value;
       if (event.event === 'phase') {
@@ -1251,13 +1435,15 @@ async function commitOperationsWithProgress(
 
   let result: CommitOutput | undefined;
   try {
-    result = await run(true);
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    if (!/wasm|webassembly|xet|shard|chunk/i.test(message) || abortSignal?.aborted) throw error;
-    onStatus?.('Fast transfer unavailable — using standard upload…');
-    sent.clear();
     result = await run(false);
+  } catch (error) {
+    if (stalled) {
+      throw new Error('Upload stalled with no progress for 2 minutes. Check your connection and try again.');
+    }
+    throw error;
+  } finally {
+    clearInterval(stallTimer);
+    abortSignal?.removeEventListener('abort', onCallerAbort);
   }
 
   onUploadProgress?.({ percent: 100, uploadedBytes: totalBytes, totalBytes, label: 'Committed' });
@@ -1311,13 +1497,33 @@ export async function uploadProjectToHfDataset(
       }
     }
 
-    options.onProgress?.('Checking destination folder…');
-    const manifestDocument = await readManifestDocument(repo, token);
+    options.onProgress?.('Reading the remote repository…');
+    // Branch from the latest commit and read the manifest pinned to that exact
+    // commit. This is race-free (the commit is rejected if HEAD moves) and it
+    // does not block when a *different* project was published in the meantime.
+    const head = await remoteHeadOid(repo, token);
+    if (options.expectedParentCommit && head && options.expectedParentCommit !== head && !options.force) {
+      return {
+        success: false,
+        folder,
+        conflict: true,
+        error: 'The dataset changed since your last sync. Pull the remote changes first, or overwrite them explicitly.',
+      };
+    }
+
+    const manifestDocument = await readManifestDocument(repo, token, head);
     const manifest = manifestDocument.entries;
+    const folderKey = folder.toLowerCase();
+    const nameKey = (project.project_name ?? '').trim().toLowerCase();
+    const explicitTargetFolder = Boolean(options.targetFolder);
     const existingIndex = manifest.findIndex(entry =>
-      entry.folder.toLowerCase() === folder.toLowerCase()
-      || entry.id.toLowerCase() === folder.toLowerCase()
-      || (Boolean(projectId) && entry.project_id === projectId));
+      entry.folder.toLowerCase() === folderKey
+      || entry.id.toLowerCase() === folderKey
+      || (Boolean(projectId) && entry.project_id === projectId)
+      // A new local project must never silently reuse an existing project's
+      // display name on its default folder; once an explicit new targetFolder
+      // (such as suggestedFolder) is chosen, allow publishing there cleanly.
+      || (!explicitTargetFolder && nameKey.length > 0 && (entry.project_name ?? '').trim().toLowerCase() === nameKey));
     const existingEntry = existingIndex >= 0 ? manifest[existingIndex] : undefined;
 
     if (!options.overwrite && existingEntry) {
@@ -1339,22 +1545,9 @@ export async function uploadProjectToHfDataset(
           folder,
           existingProject: existingEntry,
           suggestedFolder: uniqueFolderCandidate(folder, manifest),
-          error: `Folder "${folder}" belongs to another project (${existingEntry.project_name || 'unknown'}).`,
+          error: `"${existingEntry.project_name || existingEntry.folder}" already exists in this dataset. Publish to a new folder instead of overwriting it.`,
         };
       }
-    }
-
-    // Optimistic concurrency: refuse to silently overwrite a commit written by
-    // another client since our last successful sync.
-    const head = await remoteHeadOid(repo, token);
-    const expected = options.expectedParentCommit ?? project.settings?.cloud_commit_oid ?? '';
-    if (expected && head && expected !== head && !options.force) {
-      return {
-        success: false,
-        folder,
-        conflict: true,
-        error: 'The dataset changed since your last sync. Pull the remote changes first, or overwrite them explicitly.',
-      };
     }
 
     options.onProgress?.('Hashing local timings…');
@@ -1368,13 +1561,26 @@ export async function uploadProjectToHfDataset(
 
     options.onProgress?.('Comparing with published files…');
     // One recursive tree call gives every remote object id: enough to decide
-    // what changed without downloading a single file.
-    const remoteFiles = await listRepoFiles(repo, token, folder);
+    // what changed without downloading a single file. Pinned to `head`, so the
+    // diff and the manifest belong to the same commit.
+    const remoteFiles = await listRepoFiles(repo, token, folder, head);
     const remoteByPath = new Map(
       remoteFiles
         .filter(file => file.type === 'file')
         .map(file => [file.path, file] as const),
     );
+
+    // Even if projects.json is missing/stale, a brand-new unlinked local project
+    // must never silently overwrite or delete files in an occupied remote folder.
+    if (!isCloudOrigin && !options.overwrite && !existingEntry && remoteByPath.size > 0) {
+      return {
+        success: false,
+        collision: true,
+        folder,
+        suggestedFolder: uniqueFolderCandidate(folder, manifest),
+        error: `Folder "${folder}" already contains files on Hugging Face. Publish to a new folder instead of overwriting it.`,
+      };
+    }
 
     const jsonFiles = await mapWithConcurrency(surahs, 6, async surah => {
       const blob = canonicalSurahBlob(surah);
@@ -1385,6 +1591,56 @@ export async function uploadProjectToHfDataset(
         hash: await gitBlobOid(blob),
       };
     }, options.abortSignal);
+
+    // Non-fast-forward protection for this project: block pushing when Hugging
+    // Face has edits, additions, or deletions made after our last fetch/sync.
+    if (!options.force) {
+      const recordedRemoteOids = project.settings?.cloud_remote_oids ?? {};
+      const recordedSyncedFiles = project.settings?.cloud_synced_files ?? {};
+      const hasRecordedSnapshot = Object.keys(recordedRemoteOids).length > 0;
+      const changedOnRemote: string[] = [];
+
+      for (const file of jsonFiles) {
+        const rel = jsonRelativePath(file.surah.surah_number);
+        const remote = remoteByPath.get(file.path);
+        const recorded = recordedRemoteOids[rel];
+        if (!remote?.oid) {
+          // Remotely deleted after our last fetch while we still have it locally
+          // with edits (or at all if previously recorded).
+          if (recorded && recordedSyncedFiles[rel] !== file.hash) {
+            changedOnRemote.push(file.path);
+          }
+          continue;
+        }
+        if (file.hash && remote.oid === file.hash) continue;
+        // The remote object differs from the version recorded at our last sync.
+        if (recorded && recorded !== remote.oid) changedOnRemote.push(file.path);
+      }
+
+      if (hasRecordedSnapshot) {
+        for (const remote of remoteByPath.values()) {
+          const rel = relativeToFolder(remote.path, folder);
+          const match = rel ? /^json\/(\d{1,3})\.json$/i.exec(rel) : null;
+          if (!match) continue;
+          const number = Number(match[1]);
+          if (currentNumbers.has(number)) continue;
+          const recorded = recordedRemoteOids[jsonRelativePath(number)];
+          // Added remotely after fetch, or updated remotely before we deleted it locally.
+          if (!recorded || (remote.oid && recorded !== remote.oid)) {
+            changedOnRemote.push(remote.path);
+          }
+        }
+      }
+
+      if (changedOnRemote.length > 0) {
+        return {
+          success: false,
+          folder,
+          conflict: true,
+          error: `Hugging Face has a newer version of this project (${changedOnRemote.length} file(s) changed on the dataset). Refetch the latest project before syncing your edits.`,
+        };
+      }
+    }
 
     for (const file of jsonFiles) {
       const remote = remoteByPath.get(file.path);
@@ -1599,6 +1855,17 @@ export async function uploadProjectToHfDataset(
       return { success: false, folder, error: 'Sync cancelled.' };
     }
     const message = error instanceof Error ? error.message : String(error);
+    const statusCode = (error as { statusCode?: number } | null)?.statusCode;
+    // A commit rejected because HEAD moved is a benign, retryable conflict, not
+    // a corrupt state: nothing was written.
+    if (statusCode === 409 || statusCode === 412 || /non-fast-forward|parentCommit|parent commit|precondition|conflict/i.test(message)) {
+      return {
+        success: false,
+        folder,
+        conflict: true,
+        error: 'The dataset changed while publishing. Pull the remote changes, then publish again.',
+      };
+    }
     return { success: false, folder, error: message };
   }
 }
@@ -1721,7 +1988,7 @@ export async function syncProjectFromHf(
     }
 
     options.onProgress?.('Listing remote timing files…');
-    const remoteFiles = await listRepoFiles(repo, token, folder);
+    const remoteFiles = await listRepoFiles(repo, token, folder, head);
     const remoteJson = new Map<number, RepoFileEntry>();
     const remoteAudio = new Map<number, RepoFileEntry>();
     let treeAudioFormat = '';
@@ -1795,7 +2062,7 @@ export async function syncProjectFromHf(
     let loaded = 0;
     options.onDownloadProgress?.(0, toDownload.length);
     const documents = await mapWithConcurrency(toDownload, 6, async plan => {
-      const url = cloudUrls(repo, folder, audioFormat, plan.number).jsonUrl;
+      const url = cloudUrls(repo, folder, audioFormat, plan.number, head).jsonUrl;
       let document: ParsedSurahDocument;
       try {
         document = parseCloudSurahDocument(

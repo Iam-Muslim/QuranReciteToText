@@ -36,26 +36,29 @@
 
       <!-- Component Checklist for Setup Modes -->
       <div v-if="dialogMode !== 'app_update'" class="setup-checklist">
-        <div class="checklist-item" :class="{ 'done': currentProgress >= 30, 'active': currentProgress < 30 }">
+        <div class="checklist-item" :class="{ 'done': isPythonDone, 'active': !errorMessage && currentProgress < 25 }">
           <div class="check-bullet">
-            <CheckCircle2 v-if="currentProgress >= 30" :size="13" class="text-success" />
+            <CheckCircle2 v-if="isPythonDone" :size="13" class="text-success" />
+            <AlertTriangle v-else-if="hasPythonFailure" :size="13" class="text-danger" />
             <div v-else class="bullet-dot"></div>
           </div>
-          <span class="check-label">{{ dialogMode === 'app_init' ? 'Portable Python 3.14 Runtime (~10MB)' : 'Core Acoustic Aligner Libraries' }}</span>
+          <span class="check-label">Python 3.11 Runtime (~19 MB)</span>
         </div>
-        <div class="checklist-item" :class="{ 'done': currentProgress >= 70, 'active': currentProgress >= 30 && currentProgress < 70 }">
+        <div class="checklist-item" :class="{ 'done': isPackagesDone, 'active': !errorMessage && currentProgress >= 25 && currentProgress < 85 }">
           <div class="check-bullet">
-            <CheckCircle2 v-if="currentProgress >= 70" :size="13" class="text-success" />
+            <CheckCircle2 v-if="isPackagesDone" :size="13" class="text-success" />
+            <AlertTriangle v-else-if="hasPackagesFailure" :size="13" class="text-danger" />
             <div v-else class="bullet-dot"></div>
           </div>
-          <span class="check-label">{{ dialogMode === 'app_init' ? 'UI Engine & Media Server Packages' : 'Silero Voice Activity Detector' }}</span>
+          <span class="check-label">Alignment Packages (NumPy, ONNX, SciPy)</span>
         </div>
-        <div class="checklist-item" :class="{ 'done': isDone, 'active': currentProgress >= 70 && !isDone }">
+        <div class="checklist-item" :class="{ 'done': isModelsDone, 'active': !errorMessage && currentProgress >= 85 && !isDone }">
           <div class="check-bullet">
-            <CheckCircle2 v-if="isDone" :size="13" class="text-success" />
+            <CheckCircle2 v-if="isModelsDone" :size="13" class="text-success" />
+            <AlertTriangle v-else-if="hasModelsFailure" :size="13" class="text-danger" />
             <div v-else class="bullet-dot"></div>
           </div>
-          <span class="check-label">{{ dialogMode === 'app_init' ? 'Workspace Environment Ready' : 'Zipformer Arabic ONNX Acoustic Model (~72MB)' }}</span>
+          <span class="check-label">Speech Models &amp; Workspace Ready</span>
         </div>
       </div>
 
@@ -76,8 +79,52 @@
 
       <!-- Error Box -->
       <div v-if="errorMessage" class="error-box">
-        <AlertTriangle :size="14" />
+        <AlertTriangle :size="14" class="error-icon" />
         <span>{{ errorMessage }}</span>
+      </div>
+
+      <!-- Manual Recovery Cards when partial downloads failed -->
+      <div v-if="missingItems.length > 0 && !isDone" class="manual-recovery-list">
+        <div v-for="item in missingItems" :key="item.id" class="recovery-card">
+          <div class="recovery-header">
+            <span class="recovery-title">{{ item.title }}</span>
+          </div>
+          <p class="recovery-instructions">{{ item.instructions }}</p>
+          <p v-if="item.reason" class="recovery-reason">{{ item.reason }}</p>
+          <div v-if="item.target_dir || item.target_path" class="recovery-path">
+            <code>{{ item.target_dir || item.target_path }}</code>
+          </div>
+          <div class="recovery-actions">
+            <a
+              v-if="item.url && item.url.startsWith('http')"
+              :href="item.url"
+              target="_blank"
+              rel="noopener"
+              class="btn-mini btn-mini-primary"
+            >
+              <ExternalLink :size="12" />
+              <span>Download File</span>
+            </a>
+            <button
+              v-if="item.target_dir"
+              type="button"
+              class="btn-mini"
+              @click="openTargetFolder(item.target_dir)"
+            >
+              <FolderOpen :size="12" />
+              <span>Open Folder</span>
+            </button>
+            <button
+              v-if="item.target_dir || item.target_path"
+              type="button"
+              class="btn-mini"
+              @click="copyTargetText(item)"
+            >
+              <Copy :size="12" />
+              <span>{{ copiedItemId === item.id ? 'Copied' : 'Copy Path' }}</span>
+            </button>
+          </div>
+        </div>
       </div>
 
       <!-- Modal Footer -->
@@ -88,16 +135,18 @@
           @click="handleCancel" 
           :disabled="isDone"
         >
-          {{ isBusy ? 'Cancel' : 'Later' }}
+          {{ isBusy ? 'Hide' : 'Later' }}
         </button>
 
         <button 
           v-if="errorMessage && dialogMode === 'app_init' && !isDone" 
           class="btn btn-primary" 
           @click="retryAppInit"
+          :disabled="isRetrying"
         >
-          <RefreshCw :size="14" />
-          <span>Retry Setup</span>
+          <Loader2 v-if="isRetrying" class="animate-spin" :size="14" />
+          <RefreshCw v-else :size="14" />
+          <span>{{ isRetrying ? 'Retrying...' : 'Retry Setup' }}</span>
         </button>
 
         <button 
@@ -127,6 +176,7 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onUnmounted } from 'vue';
 import { versionService } from '../services/VersionService';
+import { revealInExplorer } from '../services/api';
 import { 
   X, 
   ArrowRight, 
@@ -135,26 +185,89 @@ import {
   AlertTriangle, 
   CheckCircle2, 
   Layers,
-  RefreshCw 
+  RefreshCw,
+  ExternalLink,
+  FolderOpen,
+  Copy
 } from 'lucide-vue-next';
 
 export type DialogMode = 'app_init' | 'app_update';
+
+export interface SetupMissingItem {
+  id: string;
+  title: string;
+  url: string;
+  target_path: string;
+  target_dir: string;
+  instructions: string;
+  reason: string;
+}
+
+interface EngineStatusPayload {
+  ready: boolean;
+  installing: boolean;
+  progress: number;
+  python: string;
+  message: string;
+  error: string;
+  missing_items?: SetupMissingItem[];
+}
 
 const visible = ref(false);
 const dialogMode = ref<DialogMode>('app_update');
 const setupProgress = ref(0);
 const setupStatusMessage = ref('');
 const errorMessage = ref('');
+const missingItems = ref<SetupMissingItem[]>([]);
+const copiedItemId = ref<string | null>(null);
 const isDone = ref(false);
+const isRetrying = ref(false);
 
 let abortController: AbortController | null = null;
 let unlistenFn: (() => void) | null = null;
+let autoCloseTimer: ReturnType<typeof setTimeout> | null = null;
+let copyResetTimer: ReturnType<typeof setTimeout> | null = null;
 
 const isBusy = computed(() => {
   if (dialogMode.value === 'app_update') {
     return versionService.updateState.value === 'downloading' || versionService.updateState.value === 'installing';
   }
-  return !isDone.value && setupProgress.value > 0 && setupProgress.value < 100;
+  return !isDone.value && !errorMessage.value && setupProgress.value > 0 && setupProgress.value < 100;
+});
+
+const missingIdSet = computed(() => new Set(missingItems.value.map((i) => i.id)));
+
+const hasPythonFailure = computed(() => {
+  if (!errorMessage.value) return false;
+  return missingIdSet.value.has('portable_python') || missingIdSet.value.has('python_venv');
+});
+
+const hasPackagesFailure = computed(() => {
+  if (!errorMessage.value) return false;
+  return hasPythonFailure.value || missingIdSet.value.has('python_deps') || missingIdSet.value.has('deps_marker');
+});
+
+const hasModelsFailure = computed(() => {
+  if (!errorMessage.value) return false;
+  return missingIdSet.value.has('silero_vad') || missingIdSet.value.has('zipformer_model') || missingIdSet.value.has('models_dir') || missingIdSet.value.has('project_root');
+});
+
+const isPythonDone = computed(() => {
+  if (isDone.value) return true;
+  if (errorMessage.value && missingItems.value.length > 0) return !hasPythonFailure.value;
+  return currentProgress.value >= 25;
+});
+
+const isPackagesDone = computed(() => {
+  if (isDone.value) return true;
+  if (errorMessage.value && missingItems.value.length > 0) return !hasPackagesFailure.value;
+  return currentProgress.value >= 85;
+});
+
+const isModelsDone = computed(() => {
+  if (isDone.value) return true;
+  if (errorMessage.value && missingItems.value.length > 0) return !hasModelsFailure.value;
+  return false;
 });
 
 const modalTitle = computed(() => {
@@ -203,14 +316,51 @@ function handleKeydown(e: KeyboardEvent) {
   }
 }
 
-onMounted(() => window.addEventListener('keydown', handleKeydown));
-onUnmounted(() => {
-  window.removeEventListener('keydown', handleKeydown);
+function clearTimersAndListeners() {
+  if (autoCloseTimer !== null) {
+    clearTimeout(autoCloseTimer);
+    autoCloseTimer = null;
+  }
+  if (copyResetTimer !== null) {
+    clearTimeout(copyResetTimer);
+    copyResetTimer = null;
+  }
   if (unlistenFn) {
     unlistenFn();
     unlistenFn = null;
   }
+}
+
+onMounted(() => window.addEventListener('keydown', handleKeydown));
+onUnmounted(() => {
+  window.removeEventListener('keydown', handleKeydown);
+  clearTimersAndListeners();
 });
+
+async function openTargetFolder(targetDir: string) {
+  if (!targetDir) return;
+  try {
+    await revealInExplorer(targetDir);
+  } catch (err) {
+    console.warn('Could not open target folder:', err);
+  }
+}
+
+async function copyTargetText(item: SetupMissingItem) {
+  const value = item.target_dir || item.target_path;
+  if (!value || typeof navigator === 'undefined' || !navigator.clipboard) return;
+  try {
+    await navigator.clipboard.writeText(value);
+    copiedItemId.value = item.id;
+    if (copyResetTimer !== null) clearTimeout(copyResetTimer);
+    copyResetTimer = setTimeout(() => {
+      copiedItemId.value = null;
+      copyResetTimer = null;
+    }, 1800);
+  } catch (err) {
+    console.warn('Could not copy path:', err);
+  }
+}
 
 function handleCancel() {
   if (abortController) {
@@ -220,24 +370,42 @@ function handleCancel() {
   close();
 }
 
-function open(mode: DialogMode = 'app_update') {
+function markSetupReady() {
+  if (isDone.value) return;
+  isDone.value = true;
+  errorMessage.value = '';
+  missingItems.value = [];
+  setupProgress.value = 100;
+  setupStatusMessage.value = 'Quran Recite Studio is ready!';
+  window.dispatchEvent(new CustomEvent('quran-engine-ready'));
+  if (autoCloseTimer !== null) clearTimeout(autoCloseTimer);
+  autoCloseTimer = setTimeout(() => {
+    autoCloseTimer = null;
+    close();
+    // Automatically check for app updates right after initial setup (QuranCaption pattern)
+    versionService.checkForUpdates();
+  }, 1200);
+}
+
+function open(mode: DialogMode = 'app_update', options?: { autoStart?: boolean }) {
+  clearTimersAndListeners();
   dialogMode.value = mode;
   visible.value = true;
   errorMessage.value = '';
+  missingItems.value = [];
+  copiedItemId.value = null;
   isDone.value = false;
+  isRetrying.value = false;
   setupProgress.value = 0;
   setupStatusMessage.value = '';
 
   if (mode === 'app_init') {
-    startAppInitListening();
+    startAppInitListening(Boolean(options?.autoStart));
   }
 }
 
 function close() {
-  if (unlistenFn) {
-    unlistenFn();
-    unlistenFn = null;
-  }
+  clearTimersAndListeners();
   visible.value = false;
 }
 
@@ -245,60 +413,119 @@ async function startUpdate() {
   await versionService.downloadAndInstall();
 }
 
+async function attachInstallListener() {
+  if (unlistenFn) return;
+  const { listen } = await import('@tauri-apps/api/event');
+  unlistenFn = await listen<{
+    message: string;
+    progress?: number;
+    ready?: boolean;
+    error?: string;
+    missing_items?: SetupMissingItem[];
+  }>('install-status', (event) => {
+    if (event.payload.error) {
+      errorMessage.value = event.payload.error;
+      missingItems.value = Array.isArray(event.payload.missing_items)
+        ? event.payload.missing_items
+        : [];
+      setupStatusMessage.value = 'Setup completed with missing components.';
+      return;
+    }
+    errorMessage.value = '';
+    missingItems.value = [];
+    setupStatusMessage.value = typeof event.payload.message === 'string' && event.payload.message.length > 0
+      ? event.payload.message
+      : 'Installing...';
+    if (typeof event.payload.progress === 'number') {
+      // Strictly monotonic during an active attempt
+      setupProgress.value = Math.max(setupProgress.value, event.payload.progress);
+    }
+    if (event.payload.ready || event.payload.progress === 100) {
+      markSetupReady();
+    }
+  });
+}
+
 /**
- * App Init: Listens to install-status emitted from Tauri Rust during first-run setup.
+ * App Init: Listens to install-status AND reconciles current Rust engine state
+ * so early startup errors or completions before mount are never missed.
  */
-async function startAppInitListening() {
-  setupStatusMessage.value = 'Preparing portable Python environment...';
+async function startAppInitListening(autoStartIfIdle: boolean) {
+  setupStatusMessage.value = 'Preparing Python environment...';
   setupProgress.value = 5;
 
   try {
     const isTauri = typeof window !== 'undefined' && (('__TAURI__' in (window as any)) || ('__TAURI_INTERNALS__' in (window as any)));
-    if (isTauri) {
-      const { listen } = await import('@tauri-apps/api/event');
-      unlistenFn = await listen<{ message: string; progress?: number; ready?: boolean; error?: string }>('install-status', (event) => {
-        if (event.payload.error) {
-          errorMessage.value = event.payload.error;
-          setupStatusMessage.value = 'Setup encountered an error. Please check internet connection.';
-          return;
-        }
-        setupStatusMessage.value = typeof event.payload.message === 'string' && event.payload.message.length > 0 ? event.payload.message : 'Installing...';
-        if (typeof event.payload.progress === 'number') {
-          // Strictly monotonic: progress only increases, never goes backward
-          setupProgress.value = Math.max(setupProgress.value, event.payload.progress);
-        }
-        if (event.payload.ready || event.payload.progress === 100) {
-          isDone.value = true;
-          setupProgress.value = 100;
-          setupStatusMessage.value = 'Quran Recite Studio is ready!';
-          setTimeout(() => {
-            close();
-            // Automatically check for app updates right after initial setup (QuranCaption pattern)
-            versionService.checkForUpdates();
-          }, 1200);
-        }
-      });
-    } else {
-      // In web dev mode, already ready
+    if (!isTauri) {
       setupProgress.value = 100;
       isDone.value = true;
       setupStatusMessage.value = 'Environment active in dev mode';
-      setTimeout(() => close(), 800);
+      autoCloseTimer = setTimeout(() => close(), 800);
+      return;
     }
+
+    await attachInstallListener();
+
+    const { invoke } = await import('@tauri-apps/api/core');
+    const status = await invoke<EngineStatusPayload>('get_engine_status');
+
+    if (status.ready) {
+      markSetupReady();
+      return;
+    }
+
+    if (status.installing) {
+      setupProgress.value = Math.max(5, status.progress || 5);
+      if (status.message) setupStatusMessage.value = status.message;
+      return;
+    }
+
+    if (status.error && !autoStartIfIdle) {
+      errorMessage.value = status.error;
+      missingItems.value = Array.isArray(status.missing_items) ? status.missing_items : [];
+      setupStatusMessage.value = 'Setup completed with missing components.';
+      return;
+    }
+
+    // Boot setup hasn't started / exited idle, or user explicitly clicked Setup -> trigger now.
+    await retryAppInit();
   } catch (err) {
     errorMessage.value = err instanceof Error && err.message.length > 0 ? err.message : 'Setup listener failed';
   }
 }
 
 async function retryAppInit() {
+  if (isRetrying.value) return;
+  isRetrying.value = true;
   errorMessage.value = '';
-  setupStatusMessage.value = 'Retrying engine setup...';
+  missingItems.value = [];
+  isDone.value = false;
+  setupStatusMessage.value = 'Preparing Python environment...';
   setupProgress.value = 5;
   try {
+    await attachInstallListener();
     const { invoke } = await import('@tauri-apps/api/core');
     await invoke('ensure_engine');
   } catch (err) {
-    errorMessage.value = err instanceof Error && err.message.length > 0 ? err.message : String(err);
+    const msg = err instanceof Error && err.message.length > 0 ? err.message : String(err);
+    if (!errorMessage.value) {
+      errorMessage.value = msg;
+    }
+    try {
+      const { invoke } = await import('@tauri-apps/api/core');
+      const status = await invoke<EngineStatusPayload>('get_engine_status');
+      if (status.ready) {
+        markSetupReady();
+        return;
+      }
+      if (Array.isArray(status.missing_items) && status.missing_items.length > 0) {
+        missingItems.value = status.missing_items;
+      }
+    } catch {
+      // Ignore secondary status query failures
+    }
+  } finally {
+    isRetrying.value = false;
   }
 }
 
@@ -324,14 +551,15 @@ defineExpose({
 
 .update-modal {
   width: 100%;
-  max-width: 460px;
+  max-width: 500px;
+  max-height: 90vh;
   background: var(--bg-surface);
   border: 1px solid var(--border-medium);
   border-radius: var(--radius-xl);
   box-shadow: var(--shadow-e4);
   display: flex;
   flex-direction: column;
-  overflow: hidden;
+  overflow-y: auto;
 }
 
 .modal-header {
@@ -539,9 +767,115 @@ defineExpose({
   color: #fda4af;
   font-size: var(--text-xs);
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 8px;
   animation: rise-in var(--dur-rise) var(--ease-spring) both;
+}
+
+.error-icon {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.manual-recovery-list {
+  margin: 10px 18px 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: 240px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.recovery-card {
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.recovery-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.recovery-title {
+  font-size: var(--text-xs);
+  font-weight: 700;
+  color: var(--text-main);
+}
+
+.recovery-instructions {
+  margin: 0;
+  font-size: 0.72rem;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.recovery-reason {
+  margin: 0;
+  font-size: 0.68rem;
+  color: #fda4af;
+  opacity: 0.9;
+  word-break: break-word;
+}
+
+.recovery-path {
+  padding: 5px 8px;
+  border-radius: var(--radius-xs);
+  background: rgba(0, 0, 0, 0.25);
+  border: 1px solid var(--border-subtle);
+  overflow-x: auto;
+}
+
+.recovery-path code {
+  font-family: var(--font-mono);
+  font-size: 0.68rem;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.recovery-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.btn-mini {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 9px;
+  border-radius: var(--radius-xs);
+  font-size: 0.7rem;
+  font-weight: 600;
+  text-decoration: none;
+  cursor: pointer;
+  color: var(--text-secondary);
+  background: var(--bg-surface-elevated);
+  border: 1px solid var(--border-subtle);
+  transition: filter var(--dur-fast) var(--ease-out),
+              color var(--dur-fast) var(--ease-out);
+}
+
+.btn-mini:hover {
+  filter: brightness(1.12);
+  color: var(--text-main);
+}
+
+.btn-mini-primary {
+  background: var(--accent-subtle);
+  border-color: var(--accent-border);
+  color: var(--accent-primary);
+}
+
+.text-danger {
+  color: #fda4af;
 }
 
 .modal-footer {

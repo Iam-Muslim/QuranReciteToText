@@ -484,9 +484,8 @@ pub fn run() {
         .setup(|app| {
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
-                if let Err(err) = engine_manager::start_engine(handle.clone(), false).await {
+                if let Err(err) = engine_manager::start_engine(handle, false).await {
                     eprintln!("[QuranReciteToText] Engine initialization error: {}", err);
-                    engine_manager::set_status_error(&handle, &err);
                 }
             });
             Ok(())

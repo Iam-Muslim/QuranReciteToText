@@ -125,19 +125,17 @@
         <div v-if="collision" class="notice notice-warn">
           <AlertTriangle :size="15" />
           <div>
-            <strong>Folder already belongs to another project.</strong>
-            <p>{{ collisionFolder }} is already used in this dataset.</p>
+            <strong>A project with this name already exists on Hugging Face.</strong>
+            <p>
+              <code>{{ collisionFolder }}</code> is already taken. Upload to a new folder
+              <code>{{ collisionSuggested }}</code> so nothing is overwritten.
+            </p>
             <div class="notice-actions">
-              <button
-                class="btn btn-warning"
-                :disabled="isUploading || !collisionSameId"
-                title="Only available when the folder belongs to this project"
-                @click="upload(true, collisionFolder)"
-              >
-                Replace my folder
+              <button class="btn btn-warning" :disabled="isBusy" @click="upload(false, collisionSuggested)">
+                Upload to {{ collisionSuggested }}
               </button>
-              <button class="btn btn-secondary" :disabled="isUploading" @click="upload(false, collisionSuggested)">
-                New version ({{ collisionSuggested }})
+              <button class="btn btn-secondary" :disabled="isBusy" @click="collision = false">
+                Cancel
               </button>
             </div>
           </div>
@@ -146,14 +144,14 @@
         <div v-if="conflict" class="notice notice-warn">
           <AlertTriangle :size="15" />
           <div>
-            <strong>Remote changed since your last sync.</strong>
-            <p>{{ error }}</p>
+            <strong>Hugging Face has a newer version of this project.</strong>
+            <p>{{ error || 'Syncing or pushing your edits is blocked while the remote dataset is newer. Refetch the latest version from Hugging Face first.' }}</p>
             <div class="notice-actions">
               <button class="btn btn-warning" :disabled="isBusy" @click="startSync()">
-                Pull remote changes
+                Refetch latest from Hugging Face
               </button>
-              <button class="btn btn-secondary" :disabled="isBusy" @click="upload(false, proposedFolder, true)">
-                Overwrite remote
+              <button class="btn btn-secondary" :disabled="isBusy" @click="openDatasetConfig">
+                Open Projects Hub
               </button>
             </div>
           </div>
@@ -191,7 +189,7 @@
           </div>
         </div>
 
-        <div v-if="error" class="notice notice-error">
+        <div v-if="error && !conflict" class="notice notice-error">
           <AlertTriangle :size="15" />
           <div><strong>Upload failed.</strong><p>{{ error }}</p></div>
         </div>
@@ -203,15 +201,21 @@
             v-if="isCloudOrigin"
             class="btn btn-secondary"
             :disabled="isBusy"
-            title="Download only the timing files that changed on the dataset"
+            title="Refetch only timing files that changed on Hugging Face"
             @click="startSync()"
           >
             <RefreshCw :size="14" :class="{ spin: isSyncing }" />
-            <span>{{ isSyncing ? 'Syncing…' : 'Sync from dataset' }}</span>
+            <span>{{ isSyncing ? 'Refetching…' : 'Refetch from dataset' }}</span>
           </button>
           <button class="btn btn-primary" :disabled="isBusy || !hasToken || surahCount === 0" @click="startUpload">
             <Loader2 v-if="isBusy" :size="14" class="spin" /><UploadCloud v-else :size="14" />
-            <span>{{ isUploading ? (uploadTotalBytes > 0 ? `Uploading ${uploadPercent}%` : 'Publishing…') : 'Publish to Hugging Face' }}</span>
+            <span>
+              {{
+                isUploading
+                  ? (uploadTotalBytes > 0 ? `Syncing ${uploadPercent}%` : 'Syncing…')
+                  : (isCloudOrigin ? 'Sync Changes to Hugging Face' : 'Publish to Hugging Face')
+              }}
+            </span>
           </button>
         </footer>
       </div>
@@ -274,7 +278,6 @@ const error = ref('');
 const collision = ref(false);
 const collisionFolder = ref('');
 const collisionSuggested = ref('');
-const collisionSameId = ref(false);
 const conflict = ref(false);
 const syncSummary = ref<{ updated: number; removed: number; unchanged: number } | null>(null);
 const isSyncing = ref(false);
@@ -405,7 +408,6 @@ function resetUpload() {
   collision.value = false;
   collisionFolder.value = '';
   collisionSuggested.value = '';
-  collisionSameId.value = false;
   conflict.value = false;
   syncSummary.value = null;
   syncDecision.value = false;
@@ -496,7 +498,6 @@ async function upload(overwrite: boolean, folder: string, force = false) {
       token: currentHfToken.value,
       uploadAudio: includeAudio.value,
       projectId: projectIdentity(),
-      expectedParentCommit: project.value.settings?.cloud_commit_oid,
       force,
       abortSignal: uploadAbort.signal,
       onProgress: status => { progress.value = status; },
@@ -527,7 +528,6 @@ async function upload(overwrite: boolean, folder: string, force = false) {
       collision.value = true;
       collisionFolder.value = result.folder;
       collisionSuggested.value = result.suggestedFolder ?? '';
-      collisionSameId.value = result.existingProject?.project_id === projectIdentity();
     } else if (result.conflict) {
       conflict.value = true;
       error.value = result.error || 'The remote dataset changed since your last sync.';

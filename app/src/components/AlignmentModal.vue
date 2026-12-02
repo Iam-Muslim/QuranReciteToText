@@ -634,7 +634,7 @@
               type="button"
               class="btn-run"
               :disabled="filesQueue.length === 0 || !selectedRiwayah"
-              @click="startFilesAlignmentQueue"
+              @click="handleStartFilesAlign"
             >
               <span>{{ filesQueue.length > 1 ? `Align ${filesQueue.length} files` : 'Start alignment' }}</span>
             </button>
@@ -644,7 +644,7 @@
               type="button"
               class="btn-run"
               :disabled="!dirPath || scannedFiles.length === 0 || !selectedRiwayah"
-              @click="startDirAlignment"
+              @click="handleStartDirAlign"
             >
               <span>{{ scannedFiles.length > 1 ? `Align ${scannedFiles.length} files` : 'Start alignment' }}</span>
             </button>
@@ -767,12 +767,39 @@ function handleEscape(e: KeyboardEvent) {
   if (e.key === 'Escape' && visible.value && !isRunning.value) close();
 }
 
-onMounted(() => {
+function handleEngineReady() {
+  engineMissing.value = false;
+  if (errorMessage.value.includes('Local alignment engine is not installed')) {
+    errorMessage.value = '';
+  }
+}
+
+let unlistenEngineStatus: (() => void) | null = null;
+
+onMounted(async () => {
   window.addEventListener('keydown', handleEscape);
+  window.addEventListener('quran-engine-ready', handleEngineReady);
+  if (isTauri) {
+    try {
+      const { listen } = await import('@tauri-apps/api/event');
+      unlistenEngineStatus = await listen<{ ready?: boolean }>('engine-status', (event) => {
+        if (event.payload?.ready) {
+          handleEngineReady();
+        }
+      });
+    } catch {
+      // ignore listener error in non-tauri test contexts
+    }
+  }
 });
 
 onUnmounted(() => {
   window.removeEventListener('keydown', handleEscape);
+  window.removeEventListener('quran-engine-ready', handleEngineReady);
+  if (unlistenEngineStatus) {
+    unlistenEngineStatus();
+    unlistenEngineStatus = null;
+  }
   alignment.cleanup();
 });
 
@@ -884,6 +911,32 @@ const missingEngineBanner = computed(() => engineMissing.value && activeMode.val
 
 function requestEngineSetup() {
   window.dispatchEvent(new CustomEvent('quran-open-setup'));
+}
+
+async function ensureEngineBeforeAlign(): Promise<boolean> {
+  if (!isTauri) return true;
+  try {
+    const installed = await isEngineInstalled();
+    engineMissing.value = !installed;
+    if (!installed) {
+      errorMessage.value = 'Local alignment engine is not installed yet. Complete Setup first, or use Import Timing.';
+      requestEngineSetup();
+      return false;
+    }
+    return true;
+  } catch {
+    return true;
+  }
+}
+
+async function handleStartFilesAlign() {
+  if (!(await ensureEngineBeforeAlign())) return;
+  await startFilesAlignmentQueue();
+}
+
+async function handleStartDirAlign() {
+  if (!(await ensureEngineBeforeAlign())) return;
+  await startDirAlignment();
 }
 
 function open() {

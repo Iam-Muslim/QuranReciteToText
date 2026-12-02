@@ -3,9 +3,9 @@
 //! NO FastAPI server. NO ports. NO HTTP.
 //!
 //! Rust owns:
-//!   - Python env resolution (system → portable download → venv)
-//!   - pip streaming install
-//!   - Model downloads
+//!   - Python env resolution (existing portable -> portable download -> validated system fallback -> isolated venv)
+//!   - pip streaming install (unbuffered, timeouts, retries)
+//!   - Model verification/downloads (bundled resources or writable app_data/models)
 //!   - Spawning the aligner script (`local_word_timing_segmenter.py`) directly
 //!     and forwarding stdout/stderr as Tauri events
 
@@ -32,25 +32,49 @@ pub const MAX_PYTHON_MINOR: u8 = 12;
 /// successfully installed, so readiness checks never report a half-built env.
 const DEPENDENCIES_MARKER: &str = ".word_timing_deps_ready";
 
+const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+const DOWNLOAD_CHUNK_TIMEOUT: Duration = Duration::from_secs(30);
+const DOWNLOAD_MAX_ATTEMPTS: usize = 3;
+const SYSTEM_PYTHON_OVERRIDE_FILE: &str = "engine_python_override.txt";
+
 // ── Global state ─────────────────────────────────────────────────────────────
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SetupMissingItem {
+    pub id: String,
+    pub title: String,
+    pub url: String,
+    pub target_path: String,
+    pub target_dir: String,
+    pub instructions: String,
+    pub reason: String,
+}
 
 struct EngineGlobalState {
     /// The active alignment child process (if any).
     child: Mutex<Option<Child>>,
     ready: AtomicBool,
+    installing: AtomicBool,
     progress: Mutex<u8>,
     python_exe: Mutex<String>,
     status_message: Mutex<String>,
+    last_error: Mutex<String>,
+    missing_items: Mutex<Vec<SetupMissingItem>>,
 }
 
 lazy_static! {
     static ref STATE: EngineGlobalState = EngineGlobalState {
         child: Mutex::new(None),
         ready: AtomicBool::new(false),
+        installing: AtomicBool::new(false),
         progress: Mutex::new(0),
         python_exe: Mutex::new(String::new()),
         status_message: Mutex::new("Engine uninitialized".to_string()),
+        last_error: Mutex::new(String::new()),
+        missing_items: Mutex::new(Vec::new()),
     };
+    /// Serializes `start_engine` so startup setup and user-triggered retries never race.
+    static ref SETUP_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::new(());
 }
 
 // ── Status helpers ────────────────────────────────────────────────────────────
@@ -58,23 +82,98 @@ lazy_static! {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EngineStatus {
     pub ready: bool,
+    pub installing: bool,
+    pub progress: u8,
     pub python: String,
     pub message: String,
+    pub error: String,
+    pub missing_items: Vec<SetupMissingItem>,
 }
 
 pub fn get_engine_status() -> EngineStatus {
     EngineStatus {
         ready: STATE.ready.load(Ordering::Relaxed),
+        installing: STATE.installing.load(Ordering::Relaxed),
+        progress: *STATE.progress.lock().unwrap(),
         python: STATE.python_exe.lock().unwrap().clone(),
         message: STATE.status_message.lock().unwrap().clone(),
+        error: STATE.last_error.lock().unwrap().clone(),
+        missing_items: STATE.missing_items.lock().unwrap().clone(),
     }
+}
+
+fn emit_status_events(
+    app: Option<&AppHandle>,
+    msg: &str,
+    progress: u8,
+    ready: bool,
+    error: Option<&str>,
+    missing_items: &[SetupMissingItem],
+) {
+    if let Some(handle) = app {
+        let installing = STATE.installing.load(Ordering::Relaxed);
+        let _ = handle.emit(
+            "engine-status",
+            serde_json::json!({
+                "ready": ready,
+                "installing": installing,
+                "message": msg,
+                "progress": progress,
+                "error": error.unwrap_or(""),
+                "missing_items": missing_items
+            }),
+        );
+        let mut install_payload = serde_json::json!({
+            "message": msg,
+            "progress": progress,
+            "ready": ready,
+            "missing_items": missing_items
+        });
+        if let Some(err) = error {
+            if let Some(obj) = install_payload.as_object_mut() {
+                obj.insert("error".to_string(), serde_json::json!(err));
+                obj.insert(
+                    "message".to_string(),
+                    serde_json::json!(format!("Setup error: {}", err)),
+                );
+            }
+        }
+        let _ = handle.emit("install-status", install_payload);
+    }
+}
+
+pub fn reset_setup_state(app: Option<&AppHandle>, msg: &str, progress: u8) {
+    if let Ok(mut m) = STATE.status_message.lock() {
+        *m = msg.to_string();
+    }
+    if let Ok(mut e) = STATE.last_error.lock() {
+        e.clear();
+    }
+    if let Ok(mut items) = STATE.missing_items.lock() {
+        items.clear();
+    }
+    if let Ok(mut p) = STATE.progress.lock() {
+        *p = progress;
+    }
+    STATE.ready.store(false, Ordering::Relaxed);
+    STATE.installing.store(true, Ordering::Relaxed);
+    emit_status_events(app, msg, progress, false, None, &[]);
 }
 
 pub fn set_status_progress(app: Option<&AppHandle>, msg: &str, progress: u8, ready: bool) {
     if let Ok(mut m) = STATE.status_message.lock() {
         *m = msg.to_string();
     }
+    if let Ok(mut e) = STATE.last_error.lock() {
+        e.clear();
+    }
+    if ready {
+        if let Ok(mut items) = STATE.missing_items.lock() {
+            items.clear();
+        }
+    }
     STATE.ready.store(ready, Ordering::Relaxed);
+    STATE.installing.store(!ready, Ordering::Relaxed);
 
     let mut eff_p = progress;
     if let Ok(mut p) = STATE.progress.lock() {
@@ -89,40 +188,29 @@ pub fn set_status_progress(app: Option<&AppHandle>, msg: &str, progress: u8, rea
         }
     }
 
-    if let Some(handle) = app {
-        let _ = handle.emit(
-            "engine-status",
-            serde_json::json!({
-                "ready": ready,
-                "message": msg,
-                "progress": eff_p
-            }),
-        );
-        let _ = handle.emit(
-            "install-status",
-            serde_json::json!({
-                "message": msg,
-                "progress": eff_p,
-                "ready": ready
-            }),
-        );
-    }
+    emit_status_events(app, msg, eff_p, ready, None, &[]);
 }
 
-pub fn set_status_error(app: &AppHandle, err_msg: &str) {
+pub fn set_status_error_with_items(
+    app: &AppHandle,
+    err_msg: &str,
+    missing_items: Vec<SetupMissingItem>,
+) {
     if let Ok(mut m) = STATE.status_message.lock() {
         *m = err_msg.to_string();
     }
+    if let Ok(mut e) = STATE.last_error.lock() {
+        *e = err_msg.to_string();
+    }
+    if let Ok(mut items) = STATE.missing_items.lock() {
+        *items = missing_items.clone();
+    }
+    if let Ok(mut p) = STATE.progress.lock() {
+        *p = 0;
+    }
     STATE.ready.store(false, Ordering::Relaxed);
-    let _ = app.emit(
-        "install-status",
-        serde_json::json!({
-            "message": format!("Setup error: {}", err_msg),
-            "progress": 0,
-            "ready": false,
-            "error": err_msg
-        }),
-    );
+    STATE.installing.store(false, Ordering::Relaxed);
+    emit_status_events(Some(app), err_msg, 0, false, Some(err_msg), &missing_items);
 }
 
 // ── Aligner script resolution ────────────────────────────────────────────────
@@ -140,100 +228,133 @@ const WORD_TIMING_REQUIREMENTS_RESOURCE: &str = "python/word_timing_requirements
 /// Order: bundled Tauri resource (production builds) → source-tree checkout
 /// next to this crate (development). No other fallbacks are assumed.
 fn resolve_aligner_script(app_handle: &AppHandle) -> Result<PathBuf, String> {
-    if let Ok(resource) = app_handle.path().resolve(ALIGNER_SCRIPT_RESOURCE, BaseDirectory::Resource) {
+    if let Ok(resource) = app_handle
+        .path()
+        .resolve(ALIGNER_SCRIPT_RESOURCE, BaseDirectory::Resource)
+    {
         if resource.is_file() {
             return Ok(resource);
         }
     }
-    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("python").join(ALIGNER_SCRIPT_NAME);
+    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("python")
+        .join(ALIGNER_SCRIPT_NAME);
     if source.is_file() {
         return Ok(source);
     }
-    Err(format!("Could not locate aligner script `{}`", ALIGNER_SCRIPT_NAME))
+    Err(format!(
+        "Could not locate aligner script `{}`",
+        ALIGNER_SCRIPT_NAME
+    ))
 }
 
 /// Resolves the pip requirements file for the aligner runtime.
 fn resolve_word_timing_requirements(app_handle: &AppHandle) -> Result<PathBuf, String> {
-    if let Ok(resource) = app_handle.path().resolve(WORD_TIMING_REQUIREMENTS_RESOURCE, BaseDirectory::Resource) {
+    if let Ok(resource) = app_handle
+        .path()
+        .resolve(WORD_TIMING_REQUIREMENTS_RESOURCE, BaseDirectory::Resource)
+    {
         if resource.is_file() {
             return Ok(resource);
         }
     }
-    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("python").join(WORD_TIMING_REQUIREMENTS_NAME);
+    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("python")
+        .join(WORD_TIMING_REQUIREMENTS_NAME);
     if source.is_file() {
         return Ok(source);
     }
-    Err(format!("Could not locate `{}`", WORD_TIMING_REQUIREMENTS_NAME))
+    Err(format!(
+        "Could not locate `{}`",
+        WORD_TIMING_REQUIREMENTS_NAME
+    ))
 }
 
 // ── Python resolution ─────────────────────────────────────────────────────────
 
 /// Runs a command with a hard timeout, capturing stdout/stderr.
 ///
-/// Some interpreter candidates (notably the Microsoft Store `python.exe` /
-/// `python3.exe` App Execution Aliases) can hang or open the Store window
-/// instead of exiting, which would otherwise stall engine startup for minutes.
+/// Drains stdout and stderr concurrently on reader threads so pipes never
+/// deadlock on large output, and kills the child if the timeout expires.
 fn run_command_with_timeout(cmd: &mut Command, timeout: Duration) -> Option<std::process::Output> {
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
     let mut child = cmd.spawn().ok()?;
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let out_handle = std::thread::spawn(move || -> Vec<u8> {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        if let Some(mut s) = stdout_pipe {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || -> Vec<u8> {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        if let Some(mut s) = stderr_pipe {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
+
     let started = Instant::now();
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => return child.wait_with_output().ok(),
+            Ok(Some(st)) => break Some(st),
             Ok(None) => {
                 if started.elapsed() > timeout {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return None;
+                    break None;
                 }
                 std::thread::sleep(Duration::from_millis(25));
             }
             Err(_) => {
                 let _ = child.kill();
-                return None;
+                break None;
             }
         }
-    }
+    };
+
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
+
+    status.map(|st| std::process::Output {
+        status: st,
+        stdout,
+        stderr,
+    })
 }
 
-/// Detects the tiny Microsoft Store "App Execution Alias" stubs on PATH
-/// (e.g. `%LOCALAPPDATA%\Microsoft\WindowsApps\python.exe`). Launching them
-/// can pop up the Microsoft Store and stall for a long time, so they are
-/// skipped while probing for a usable system Python.
-fn is_windows_store_stub_alias(name: &str) -> bool {
+fn is_windows_apps_path(path: &Path) -> bool {
     #[cfg(target_os = "windows")]
     {
-        let exe_name = format!("{}.exe", name);
-        let path_var = std::env::var("PATH").unwrap_or_default();
-        for dir in path_var.split(';') {
-            let trimmed = dir.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let candidate = Path::new(trimmed).join(&exe_name);
-            if candidate.is_file() {
-                let len = fs::metadata(&candidate).map(|m| m.len()).unwrap_or(0);
-                let lower = candidate.to_string_lossy().to_lowercase();
-                return lower.contains("\\windowsapps\\") && len < 100_000;
-            }
-        }
-        false
+        path.to_string_lossy()
+            .to_lowercase()
+            .contains("\\windowsapps\\")
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = name;
+        let _ = path;
         false
     }
 }
 
+fn python_version_meets_min(major: u8, minor: u8) -> bool {
+    major == MIN_PYTHON_MAJOR && minor >= MIN_PYTHON_MINOR && minor <= MAX_PYTHON_MINOR
+}
+
 pub fn read_python_version(python_exe: &Path) -> Option<(u8, u8, u8)> {
-    let check_script =
-        "import json,sys; print(json.dumps({'major':sys.version_info[0],'minor':sys.version_info[1],'patch':sys.version_info[2]}))";
+    let check_script = "import json,sys; print(json.dumps({'major':sys.version_info[0],'minor':sys.version_info[1],'patch':sys.version_info[2]}))";
     let mut cmd = Command::new(python_exe);
     cmd.args(["-c", check_script]);
+    cmd.env("PYTHONUTF8", "1");
     configure_command_no_window(&mut cmd);
-    let output = run_command_with_timeout(&mut cmd, Duration::from_secs(10))?;
+    let output = run_command_with_timeout(&mut cmd, Duration::from_secs(5))?;
     if !output.status.success() {
         return None;
     }
@@ -246,51 +367,152 @@ pub fn read_python_version(python_exe: &Path) -> Option<(u8, u8, u8)> {
     ))
 }
 
-fn python_version_meets_min(major: u8, minor: u8) -> bool {
-    major == MIN_PYTHON_MAJOR && minor >= MIN_PYTHON_MINOR && minor <= MAX_PYTHON_MINOR
+/// Validates that `python_exe` is a real, working 64-bit Python 3.10–3.12
+/// interpreter with `ssl`, `venv`, and `ensurepip`/`pip` usable for creating
+/// an isolated virtual environment.
+fn validate_base_python(python_exe: &Path) -> Option<PathBuf> {
+    if is_windows_apps_path(python_exe) {
+        return None;
+    }
+
+    let check_script = "import json,struct,sys,ssl,venv,ensurepip; print(json.dumps({'exe':sys.executable,'major':sys.version_info[0],'minor':sys.version_info[1],'bits':struct.calcsize('P')*8}))";
+    let mut cmd = Command::new(python_exe);
+    cmd.args(["-c", check_script]);
+    cmd.env("PYTHONUTF8", "1");
+    configure_command_no_window(&mut cmd);
+    let output = run_command_with_timeout(&mut cmd, Duration::from_secs(5))?;
+    if !output.status.success() {
+        return None;
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let parsed: serde_json::Value = serde_json::from_str(&stdout).ok()?;
+    let major = parsed.get("major")?.as_u64()? as u8;
+    let minor = parsed.get("minor")?.as_u64()? as u8;
+    let bits = parsed.get("bits")?.as_u64()?;
+    let exe_str = parsed.get("exe")?.as_str()?;
+
+    if !python_version_meets_min(major, minor) {
+        return None;
+    }
+    #[cfg(target_pointer_width = "64")]
+    if bits != 64 {
+        return None;
+    }
+    #[cfg(not(target_pointer_width = "64"))]
+    let _ = bits;
+
+    let resolved = PathBuf::from(exe_str);
+    if is_windows_apps_path(&resolved) || !resolved.is_file() {
+        return None;
+    }
+
+    Some(resolved)
 }
 
-pub fn resolve_system_python() -> Option<PathBuf> {
-    let candidates = if cfg!(target_os = "windows") {
-        vec!["python3.12", "python3.11", "python3.10", "python3.13", "python3.14", "python", "python3"]
-    } else if cfg!(target_os = "macos") {
-        vec![
-            "/opt/homebrew/bin/python3.12",
-            "/opt/homebrew/bin/python3.11",
-            "/opt/homebrew/bin/python3.10",
-            "/opt/homebrew/bin/python3.13",
-            "/usr/local/bin/python3.12",
-            "/usr/local/bin/python3.11",
-            "python3.12",
-            "python3.11",
-            "python3",
-            "python",
-        ]
-    } else {
-        vec!["python3.12", "python3.11", "python3.10", "python3.13", "python3", "python"]
-    };
+#[cfg(target_os = "windows")]
+fn collect_windows_python_candidates() -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    let path_var = std::env::var("PATH").unwrap_or_default();
+    let names = [
+        "python3.12.exe",
+        "python3.11.exe",
+        "python3.10.exe",
+        "python.exe",
+        "python3.exe",
+    ];
 
-    for candidate in candidates {
-        // Skip broken Microsoft Store aliases that hang or open the Store.
-        if is_windows_store_stub_alias(candidate) {
+    for dir in path_var.split(';') {
+        let trimmed = dir.trim();
+        if trimmed.is_empty() {
             continue;
         }
-        let mut cmd = Command::new(candidate);
-        cmd.args(["-c", "import sys; print(sys.executable)"]);
-        configure_command_no_window(&mut cmd);
-        if let Some(output) = run_command_with_timeout(&mut cmd, Duration::from_secs(10)) {
-            if output.status.success() {
-                let exe_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                let exe_path = PathBuf::from(&exe_str);
-                if let Some((major, minor, _)) = read_python_version(&exe_path) {
-                    if python_version_meets_min(major, minor) {
-                        return Some(exe_path);
+        let dir_path = Path::new(trimmed);
+        if is_windows_apps_path(dir_path) {
+            continue;
+        }
+        for name in names {
+            let candidate = dir_path.join(name);
+            // Use symlink_metadata so NTFS AppExecLink reparse points never get treated as normal files.
+            if let Ok(meta) = fs::symlink_metadata(&candidate) {
+                if meta.is_file() && meta.len() > 10_000 {
+                    candidates.push(candidate);
+                }
+            }
+        }
+    }
+
+    // Also query the Windows Python Launcher (`py -0p`) if available, skipping WindowsApps stubs.
+    let mut py_cmd = Command::new("py");
+    py_cmd.args(["-0p"]);
+    configure_command_no_window(&mut py_cmd);
+    if let Some(output) = run_command_with_timeout(&mut py_cmd, Duration::from_secs(3)) {
+        if output.status.success() {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            for line in stdout.lines() {
+                if let Some(idx) = line.to_lowercase().find("python.exe") {
+                    let prefix = &line[..idx + "python.exe".len()];
+                    if let Some(drive_idx) = prefix.find(":\\") {
+                        if drive_idx >= 1 {
+                            let path_str = prefix[drive_idx - 1..].trim();
+                            let p = PathBuf::from(path_str);
+                            if !is_windows_apps_path(&p) && p.is_file() {
+                                candidates.push(p);
+                            }
+                        }
                     }
                 }
             }
         }
     }
-    None
+
+    candidates
+}
+
+pub fn resolve_system_python() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        for candidate in collect_windows_python_candidates() {
+            if let Some(valid) = validate_base_python(&candidate) {
+                return Some(valid);
+            }
+        }
+        None
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let candidates = if cfg!(target_os = "macos") {
+            vec![
+                "/opt/homebrew/bin/python3.12",
+                "/opt/homebrew/bin/python3.11",
+                "/opt/homebrew/bin/python3.10",
+                "/usr/local/bin/python3.12",
+                "/usr/local/bin/python3.11",
+                "/usr/local/bin/python3.10",
+                "python3.12",
+                "python3.11",
+                "python3.10",
+                "python3",
+                "python",
+            ]
+        } else {
+            vec![
+                "python3.12",
+                "python3.11",
+                "python3.10",
+                "python3",
+                "python",
+            ]
+        };
+
+        for candidate in candidates {
+            if let Some(valid) = validate_base_python(Path::new(candidate)) {
+                return Some(valid);
+            }
+        }
+        None
+    }
 }
 
 pub fn get_portable_python_root(app_handle: &AppHandle) -> Result<PathBuf, String> {
@@ -352,17 +574,20 @@ pub fn get_portable_python_download_info() -> Result<(&'static str, &'static str
 
 // ── Download helper ───────────────────────────────────────────────────────────
 
-async fn download_binary_file<F>(
+async fn download_binary_file_once<F>(
+    client: &reqwest::Client,
     url: &str,
     destination_path: &Path,
-    mut on_progress: F,
+    on_progress: &mut F,
 ) -> Result<(), String>
 where
     F: FnMut(u64, Option<u64>),
 {
-    let response = reqwest::get(url)
+    let response = tokio::time::timeout(DOWNLOAD_CHUNK_TIMEOUT, client.get(url).send())
         .await
+        .map_err(|_| format!("Timed out connecting to '{}'", url))?
         .map_err(|e| format!("Failed to download '{}': {}", url, e))?;
+
     if !response.status().is_success() {
         return Err(format!(
             "Failed to download '{}': HTTP {}",
@@ -376,37 +601,67 @@ where
     on_progress(0, total);
 
     let temp_path = destination_path.with_extension("download");
+    let _ = tokio::fs::remove_file(&temp_path).await;
+
     let mut file = tokio::fs::File::create(&temp_path)
         .await
         .map_err(|e| format!("Failed to create file: {}", e))?;
 
     let mut response = response;
-    let mut last_emit = std::time::Instant::now();
+    let mut last_emit = Instant::now();
     use tokio::io::AsyncWriteExt;
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|e| format!("Failed to read chunk from '{}': {}", url, e))?
-    {
+
+    loop {
+        let chunk_res = tokio::time::timeout(DOWNLOAD_CHUNK_TIMEOUT, response.chunk())
+            .await
+            .map_err(|_| {
+                let _ = std::fs::remove_file(&temp_path);
+                format!("Timed out reading data from '{}'", url)
+            })?;
+
+        let maybe_chunk = chunk_res.map_err(|e| {
+            let _ = std::fs::remove_file(&temp_path);
+            format!("Failed to read chunk from '{}': {}", url, e)
+        })?;
+
+        let Some(chunk) = maybe_chunk else {
+            break;
+        };
+
         file.write_all(&chunk)
             .await
             .map_err(|e| format!("Failed to write chunk: {}", e))?;
         downloaded += chunk.len() as u64;
-        if last_emit.elapsed() >= std::time::Duration::from_millis(150) {
+        if last_emit.elapsed() >= Duration::from_millis(150) {
             on_progress(downloaded, total);
-            last_emit = std::time::Instant::now();
+            last_emit = Instant::now();
         }
     }
+
     file.flush()
         .await
         .map_err(|e| format!("Failed to flush: {}", e))?;
     drop(file);
 
-    on_progress(downloaded, total.or(Some(downloaded)));
-
     if downloaded == 0 {
         let _ = tokio::fs::remove_file(&temp_path).await;
         return Err(format!("Downloaded file from '{}' is empty", url));
+    }
+
+    if let Some(expected_total) = total {
+        if downloaded < expected_total {
+            let _ = tokio::fs::remove_file(&temp_path).await;
+            return Err(format!(
+                "Incomplete download from '{}' ({} of {} bytes)",
+                url, downloaded, expected_total
+            ));
+        }
+    }
+
+    on_progress(downloaded, total.or(Some(downloaded)));
+
+    if destination_path.exists() {
+        let _ = tokio::fs::remove_file(destination_path).await;
     }
 
     tokio::fs::rename(&temp_path, destination_path)
@@ -416,23 +671,131 @@ where
     Ok(())
 }
 
+async fn download_binary_file<F>(
+    url: &str,
+    destination_path: &Path,
+    mut on_progress: F,
+) -> Result<(), String>
+where
+    F: FnMut(u64, Option<u64>),
+{
+    let client = reqwest::Client::builder()
+        .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT)
+        .user_agent("QuranRecite2Text/1.0")
+        .build()
+        .map_err(|e| format!("Failed to create HTTP client: {}", e))?;
+
+    let mut last_err = String::new();
+    for attempt in 1..=DOWNLOAD_MAX_ATTEMPTS {
+        match download_binary_file_once(&client, url, destination_path, &mut on_progress).await {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                last_err = err;
+                if attempt < DOWNLOAD_MAX_ATTEMPTS {
+                    tokio::time::sleep(Duration::from_secs(attempt as u64)).await;
+                }
+            }
+        }
+    }
+
+    Err(last_err)
+}
+
 // ── Portable Python runtime ───────────────────────────────────────────────────
+
+async fn extract_portable_python_archive(
+    app_handle: &AppHandle,
+    portable_root: &Path,
+    archive_path: &Path,
+    file_name: &str,
+) -> Result<PathBuf, String> {
+    set_status_progress(
+        Some(app_handle),
+        "Extracting Python 3.11 standalone runtime...",
+        22,
+        false,
+    );
+
+    let root_for_tar = portable_root.to_path_buf();
+    let archive_for_tar = archive_path.to_path_buf();
+    let file_name_owned = file_name.to_string();
+
+    let extract_res = tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        let tar_binary = if cfg!(target_os = "windows") {
+            let system32_tar = Path::new("C:\\Windows\\System32\\tar.exe");
+            if system32_tar.exists() {
+                system32_tar.to_string_lossy().to_string()
+            } else {
+                "tar".to_string()
+            }
+        } else {
+            "tar".to_string()
+        };
+
+        // Run in `portable_root` with relative paths to avoid Windows bsdtar issues with non-ASCII profile paths.
+        let mut cmd = Command::new(&tar_binary);
+        cmd.current_dir(&root_for_tar);
+        cmd.args(["-xzf", &file_name_owned, "-C", "."]);
+        configure_command_no_window(&mut cmd);
+
+        let output = run_command_with_timeout(&mut cmd, Duration::from_secs(120))
+            .ok_or_else(|| "Timed out extracting portable Python runtime".to_string())?;
+
+        let _ = fs::remove_file(&archive_for_tar);
+
+        if !output.status.success() {
+            let _ = fs::remove_dir_all(root_for_tar.join("python"));
+            return Err(format!(
+                "Failed to extract portable Python: {}",
+                sanitize_cmd_error(&output)
+            ));
+        }
+
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("Failed to join extraction task: {}", e))?;
+
+    extract_res?;
+
+    let portable_exe = get_portable_python_exe(app_handle)?;
+    let exe_check = portable_exe.clone();
+    let valid_extracted = tauri::async_runtime::spawn_blocking(move || {
+        exe_check.exists() && validate_base_python(&exe_check).is_some()
+    })
+    .await
+    .unwrap_or(false);
+
+    if !valid_extracted {
+        let _ = fs::remove_dir_all(portable_root.join("python"));
+        return Err(format!(
+            "Portable Python extracted but executable was not found or invalid at {}",
+            portable_exe.to_string_lossy()
+        ));
+    }
+
+    set_status_progress(
+        Some(app_handle),
+        "Python 3.11 standalone runtime ready.",
+        25,
+        false,
+    );
+    Ok(portable_exe)
+}
 
 pub async fn ensure_portable_python_runtime(app_handle: &AppHandle) -> Result<PathBuf, String> {
     let portable_root = get_portable_python_root(app_handle)?;
     let portable_exe = get_portable_python_exe(app_handle)?;
     if portable_exe.exists() {
-        if let Some((major, minor, _)) = read_python_version(&portable_exe) {
-            if python_version_meets_min(major, minor) {
-                let mut check_pip = Command::new(&portable_exe);
-                check_pip.args(["-m", "pip", "--version"]);
-                configure_command_no_window(&mut check_pip);
-                if let Ok(p_out) = check_pip.output() {
-                    if p_out.status.success() {
-                        return Ok(portable_exe);
-                    }
-                }
-            }
+        let exe_check = portable_exe.clone();
+        let valid_existing = tauri::async_runtime::spawn_blocking(move || {
+            validate_base_python(&exe_check).is_some()
+        })
+        .await
+        .unwrap_or(false);
+
+        if valid_existing {
+            return Ok(portable_exe);
         }
         let python_dir = portable_root.join("python");
         let _ = fs::remove_dir_all(&python_dir);
@@ -449,62 +812,56 @@ pub async fn ensure_portable_python_runtime(app_handle: &AppHandle) -> Result<Pa
     let (url, file_name) = get_portable_python_download_info()?;
     let archive_path = portable_root.join(file_name);
 
+    // If user manually placed the portable Python .tar.gz archive inside `python_runtime/`,
+    // extract it directly before attempting any network download.
+    if archive_path.is_file() {
+        let big_enough = fs::metadata(&archive_path)
+            .map(|m| m.len() >= 5_000_000)
+            .unwrap_or(false);
+        if big_enough {
+            if let Ok(exe) =
+                extract_portable_python_archive(app_handle, &portable_root, &archive_path, file_name)
+                    .await
+            {
+                return Ok(exe);
+            }
+        }
+        let _ = fs::remove_file(&archive_path);
+    }
+
+    set_status_progress(
+        Some(app_handle),
+        "Connecting to download Python 3.11 standalone...",
+        6,
+        false,
+    );
+
     download_binary_file(url, &archive_path, |downloaded, total| {
         let (pct, status_text) = if let Some(tot) = total {
             let ratio = (downloaded as f32 / tot as f32).min(1.0);
-            let p = 5 + (ratio * 15.0).round() as u8;
+            let p = 6 + (ratio * 14.0).round() as u8;
             let mb_down = downloaded as f64 / 1_048_576.0;
             let mb_tot = tot as f64 / 1_048_576.0;
-            (p, format!("Downloading Python 3.11 standalone ({:.1}/{:.1} MB)...", mb_down, mb_tot))
+            (
+                p,
+                format!(
+                    "Downloading Python 3.11 standalone ({:.1}/{:.1} MB)...",
+                    mb_down, mb_tot
+                ),
+            )
         } else {
             let mb_down = downloaded as f64 / 1_048_576.0;
-            (10, format!("Downloading Python 3.11 standalone ({:.1} MB)...", mb_down))
+            let p = (6 + (mb_down / 2.0).round() as u8).min(20);
+            (
+                p,
+                format!("Downloading Python 3.11 standalone ({:.1} MB)...", mb_down),
+            )
         };
         set_status_progress(Some(app_handle), &status_text, pct, false);
     })
     .await?;
 
-    set_status_progress(Some(app_handle), "Extracting Python 3.11 standalone runtime...", 22, false);
-
-    let tar_binary = if cfg!(target_os = "windows") {
-        let system32_tar = std::path::Path::new("C:\\Windows\\System32\\tar.exe");
-        if system32_tar.exists() {
-            system32_tar.to_string_lossy().to_string()
-        } else {
-            "tar".to_string()
-        }
-    } else {
-        "tar".to_string()
-    };
-
-    let mut cmd = Command::new(&tar_binary);
-    cmd.args([
-        "-xzf",
-        archive_path.to_str().ok_or("Invalid archive path")?,
-        "-C",
-        portable_root.to_str().ok_or("Invalid destination path")?,
-    ]);
-    configure_command_no_window(&mut cmd);
-    let output = cmd.output().map_err(|e| format!("Failed to extract portable Python: {}", e))?;
-    let _ = fs::remove_file(&archive_path);
-
-    if !output.status.success() {
-        return Err(format!(
-            "Failed to extract portable Python: {}",
-            sanitize_cmd_error(&output)
-        ));
-    }
-
-    let portable_exe = get_portable_python_exe(app_handle)?;
-    if !portable_exe.exists() || read_python_version(&portable_exe).is_none() {
-        return Err(format!(
-            "Portable Python extracted but executable was not found or invalid at {}",
-            portable_exe.to_string_lossy()
-        ));
-    }
-
-    set_status_progress(Some(app_handle), "Python 3.11 standalone runtime ready.", 25, false);
-    Ok(portable_exe)
+    extract_portable_python_archive(app_handle, &portable_root, &archive_path, file_name).await
 }
 
 // ── Venv ──────────────────────────────────────────────────────────────────────
@@ -525,32 +882,59 @@ pub fn get_venv_python_exe(venv_dir: &Path) -> PathBuf {
     }
 }
 
+fn venv_has_working_pip(python_exe: &Path) -> bool {
+    let mut cmd = Command::new(python_exe);
+    cmd.args(["-m", "pip", "--version"]);
+    cmd.env("PYTHONUTF8", "1");
+    configure_command_no_window(&mut cmd);
+    match run_command_with_timeout(&mut cmd, Duration::from_secs(15)) {
+        Some(out) => out.status.success(),
+        None => false,
+    }
+}
+
 pub fn create_venv_if_missing(app_handle: &AppHandle, base_python: &Path) -> Result<PathBuf, String> {
     let venv_dir = get_engine_venv_path(app_handle)?;
     let python_exe = get_venv_python_exe(&venv_dir);
 
     if python_exe.exists() {
         if let Some((major, minor, _)) = read_python_version(&python_exe) {
-            if python_version_meets_min(major, minor) {
+            if python_version_meets_min(major, minor) && venv_has_working_pip(&python_exe) {
                 return Ok(venv_dir);
             }
         }
         let _ = fs::remove_dir_all(&venv_dir);
     }
 
-    set_status_progress(Some(app_handle), "Creating isolated Python environment...", 26, false);
+    set_status_progress(
+        Some(app_handle),
+        "Creating isolated Python environment...",
+        26,
+        false,
+    );
 
+    // Never pass `--system-site-packages`: global user packages (e.g. NumPy 2.x or broken Conda wheels)
+    // can shadow or conflict with the aligner's exact runtime requirements.
     let mut cmd = Command::new(base_python);
-    cmd.args(["-m", "venv", "--system-site-packages", venv_dir.to_string_lossy().as_ref()]);
+    cmd.args(["-m", "venv", venv_dir.to_string_lossy().as_ref()]);
+    cmd.env("PYTHONUTF8", "1");
+    cmd.env("PYTHONIOENCODING", "utf-8");
     configure_command_no_window(&mut cmd);
 
-    let output = cmd.output().map_err(|e| format!("Failed to run venv: {}", e))?;
+    let output = run_command_with_timeout(&mut cmd, Duration::from_secs(90))
+        .ok_or_else(|| "Timed out creating Python virtual environment".to_string())?;
+
     if !output.status.success() {
+        let _ = fs::remove_dir_all(&venv_dir);
         let mut venv_cmd = Command::new(base_python);
         venv_cmd.args(["-m", "virtualenv", venv_dir.to_string_lossy().as_ref()]);
+        venv_cmd.env("PYTHONUTF8", "1");
+        venv_cmd.env("PYTHONIOENCODING", "utf-8");
         configure_command_no_window(&mut venv_cmd);
-        let venv_output = venv_cmd.output().map_err(|e| format!("Failed to run virtualenv: {}", e))?;
+        let venv_output = run_command_with_timeout(&mut venv_cmd, Duration::from_secs(90))
+            .ok_or_else(|| "Timed out creating Python virtual environment (virtualenv)".to_string())?;
         if !venv_output.status.success() {
+            let _ = fs::remove_dir_all(&venv_dir);
             return Err(format!(
                 "Failed to create Python virtual environment: {}",
                 sanitize_cmd_error(&venv_output)
@@ -563,6 +947,18 @@ pub fn create_venv_if_missing(app_handle: &AppHandle, base_python: &Path) -> Res
             "Python environment created but binary not found at {}",
             python_exe.display()
         ));
+    }
+
+    if !venv_has_working_pip(&python_exe) {
+        let mut ensurepip_cmd = Command::new(&python_exe);
+        ensurepip_cmd.args(["-m", "ensurepip", "--upgrade"]);
+        ensurepip_cmd.env("PYTHONUTF8", "1");
+        configure_command_no_window(&mut ensurepip_cmd);
+        let _ = run_command_with_timeout(&mut ensurepip_cmd, Duration::from_secs(45));
+        if !venv_has_working_pip(&python_exe) {
+            let _ = fs::remove_dir_all(&venv_dir);
+            return Err("Created Python virtual environment, but pip is unavailable inside it.".to_string());
+        }
     }
 
     Ok(venv_dir)
@@ -589,12 +985,22 @@ where
         .arg("--no-compile")
         .arg("--progress-bar")
         .arg("off")
-        .arg("--no-input");
+        .arg("--no-input")
+        .arg("--timeout")
+        .arg("30")
+        .arg("--retries")
+        .arg("3");
     cmd.args(args);
 
+    cmd.env("PYTHONUNBUFFERED", "1");
+    cmd.env("PYTHONUTF8", "1");
+    cmd.env("PYTHONIOENCODING", "utf-8");
+    cmd.env("PIP_DISABLE_PIP_VERSION_CHECK", "1");
+    cmd.env("PIP_NO_INPUT", "1");
+
     configure_command_no_window(&mut cmd);
-    cmd.stdout(std::process::Stdio::piped());
-    cmd.stderr(std::process::Stdio::piped());
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
 
     let mut child = cmd
         .spawn()
@@ -610,6 +1016,10 @@ where
         for line in reader.lines().flatten() {
             if let Ok(mut l) = stderr_lines_clone.lock() {
                 l.push(line);
+                if l.len() > 80 {
+                    let drain = l.len() - 80;
+                    l.drain(0..drain);
+                }
             }
         }
     });
@@ -617,15 +1027,44 @@ where
     let span = end_pct.saturating_sub(start_pct).max(1) as f32;
     let mut step_count: u32 = 0;
 
-    let reader = BufReader::new(stdout);
-    let mut output_lines: Vec<String> = Vec::new();
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let stdout_handle = std::thread::spawn(move || {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines().flatten() {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
 
-    for line in reader.lines().flatten() {
+    let mut output_lines: Vec<String> = Vec::new();
+    let pip_idle_timeout = Duration::from_secs(180);
+
+    loop {
+        let line = match rx.recv_timeout(pip_idle_timeout) {
+            Ok(l) => l,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
+                return Err(format!(
+                    "{}: pip stalled with no output for 180 seconds.",
+                    context
+                ));
+            }
+        };
+
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
         output_lines.push(trimmed.to_string());
+        if output_lines.len() > 80 {
+            let drain = output_lines.len() - 80;
+            output_lines.drain(0..drain);
+        }
 
         if trimmed.starts_with("Collecting ") {
             step_count += 1;
@@ -634,7 +1073,7 @@ where
                 .split(|c: char| c == '=' || c == '<' || c == '>' || c == '~' || c.is_whitespace())
                 .next()
                 .unwrap_or(pkg_spec);
-            let pct = (start_pct as f32 + (step_count as f32 * 1.5).min(span - 2.0)) as u8;
+            let pct = (start_pct as f32 + (step_count as f32 * 2.5).min(span - 2.0)) as u8;
             emit_progress(&format!("Downloading package: {}...", pkg_name), pct);
         } else if trimmed.starts_with("Downloading ") {
             let file_info = trimmed.trim_start_matches("Downloading ").trim();
@@ -647,7 +1086,7 @@ where
                 file_info.to_string()
             };
             step_count += 1;
-            let pct = (start_pct as f32 + (step_count as f32 * 1.5).min(span - 2.0)) as u8;
+            let pct = (start_pct as f32 + (step_count as f32 * 2.5).min(span - 2.0)) as u8;
             emit_progress(&format!("Downloading: {}...", short_info), pct);
         } else if trimmed.starts_with("Installing collected packages:") {
             emit_progress(
@@ -659,6 +1098,7 @@ where
         }
     }
 
+    let _ = stdout_handle.join();
     let _ = stderr_handle.join();
     let status = child
         .wait()
@@ -678,46 +1118,62 @@ where
     Ok(())
 }
 
-/// Reads a pip requirements file into a list of requirement specifiers,
-/// ignoring blank lines and comments.
-fn read_requirements(path: &Path) -> Result<Vec<String>, String> {
+/// Reads a pip requirements file into a list of importable module names,
+/// ignoring blank lines, comments, and version specifiers.
+fn read_requirement_modules(path: &Path) -> Result<Vec<String>, String> {
     let text = fs::read_to_string(path)
         .map_err(|e| format!("Failed to read requirements file '{}': {}", path.display(), e))?;
-    let mut requirements = Vec::new();
+    let mut modules = Vec::new();
     for raw_line in text.lines() {
         let line = raw_line.split('#').next().unwrap_or("").trim();
-        if !line.is_empty() {
-            requirements.push(line.to_string());
+        if line.is_empty() {
+            continue;
+        }
+        let pkg = line
+            .split(|c: char| matches!(c, '=' | '<' | '>' | '~' | '!' | '[' | ';' | ' '))
+            .next()
+            .unwrap_or("")
+            .trim();
+        if !pkg.is_empty() {
+            modules.push(pkg.replace('-', "_"));
         }
     }
-    if requirements.is_empty() {
+    if modules.is_empty() {
         return Err(format!("Requirements file '{}' is empty", path.display()));
     }
-    Ok(requirements)
+    Ok(modules)
+}
+
+fn check_modules_importable(python_exe: &Path, modules: &[String]) -> Result<bool, String> {
+    let modules_json = serde_json::to_string(modules).map_err(|e| e.to_string())?;
+    let check_script = format!(
+        "import sys\nfor mod in {}:\n    try:\n        __import__(mod)\n    except Exception:\n        sys.exit(1)\nsys.exit(0)\n",
+        modules_json
+    );
+    let mut check_cmd = Command::new(python_exe);
+    check_cmd.args(["-c", check_script.as_str()]);
+    check_cmd.env("PYTHONUTF8", "1");
+    configure_command_no_window(&mut check_cmd);
+    Ok(run_command_with_timeout(&mut check_cmd, Duration::from_secs(20))
+        .map(|out| out.status.success())
+        .unwrap_or(false))
 }
 
 pub fn ensure_dependencies(app_handle: &AppHandle, python_exe: &Path) -> Result<(), String> {
     let requirements_path = resolve_word_timing_requirements(app_handle)?;
-    let requirements = read_requirements(&requirements_path)?;
+    let modules = read_requirement_modules(&requirements_path)?;
 
-    // Import names match the distribution names in `word_timing_requirements.txt`.
-    let modules_json = serde_json::to_string(&requirements).map_err(|e| e.to_string())?;
-    let check_script = format!(
-        "import sys\nfor mod in {}:\n    try:\n        __import__(mod)\n    except ImportError:\n        sys.exit(1)\nsys.exit(0)\n",
-        modules_json
-    );
-
-    // Check if core packages are already installed
-    let mut check_cmd = Command::new(python_exe);
-    check_cmd.args(["-c", check_script.as_str()]);
-    configure_command_no_window(&mut check_cmd);
-    if let Ok(out) = check_cmd.output() {
-        if out.status.success() {
-            return Ok(());
-        }
+    if check_modules_importable(python_exe, &modules)? {
+        set_status_progress(Some(app_handle), "Python packages ready.", 85, false);
+        return Ok(());
     }
 
-    set_status_progress(Some(app_handle), "Resolving dependencies via pip...", 30, false);
+    set_status_progress(
+        Some(app_handle),
+        "Resolving dependencies via pip...",
+        30,
+        false,
+    );
 
     let requirements_str = requirements_path.to_string_lossy().to_string();
     let pip_args = ["-r".to_string(), requirements_str];
@@ -735,11 +1191,20 @@ pub fn ensure_dependencies(app_handle: &AppHandle, python_exe: &Path) -> Result<
         "Failed to install Python dependencies",
     )?;
 
-    set_status_progress(Some(app_handle), "All dependencies installed successfully", 85, false);
+    if !check_modules_importable(python_exe, &modules)? {
+        return Err("Python dependencies installed, but verification import failed.".to_string());
+    }
+
+    set_status_progress(
+        Some(app_handle),
+        "All dependencies installed successfully",
+        85,
+        false,
+    );
     Ok(())
 }
 
-// ── Project root resolution ───────────────────────────────────────────────────
+// ── Project root & model directory resolution ─────────────────────────────────
 
 /// Locates the repository root containing `run.py`.
 pub fn resolve_project_root(app_handle: &AppHandle) -> Result<PathBuf, String> {
@@ -757,7 +1222,6 @@ pub fn resolve_project_root(app_handle: &AppHandle) -> Result<PathBuf, String> {
                 return Ok(ancestor.to_path_buf());
             }
             if ancestor.join("app").join("src-tauri").exists() {
-                // We are inside the app dir; project root is one level up
                 if let Some(parent) = ancestor.parent() {
                     if parent.join("run.py").exists() {
                         return Ok(parent.to_path_buf());
@@ -772,7 +1236,6 @@ pub fn resolve_project_root(app_handle: &AppHandle) -> Result<PathBuf, String> {
         if cwd.join("run.py").exists() {
             return Ok(cwd);
         }
-        // If CWD is the `app/` folder
         if let Some(parent) = cwd.parent() {
             if parent.join("run.py").exists() {
                 return Ok(parent.to_path_buf());
@@ -783,55 +1246,242 @@ pub fn resolve_project_root(app_handle: &AppHandle) -> Result<PathBuf, String> {
     Err("Could not locate run.py (QuranReciteToText project root)".to_string())
 }
 
-// ── Model downloads ───────────────────────────────────────────────────────────
+fn onnx_dir_has_valid_models(dir: &Path) -> bool {
+    let vad_path = dir.join("silero_vad_half.onnx");
+    let zipformer_path = dir.join("zipformer_p_arabic_v3.int8.onnx");
+    let vad_ok = fs::metadata(&vad_path)
+        .map(|m| m.len() > 500_000)
+        .unwrap_or(false);
+    let zipformer_ok = fs::metadata(&zipformer_path)
+        .map(|m| m.len() > 10_000_000)
+        .unwrap_or(false);
+    vad_ok && zipformer_ok
+}
 
-pub async fn ensure_engine_models(app_handle: &AppHandle) -> Result<(), String> {
-    let project_root = resolve_project_root(app_handle)?;
-    let onnx_dir = project_root.join("data").join("onnx");
-    fs::create_dir_all(&onnx_dir).map_err(|e| format!("Failed to create onnx dir: {}", e))?;
+fn get_app_data_models_dir(app_handle: &AppHandle) -> Result<PathBuf, String> {
+    let app_data = app_handle
+        .path()
+        .app_data_dir()
+        .map_err(|e| e.to_string())?;
+    Ok(app_data.join("models"))
+}
 
-    let vad_path = onnx_dir.join("silero_vad_half.onnx");
-    let needs_vad = match fs::metadata(&vad_path) {
-        Ok(m) => m.len() < 500_000,
-        Err(_) => true,
-    };
-    if needs_vad {
-        set_status_progress(Some(app_handle), "Downloading Silero VAD speech detector (~1.3 MB)...", 86, false);
-        let vad_url = "https://raw.githubusercontent.com/snakers4/silero-vad/1e261b036686cd0017d500ee96acd1c4ba572a9d/src/silero_vad/data/silero_vad_half.onnx";
-        download_binary_file(vad_url, &vad_path, |_, _| {}).await?;
+/// Returns a directory override for `QC_WORD_TIMING_MODEL_DIR` when models live in `app_data/models`
+/// rather than the bundled `project_root/data/onnx`.
+fn resolve_model_dir_override(app_handle: &AppHandle, project_root: &Path) -> Option<PathBuf> {
+    let bundled_onnx = project_root.join("data").join("onnx");
+    if onnx_dir_has_valid_models(&bundled_onnx) {
+        return None;
     }
+    if let Ok(app_models) = get_app_data_models_dir(app_handle) {
+        if onnx_dir_has_valid_models(&app_models) {
+            return Some(app_models);
+        }
+    }
+    None
+}
 
-    let zipformer_path = onnx_dir.join("zipformer_p_arabic_v3.int8.onnx");
-    let needs_zipformer = match fs::metadata(&zipformer_path) {
-        Ok(m) => m.len() < 10_000_000,
-        Err(_) => true,
-    };
-    if needs_zipformer {
-        let zipformer_url = "https://github.com/Iam-Muslim/Natlu/releases/download/models-latest/zipformer_p_arabic_v3.int8.onnx";
-        let temp_path = onnx_dir.join("zipformer_p_arabic_v3.int8.onnx.download");
-        download_binary_file(zipformer_url, &temp_path, |downloaded, total| {
-            let (pct, status_text) = if let Some(tot) = total {
-                let ratio = (downloaded as f32 / tot as f32).min(1.0);
-                let p = 86 + (ratio * 10.0).round() as u8;
-                let mb_down = downloaded as f64 / 1_048_576.0;
-                let mb_tot = tot as f64 / 1_048_576.0;
-                (p, format!("Downloading Zipformer acoustic model ({:.1}/{:.1} MB)...", mb_down, mb_tot))
-            } else {
-                let mb_down = downloaded as f64 / 1_048_576.0;
-                (88, format!("Downloading Zipformer acoustic model ({:.1} MB)...", mb_down))
-            };
-            set_status_progress(Some(app_handle), &status_text, pct, false);
-        }).await?;
+fn get_system_python_override_file(app_handle: &AppHandle) -> Result<PathBuf, String> {
+    let app_data = app_handle
+        .path()
+        .app_data_dir()
+        .map_err(|e| e.to_string())?;
+    Ok(app_data.join(SYSTEM_PYTHON_OVERRIDE_FILE))
+}
 
-        if temp_path.exists() {
-            if zipformer_path.exists() {
-                let _ = fs::remove_file(&zipformer_path);
-            }
-            fs::rename(&temp_path, &zipformer_path).map_err(|e| format!("Failed to save Zipformer model: {}", e))?;
+fn clear_system_python_override(app_handle: &AppHandle) {
+    if let Ok(path) = get_system_python_override_file(app_handle) {
+        let _ = fs::remove_file(path);
+    }
+}
+
+fn write_system_python_override(app_handle: &AppHandle, python_exe: &Path) {
+    if let Ok(path) = get_system_python_override_file(app_handle) {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::write(path, python_exe.to_string_lossy().as_bytes());
+    }
+}
+
+fn resolve_ready_python_exe(app_handle: &AppHandle) -> Option<PathBuf> {
+    if let Ok(venv_dir) = get_engine_venv_path(app_handle) {
+        let venv_python = get_venv_python_exe(&venv_dir);
+        if venv_python.exists() && venv_dir.join(DEPENDENCIES_MARKER).is_file() {
+            return Some(venv_python);
         }
     }
 
-    Ok(())
+    if let Ok(override_file) = get_system_python_override_file(app_handle) {
+        if let Ok(raw) = fs::read_to_string(&override_file) {
+            let candidate = PathBuf::from(raw.trim());
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    None
+}
+
+fn try_system_python_with_existing_deps(app_handle: &AppHandle) -> Option<PathBuf> {
+    let req_path = resolve_word_timing_requirements(app_handle).ok()?;
+    let modules = read_requirement_modules(&req_path).ok()?;
+    let sys_py = resolve_system_python()?;
+    if check_modules_importable(&sys_py, &modules).unwrap_or(false) {
+        write_system_python_override(app_handle, &sys_py);
+        Some(sys_py)
+    } else {
+        None
+    }
+}
+
+// ── Model downloads ───────────────────────────────────────────────────────────
+
+/// Downloads missing ONNX models into `app_data/models`, continuing across both
+/// files even if one download fails, and returns manual instructions for any
+/// models that could not be fetched.
+pub async fn ensure_engine_models(app_handle: &AppHandle) -> Vec<SetupMissingItem> {
+    let project_root = match resolve_project_root(app_handle) {
+        Ok(root) => root,
+        Err(err) => {
+            return vec![SetupMissingItem {
+                id: "project_root".to_string(),
+                title: "Application Resource Directory".to_string(),
+                url: String::new(),
+                target_path: String::new(),
+                target_dir: String::new(),
+                instructions: "Reinstall the application so bundled resources (`run.py`) are intact.".to_string(),
+                reason: err,
+            }];
+        }
+    };
+
+    let bundled_onnx = project_root.join("data").join("onnx");
+    if onnx_dir_has_valid_models(&bundled_onnx) {
+        return Vec::new();
+    }
+
+    // Store downloaded models in writable `app_data/models` so non-admin installs in
+    // Program Files / /usr/lib never fail with permission errors.
+    let target_dir = match get_app_data_models_dir(app_handle) {
+        Ok(d) => d,
+        Err(err) => {
+            return vec![SetupMissingItem {
+                id: "models_dir".to_string(),
+                title: "Speech Models Folder".to_string(),
+                url: String::new(),
+                target_path: String::new(),
+                target_dir: String::new(),
+                instructions: "Check write permissions for the application data directory.".to_string(),
+                reason: format!("Failed to resolve models dir: {}", err),
+            }];
+        }
+    };
+
+    if let Err(err) = fs::create_dir_all(&target_dir) {
+        return vec![SetupMissingItem {
+            id: "models_dir".to_string(),
+            title: "Speech Models Folder".to_string(),
+            url: String::new(),
+            target_path: target_dir.to_string_lossy().to_string(),
+            target_dir: target_dir.to_string_lossy().to_string(),
+            instructions: format!(
+                "Create folder '{}' with write permissions and retry setup.",
+                target_dir.to_string_lossy()
+            ),
+            reason: format!("Failed to create models dir: {}", err),
+        }];
+    }
+
+    let mut missing: Vec<SetupMissingItem> = Vec::new();
+    let target_dir_str = target_dir.to_string_lossy().to_string();
+
+    let vad_path = target_dir.join("silero_vad_half.onnx");
+    let vad_url = "https://raw.githubusercontent.com/snakers4/silero-vad/1e261b036686cd0017d500ee96acd1c4ba572a9d/src/silero_vad/data/silero_vad_half.onnx";
+    let needs_vad = match fs::metadata(&vad_path) {
+        Ok(m) => m.len() <= 500_000,
+        Err(_) => true,
+    };
+    if needs_vad {
+        set_status_progress(
+            Some(app_handle),
+            "Downloading Silero VAD speech detector (~1.3 MB)...",
+            86,
+            false,
+        );
+        if let Err(err) = download_binary_file(vad_url, &vad_path, |_, _| {}).await {
+            missing.push(SetupMissingItem {
+                id: "silero_vad".to_string(),
+                title: "Silero VAD Speech Detector (~1.3 MB)".to_string(),
+                url: vad_url.to_string(),
+                target_path: vad_path.to_string_lossy().to_string(),
+                target_dir: target_dir_str.clone(),
+                instructions: format!(
+                    "Download 'silero_vad_half.onnx' in your browser and place it inside '{}', then click Retry Setup.",
+                    target_dir_str
+                ),
+                reason: err,
+            });
+        }
+    }
+
+    let zipformer_path = target_dir.join("zipformer_p_arabic_v3.int8.onnx");
+    let zipformer_url = "https://github.com/Iam-Muslim/Natlu/releases/download/models-latest/zipformer_p_arabic_v3.int8.onnx";
+    let needs_zipformer = match fs::metadata(&zipformer_path) {
+        Ok(m) => m.len() <= 10_000_000,
+        Err(_) => true,
+    };
+    if needs_zipformer {
+        let stale_temp = zipformer_path.with_extension("download");
+        let _ = fs::remove_file(&stale_temp);
+
+        set_status_progress(
+            Some(app_handle),
+            "Downloading Zipformer acoustic model (~72 MB)...",
+            88,
+            false,
+        );
+        if let Err(err) = download_binary_file(zipformer_url, &zipformer_path, |downloaded, total| {
+            let (pct, status_text) = if let Some(tot) = total {
+                let ratio = (downloaded as f32 / tot as f32).min(1.0);
+                let p = 88 + (ratio * 10.0).round() as u8;
+                let mb_down = downloaded as f64 / 1_048_576.0;
+                let mb_tot = tot as f64 / 1_048_576.0;
+                (
+                    p.min(98),
+                    format!(
+                        "Downloading Zipformer acoustic model ({:.1}/{:.1} MB)...",
+                        mb_down, mb_tot
+                    ),
+                )
+            } else {
+                let mb_down = downloaded as f64 / 1_048_576.0;
+                (
+                    89,
+                    format!("Downloading Zipformer acoustic model ({:.1} MB)...", mb_down),
+                )
+            };
+            set_status_progress(Some(app_handle), &status_text, pct, false);
+        })
+        .await
+        {
+            missing.push(SetupMissingItem {
+                id: "zipformer_model".to_string(),
+                title: "Zipformer Arabic Speech Model (~72 MB)".to_string(),
+                url: zipformer_url.to_string(),
+                target_path: zipformer_path.to_string_lossy().to_string(),
+                target_dir: target_dir_str.clone(),
+                instructions: format!(
+                    "Download 'zipformer_p_arabic_v3.int8.onnx' in your browser and place it inside '{}', then click Retry Setup.",
+                    target_dir_str
+                ),
+                reason: err,
+            });
+        }
+    }
+
+    missing
 }
 
 // ── Environment check ─────────────────────────────────────────────────────────
@@ -841,26 +1491,246 @@ pub fn is_environment_fully_installed(app_handle: &AppHandle) -> bool {
         Ok(r) => r,
         Err(_) => return false,
     };
-    let onnx_dir = project_root.join("data").join("onnx");
-    let vad_path = onnx_dir.join("silero_vad_half.onnx");
-    let zipformer_path = onnx_dir.join("zipformer_p_arabic_v3.int8.onnx");
+    let bundled_onnx = project_root.join("data").join("onnx");
+    let models_ok = onnx_dir_has_valid_models(&bundled_onnx)
+        || get_app_data_models_dir(app_handle)
+            .map(|d| onnx_dir_has_valid_models(&d))
+            .unwrap_or(false);
 
-    let vad_ok = fs::metadata(&vad_path).map(|m| m.len() > 500_000).unwrap_or(false);
-    let zipformer_ok = fs::metadata(&zipformer_path).map(|m| m.len() > 10_000_000).unwrap_or(false);
-
-    let venv_dir = match get_engine_venv_path(app_handle) {
-        Ok(v) => v,
-        Err(_) => return false,
-    };
-    let venv_python = get_venv_python_exe(&venv_dir);
-    // The marker is written only after `ensure_dependencies` completes, so a
-    // half-installed venv is never reported as ready.
-    let deps_ok = venv_dir.join(DEPENDENCIES_MARKER).is_file();
-
-    vad_ok && zipformer_ok && venv_python.exists() && deps_ok
+    models_ok && resolve_ready_python_exe(app_handle).is_some()
 }
 
 // ── Engine initialization (QuranCaption pattern) ──────────────────────────────
+
+async fn setup_python_and_deps(
+    app_handle: &AppHandle,
+    missing_items: &mut Vec<SetupMissingItem>,
+) -> Option<PathBuf> {
+    // Fast path: isolated venv already completed on this machine
+    if let Ok(venv_dir) = get_engine_venv_path(app_handle) {
+        let venv_exe = get_venv_python_exe(&venv_dir);
+        if venv_exe.exists() && venv_dir.join(DEPENDENCIES_MARKER).is_file() {
+            clear_system_python_override(app_handle);
+            set_status_progress(Some(app_handle), "Python runtime and packages ready.", 85, false);
+            return Some(venv_exe);
+        }
+    }
+
+    // Check if the user already has a validated 64-bit Python 3.10-3.12 with all aligner packages installed
+    let portable_exe = get_portable_python_exe(app_handle).ok();
+    let portable_already_present = portable_exe.as_ref().map(|p| p.exists()).unwrap_or(false);
+    if !portable_already_present {
+        set_status_progress(
+            Some(app_handle),
+            "Checking existing Python environment & dependencies...",
+            7,
+            false,
+        );
+        let app_for_sys = app_handle.clone();
+        if let Ok(Some(existing_py)) =
+            tauri::async_runtime::spawn_blocking(move || try_system_python_with_existing_deps(&app_for_sys)).await
+        {
+            *STATE.python_exe.lock().unwrap() = existing_py.to_string_lossy().to_string();
+            set_status_progress(
+                Some(app_handle),
+                "Using existing Python environment with installed dependencies.",
+                85,
+                false,
+            );
+            return Some(existing_py);
+        }
+    }
+
+    // Otherwise provision deterministic portable Python 3.11 (or extract user-placed archive),
+    // falling back to a validated system Python if download fails.
+    let base_python = match ensure_portable_python_runtime(app_handle).await {
+        Ok(portable) => portable,
+        Err(portable_err) => {
+            set_status_progress(
+                Some(app_handle),
+                "Portable Python download failed; checking system Python...",
+                20,
+                false,
+            );
+            let sys_fallback = tauri::async_runtime::spawn_blocking(resolve_system_python)
+                .await
+                .unwrap_or(None);
+            match sys_fallback {
+                Some(sys_py) => sys_py,
+                None => {
+                    if let (Ok(portable_root), Ok((url, file_name))) = (
+                        get_portable_python_root(app_handle),
+                        get_portable_python_download_info(),
+                    ) {
+                        let _ = fs::create_dir_all(&portable_root);
+                        let target_path = portable_root.join(file_name);
+                        missing_items.push(SetupMissingItem {
+                            id: "portable_python".to_string(),
+                            title: "Portable Python 3.11 Runtime (~19 MB)".to_string(),
+                            url: url.to_string(),
+                            target_path: target_path.to_string_lossy().to_string(),
+                            target_dir: portable_root.to_string_lossy().to_string(),
+                            instructions: format!(
+                                "Download '{}' and place it inside '{}', OR install 64-bit Python 3.11 from python.org, then click Retry Setup.",
+                                file_name,
+                                portable_root.to_string_lossy()
+                            ),
+                            reason: portable_err,
+                        });
+                    }
+                    return None;
+                }
+            }
+        }
+    };
+
+    // Create isolated venv (offload blocking process calls off Tokio runtime)
+    let app_for_venv = app_handle.clone();
+    let base_for_venv = base_python.clone();
+    let venv_res = tauri::async_runtime::spawn_blocking(move || {
+        create_venv_if_missing(&app_for_venv, &base_for_venv)
+    })
+    .await
+    .map_err(|e| format!("Failed to join venv task: {}", e))
+    .and_then(|r| r);
+
+    let venv_dir = match venv_res {
+        Ok(dir) => dir,
+        Err(venv_err) => {
+            let app_for_sys = app_handle.clone();
+            if let Ok(Some(existing_py)) =
+                tauri::async_runtime::spawn_blocking(move || try_system_python_with_existing_deps(&app_for_sys)).await
+            {
+                *STATE.python_exe.lock().unwrap() = existing_py.to_string_lossy().to_string();
+                return Some(existing_py);
+            }
+            let target_dir = get_engine_venv_path(app_handle)
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default();
+            missing_items.push(SetupMissingItem {
+                id: "python_venv".to_string(),
+                title: "Python Virtual Environment".to_string(),
+                url: "https://www.python.org/downloads/".to_string(),
+                target_path: target_dir.clone(),
+                target_dir,
+                instructions: "Install 64-bit Python 3.11 (ensure venv is enabled) and click Retry Setup.".to_string(),
+                reason: venv_err,
+            });
+            return None;
+        }
+    };
+
+    let venv_python_exe = get_venv_python_exe(&venv_dir);
+    *STATE.python_exe.lock().unwrap() = venv_python_exe.to_string_lossy().to_string();
+
+    // pip install with streaming progress (offload blocking I/O off Tokio runtime)
+    let app_for_deps = app_handle.clone();
+    let py_for_deps = venv_python_exe.clone();
+    let deps_res = tauri::async_runtime::spawn_blocking(move || {
+        ensure_dependencies(&app_for_deps, &py_for_deps)
+    })
+    .await
+    .map_err(|e| format!("Failed to join dependency install task: {}", e))
+    .and_then(|r| r);
+
+    if let Err(deps_err) = deps_res {
+        // Fallback: if user already installed required packages into a validated system Python, use it
+        let app_for_sys = app_handle.clone();
+        if let Ok(Some(existing_py)) =
+            tauri::async_runtime::spawn_blocking(move || try_system_python_with_existing_deps(&app_for_sys)).await
+        {
+            *STATE.python_exe.lock().unwrap() = existing_py.to_string_lossy().to_string();
+            set_status_progress(
+                Some(app_handle),
+                "Using existing Python environment with installed dependencies.",
+                85,
+                false,
+            );
+            return Some(existing_py);
+        }
+
+        let req_path = resolve_word_timing_requirements(app_handle)
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|_| "word_timing_requirements.txt".to_string());
+        missing_items.push(SetupMissingItem {
+            id: "python_deps".to_string(),
+            title: "Python Packages (numpy, onnxruntime, numba, miniaudio, scipy)".to_string(),
+            url: "https://pypi.org/".to_string(),
+            target_path: venv_python_exe.to_string_lossy().to_string(),
+            target_dir: venv_dir.to_string_lossy().to_string(),
+            instructions: format!(
+                "Run: \"{}\" -m pip install numpy onnxruntime numba miniaudio scipy (or pip install -r \"{}\"), then click Retry Setup.",
+                venv_python_exe.to_string_lossy(),
+                req_path
+            ),
+            reason: deps_err,
+        });
+        return None;
+    }
+
+    if let Err(err) = fs::write(venv_dir.join(DEPENDENCIES_MARKER), b"ok") {
+        missing_items.push(SetupMissingItem {
+            id: "deps_marker".to_string(),
+            title: "Environment Marker File".to_string(),
+            url: String::new(),
+            target_path: venv_dir.join(DEPENDENCIES_MARKER).to_string_lossy().to_string(),
+            target_dir: venv_dir.to_string_lossy().to_string(),
+            instructions: format!("Check write permissions for '{}'.", venv_dir.to_string_lossy()),
+            reason: format!("Failed to write dependency marker: {}", err),
+        });
+        return None;
+    }
+
+    clear_system_python_override(app_handle);
+    Some(venv_python_exe)
+}
+
+async fn run_engine_setup_steps(
+    app_handle: &AppHandle,
+) -> Result<(), (String, Vec<SetupMissingItem>)> {
+    let mut missing_items: Vec<SetupMissingItem> = Vec::new();
+
+    // Step 1-3: Python runtime & packages (never aborts model downloads below if this fails)
+    let ready_python = setup_python_and_deps(app_handle, &mut missing_items).await;
+
+    // Step 4: Bootstrap DLLs on Windows if Python runtime + deps succeeded
+    if let Some(ref py_exe) = ready_python {
+        if cfg!(target_os = "windows") {
+            if let Ok(project_root) = resolve_project_root(app_handle) {
+                let run_script = project_root.join("run.py");
+                if run_script.exists() {
+                    let py_for_boot = py_exe.clone();
+                    let root_for_boot = project_root.clone();
+                    let _ = tauri::async_runtime::spawn_blocking(move || {
+                        let mut init_cmd = Command::new(&py_for_boot);
+                        init_cmd.arg(&run_script).arg("--help");
+                        init_cmd.current_dir(&root_for_boot);
+                        init_cmd.env("PYTHONUTF8", "1");
+                        init_cmd.env("PYTHONIOENCODING", "utf-8");
+                        configure_command_no_window(&mut init_cmd);
+                        let _ = run_command_with_timeout(&mut init_cmd, Duration::from_secs(30));
+                    })
+                    .await;
+                }
+            }
+        }
+    }
+
+    // Step 5: Always continue downloading/verifying ONNX models even if Python setup failed
+    let mut model_missing = ensure_engine_models(app_handle).await;
+    missing_items.append(&mut model_missing);
+
+    if missing_items.is_empty() {
+        return Ok(());
+    }
+
+    let names: Vec<&str> = missing_items.iter().map(|m| m.title.as_str()).collect();
+    let summary = format!(
+        "Could not complete automatic setup for: {}. All other components were processed — follow the manual steps below, then click Retry Setup.",
+        names.join(", ")
+    );
+    Err((summary, missing_items))
+}
 
 /// Initializes the Python environment. No server is started.
 /// After this, the engine is "ready" — the UI can invoke `run_align`.
@@ -870,59 +1740,37 @@ pub fn is_environment_fully_installed(app_handle: &AppHandle) -> bool {
 /// spawns. `force = true` (install/repair flows) always performs the full
 /// verification.
 pub async fn start_engine(app_handle: AppHandle, force: bool) -> Result<(), String> {
-    let already_installed = is_environment_fully_installed(&app_handle);
-
-    // ── Fast path: everything is in place — zero subprocess work ──────────────
-    if !force && already_installed {
-        let venv_dir = get_engine_venv_path(&app_handle)?;
-        let venv_exe = get_venv_python_exe(&venv_dir);
-        if venv_exe.exists() {
-            *STATE.python_exe.lock().unwrap() = venv_exe.to_string_lossy().to_string();
+    if !force && is_environment_fully_installed(&app_handle) {
+        if let Some(ready_py) = resolve_ready_python_exe(&app_handle) {
+            *STATE.python_exe.lock().unwrap() = ready_py.to_string_lossy().to_string();
             set_status_progress(Some(&app_handle), "Alignment Engine Ready", 100, true);
             return Ok(());
         }
     }
 
-    if !already_installed {
-        set_status_progress(Some(&app_handle), "Resolving Python environment...", 5, false);
-    }
+    let _guard = SETUP_LOCK.lock().await;
 
-    // 1. Resolve base Python (system → portable download)
-    let base_python = match resolve_system_python() {
-        Some(sys) => sys,
-        None => ensure_portable_python_runtime(&app_handle).await?,
-    };
-
-    // 2. Create isolated venv (QuranCaption pattern)
-    let venv_dir = create_venv_if_missing(&app_handle, &base_python)?;
-    let venv_python_exe = get_venv_python_exe(&venv_dir);
-    *STATE.python_exe.lock().unwrap() = venv_python_exe.to_string_lossy().to_string();
-
-    // 3. pip install with streaming progress
-    ensure_dependencies(&app_handle, &venv_python_exe)?;
-    fs::write(venv_dir.join(DEPENDENCIES_MARKER), b"ok")
-        .map_err(|e| format!("Failed to write dependency marker: {}", e))?;
-
-    let project_root = resolve_project_root(&app_handle)?;
-
-    // 4. Bootstrap DLLs on Windows (exact QuranCaption pattern)
-    if cfg!(target_os = "windows") {
-        let run_script = project_root.join("run.py");
-        if run_script.exists() {
-            let mut init_cmd = Command::new(&venv_python_exe);
-            init_cmd.arg(&run_script).arg("--help");
-            init_cmd.current_dir(&project_root);
-            configure_command_no_window(&mut init_cmd);
-            let _ = init_cmd.output();
+    // Re-check after acquiring the lock: another concurrent `start_engine` may have just finished it.
+    if !force && is_environment_fully_installed(&app_handle) {
+        if let Some(ready_py) = resolve_ready_python_exe(&app_handle) {
+            *STATE.python_exe.lock().unwrap() = ready_py.to_string_lossy().to_string();
+            set_status_progress(Some(&app_handle), "Alignment Engine Ready", 100, true);
+            return Ok(());
         }
     }
 
-    // 5. Download ONNX models
-    ensure_engine_models(&app_handle).await?;
+    reset_setup_state(Some(&app_handle), "Preparing Python runtime...", 5);
 
-    // 6. Mark ready — no server needed
-    set_status_progress(Some(&app_handle), "Alignment Engine Ready", 100, true);
-    Ok(())
+    match run_engine_setup_steps(&app_handle).await {
+        Ok(()) => {
+            set_status_progress(Some(&app_handle), "Alignment Engine Ready", 100, true);
+            Ok(())
+        }
+        Err((err, missing_items)) => {
+            set_status_error_with_items(&app_handle, &err, missing_items);
+            Err(err)
+        }
+    }
 }
 
 // ── Alignment — direct process execution ──────────────────────────────────────
@@ -966,24 +1814,22 @@ pub fn run_alignment(
     // Kill any running alignment first
     stop_engine();
 
+    if !is_environment_fully_installed(&app_handle) {
+        return Err(
+            "Local alignment engine is not installed yet. Open Setup to install Python & speech models."
+                .to_string(),
+        );
+    }
+
     let mut python_exe_str = STATE.python_exe.lock().unwrap().clone();
-    if python_exe_str.is_empty() {
-        if let Ok(venv_dir) = get_engine_venv_path(&app_handle) {
-            let venv_exe = get_venv_python_exe(&venv_dir);
-            if venv_exe.exists() {
-                python_exe_str = venv_exe.to_string_lossy().to_string();
-                *STATE.python_exe.lock().unwrap() = python_exe_str.clone();
-            }
-        }
-        if python_exe_str.is_empty() {
-            if let Some(sys_exe) = resolve_system_python() {
-                python_exe_str = sys_exe.to_string_lossy().to_string();
-                *STATE.python_exe.lock().unwrap() = python_exe_str.clone();
-            }
+    if python_exe_str.is_empty() || !PathBuf::from(&python_exe_str).exists() {
+        if let Some(ready_exe) = resolve_ready_python_exe(&app_handle) {
+            python_exe_str = ready_exe.to_string_lossy().to_string();
+            *STATE.python_exe.lock().unwrap() = python_exe_str.clone();
         }
     }
     if python_exe_str.is_empty() {
-        return Err("Python environment not ready. Please wait for setup to complete.".to_string());
+        return Err("Python environment not ready. Please complete engine setup first.".to_string());
     }
     let python_exe = PathBuf::from(&python_exe_str);
     if !python_exe.exists() {
@@ -991,6 +1837,7 @@ pub fn run_alignment(
     }
 
     let project_root = resolve_project_root(&app_handle)?;
+    let model_dir_override = resolve_model_dir_override(&app_handle, &project_root);
 
     // Resolve the local aligner script path.
     let script_py = resolve_aligner_script(&app_handle)?;
@@ -1001,7 +1848,11 @@ pub fn run_alignment(
     cmd_args.push(audio_path.clone());
 
     // Be explicit; the script must not infer mode from its own defaults.
-    cmd_args.push(if fast { "--fast".to_string() } else { "--no-fast".to_string() });
+    cmd_args.push(if fast {
+        "--fast".to_string()
+    } else {
+        "--no-fast".to_string()
+    });
 
     if let Some(ref q) = qiraat {
         let q_trimmed = q.trim();
@@ -1024,9 +1875,21 @@ pub fn run_alignment(
     let src_dir = project_root.join("src");
     let existing_ppath = std::env::var("PYTHONPATH").unwrap_or_default();
     let python_path = if existing_ppath.is_empty() {
-        format!("{}{}{}", project_root.to_string_lossy(), sep, src_dir.to_string_lossy())
+        format!(
+            "{}{}{}",
+            project_root.to_string_lossy(),
+            sep,
+            src_dir.to_string_lossy()
+        )
     } else {
-        format!("{}{}{}{}{}", project_root.to_string_lossy(), sep, src_dir.to_string_lossy(), sep, existing_ppath)
+        format!(
+            "{}{}{}{}{}",
+            project_root.to_string_lossy(),
+            sep,
+            src_dir.to_string_lossy(),
+            sep,
+            existing_ppath
+        )
     };
 
     let mut cmd = Command::new(&python_exe);
@@ -1039,11 +1902,14 @@ pub fn run_alignment(
     cmd.env("PYTHONFAULTHANDLER", "1");
     cmd.env("PYTHONPATH", &python_path);
     cmd.env("QURAN_PROJECT_ROOT", project_root.to_string_lossy().as_ref());
+    if let Some(ref model_dir) = model_dir_override {
+        cmd.env("QC_WORD_TIMING_MODEL_DIR", model_dir.to_string_lossy().as_ref());
+    }
     cmd.env("OMP_WAIT_POLICY", "PASSIVE");
     cmd.env("KMP_BLOCKTIME", "0");
     cmd.env("PIP_DISABLE_PIP_VERSION_CHECK", "1");
-    cmd.stdout(std::process::Stdio::piped());
-    cmd.stderr(std::process::Stdio::piped());
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
     configure_command_no_window(&mut cmd);
 
     let display_target = PathBuf::from(&audio_path)
@@ -1078,7 +1944,9 @@ pub fn run_alignment(
         }),
     );
 
-    let mut child = cmd.spawn().map_err(|e| format!("Failed to spawn Python segmenter: {}", e))?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn Python segmenter: {}", e))?;
 
     // Capture stderr in a separate thread (QuranCaption pattern)
     let stderr_stream = child.stderr.take().ok_or("Failed to capture stderr")?;
@@ -1090,29 +1958,29 @@ pub fn run_alignment(
 
     let stderr_handle = std::thread::spawn(move || {
         let reader = BufReader::new(stderr_stream);
-        for line in reader.lines() {
-            if let Ok(line) = line {
-                let trimmed = line.trim();
-                if trimmed.is_empty() { continue; }
-                if trimmed.starts_with("STATUS:") {
-                    let json_str = trimmed.trim_start_matches("STATUS:");
-                    if let Ok(status_data) = serde_json::from_str::<serde_json::Value>(json_str) {
-                        let _ = app_clone_stderr.emit(
-                            "align-event",
-                            serde_json::json!({"type": "progress", "data": status_data}),
-                        );
-                    }
-                } else {
+        for line in reader.lines().flatten() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.starts_with("STATUS:") {
+                let json_str = trimmed.trim_start_matches("STATUS:");
+                if let Ok(status_data) = serde_json::from_str::<serde_json::Value>(json_str) {
                     let _ = app_clone_stderr.emit(
                         "align-event",
-                        serde_json::json!({"type": "stderr", "text": trimmed}),
+                        serde_json::json!({"type": "progress", "data": status_data}),
                     );
-                    if let Ok(mut l) = stderr_lines_clone.lock() {
-                        l.push(trimmed.to_string());
-                        if l.len() > 120 {
-                            let drain = l.len() - 120;
-                            l.drain(0..drain);
-                        }
+                }
+            } else {
+                let _ = app_clone_stderr.emit(
+                    "align-event",
+                    serde_json::json!({"type": "stderr", "text": trimmed}),
+                );
+                if let Ok(mut l) = stderr_lines_clone.lock() {
+                    l.push(trimmed.to_string());
+                    if l.len() > 120 {
+                        let drain = l.len() - 120;
+                        l.drain(0..drain);
                     }
                 }
             }
@@ -1129,21 +1997,37 @@ pub fn run_alignment(
     std::thread::spawn(move || {
         let mut stdout_buffer = String::new();
         let reader = BufReader::new(stdout_stream);
-        for line in reader.lines() {
-            let Ok(line) = line else { break };
+        for line in reader.lines().flatten() {
             stdout_buffer.push_str(&line);
             stdout_buffer.push('\n');
         }
 
-        // Wait for child process to finish
-        let exit_code = {
-            let mut lock = STATE.child.lock().unwrap();
-            if let Some(ref mut child) = *lock {
-                child.wait().map(|s| s.code().unwrap_or(-1)).unwrap_or(-1)
-            } else {
-                -1
+        // Wait for child process without holding STATE.child across blocking calls
+        let mut exit_code: i32 = -1;
+        let wait_deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let poll_state = {
+                let mut lock = STATE.child.lock().unwrap();
+                match *lock {
+                    Some(ref mut child) => child.try_wait(),
+                    None => break,
+                }
+            };
+            match poll_state {
+                Ok(Some(status)) => {
+                    exit_code = status.code().unwrap_or(-1);
+                    break;
+                }
+                Ok(None) => {
+                    if Instant::now() >= wait_deadline {
+                        stop_engine();
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(_) => break,
             }
-        };
+        }
         *STATE.child.lock().unwrap() = None;
         let _ = stderr_handle.join();
 
@@ -1219,11 +2103,13 @@ pub fn stop_engine() {
             #[cfg(target_os = "windows")]
             {
                 let pid = child.id();
-                let _ = Command::new("taskkill")
-                    .args(["/pid", &pid.to_string(), "/T", "/F"])
-                    .output();
+                let mut kill_cmd = Command::new("taskkill");
+                kill_cmd.args(["/pid", &pid.to_string(), "/T", "/F"]);
+                configure_command_no_window(&mut kill_cmd);
+                let _ = kill_cmd.output();
             }
             let _ = child.kill();
+            let _ = child.wait();
         }
     }
 }

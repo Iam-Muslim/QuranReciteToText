@@ -5,42 +5,45 @@ use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Emitter};
 use crate::process_utils::configure_command_no_window;
 
-/// Resolves ffmpeg executable path from PATH or common bundled locations.
-pub fn resolve_ffmpeg() -> Option<String> {
-    if let Ok(output) = Command::new("ffmpeg").arg("-version").output() {
+fn resolve_media_tool(tool_name: &str, fallback_paths: &[&str]) -> Option<String> {
+    let mut cmd = Command::new(tool_name);
+    cmd.arg("-version");
+    configure_command_no_window(&mut cmd);
+    if let Ok(output) = cmd.output() {
         if output.status.success() {
-            return Some("ffmpeg".to_string());
+            return Some(tool_name.to_string());
         }
     }
-    for candidate in &[
-        "C:\\ffmpeg\\ffmpeg.exe",
-        "binaries/ffmpeg.exe",
-        "resources/binaries/ffmpeg.exe",
-    ] {
+    for candidate in fallback_paths {
         if Path::new(candidate).exists() {
-            return Some(candidate.to_string());
+            return Some((*candidate).to_string());
         }
     }
     None
 }
 
+/// Resolves ffmpeg executable path from PATH or common bundled locations.
+pub fn resolve_ffmpeg() -> Option<String> {
+    resolve_media_tool(
+        "ffmpeg",
+        &[
+            "C:\\ffmpeg\\ffmpeg.exe",
+            "binaries/ffmpeg.exe",
+            "resources/binaries/ffmpeg.exe",
+        ],
+    )
+}
+
 /// Resolves ffprobe executable path from PATH or common bundled locations.
 pub fn resolve_ffprobe() -> Option<String> {
-    if let Ok(output) = Command::new("ffprobe").arg("-version").output() {
-        if output.status.success() {
-            return Some("ffprobe".to_string());
-        }
-    }
-    for candidate in &[
-        "C:\\ffmpeg\\ffprobe.exe",
-        "binaries/ffprobe.exe",
-        "resources/binaries/ffprobe.exe",
-    ] {
-        if Path::new(candidate).exists() {
-            return Some(candidate.to_string());
-        }
-    }
-    None
+    resolve_media_tool(
+        "ffprobe",
+        &[
+            "C:\\ffmpeg\\ffprobe.exe",
+            "binaries/ffprobe.exe",
+            "resources/binaries/ffprobe.exe",
+        ],
+    )
 }
 
 /// Measures container PTS stretch vs decoded packet content duration (ms).

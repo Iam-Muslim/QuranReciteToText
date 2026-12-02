@@ -130,7 +130,7 @@ onMounted(async () => {
     }
     window.addEventListener('keydown', handleGlobalKeydown);
 
-    const openEngineSetup = () => updateModalRef.value?.open('app_init');
+    const openEngineSetup = () => updateModalRef.value?.open('app_init', { autoStart: true });
     window.addEventListener('quran-open-setup', openEngineSetup);
     (window as any).__quranRemoveEngineSetup = () => window.removeEventListener('quran-open-setup', openEngineSetup);
   }
