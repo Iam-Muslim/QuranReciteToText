@@ -1315,30 +1315,47 @@ def _refine_pause_word_tails(
 def _restore_held_cross_word_boundaries(
     linear: List[Tuple[QuranSegment, Optional[AyahSubSegment], QuranWord]],
     held_baseline_starts: Optional[Dict[Tuple[Optional[int], str], float]],
+    held_baseline_ends: Optional[Dict[Tuple[Optional[int], str], float]] = None,
 ) -> None:
-    """Restores word boundaries only when held-blank attribution shifted a word's first phoneme earlier."""
-    if not held_baseline_starts or not linear:
+    """Restores word boundaries only when held-blank attribution shifted a word's edge phoneme."""
+    if (not held_baseline_starts and not held_baseline_ends) or not linear:
         return
-    for idx, (seg_c, sub_c, cw) in enumerate(linear):
-        if not cw.phonemes:
-            continue
-        c0 = cw.phonemes[0]
-        b_start = held_baseline_starts.get((c0.get("peak_frame"), c0.get("phoneme")))
-        if b_start is None:
-            continue
-        b_start = round(float(b_start), 3)
-        if idx > 0:
-            seg_p, sub_p, pw = linear[idx - 1]
-            if abs(cw.start - pw.end) <= 0.002 and pw.start < b_start < cw.end:
-                _set_contiguous_word_boundary(seg_p, sub_p, pw, seg_c, sub_c, cw, b_start)
+    if held_baseline_starts:
+        for idx, (seg_c, sub_c, cw) in enumerate(linear):
+            if not cw.phonemes:
                 continue
-        if cw.start < b_start < cw.end:
-            c0["start"] = b_start
-            cw.start = b_start
-            if sub_c is not None and sub_c.words and sub_c.words[0] is cw:
-                sub_c.start_time = b_start
-            if seg_c.words and seg_c.words[0] is cw:
-                seg_c.start_time = b_start
+            c0 = cw.phonemes[0]
+            b_start = held_baseline_starts.get((c0.get("peak_frame"), c0.get("phoneme")))
+            if b_start is None:
+                continue
+            b_start = round(float(b_start), 3)
+            if idx > 0:
+                seg_p, sub_p, pw = linear[idx - 1]
+                if abs(cw.start - pw.end) <= 0.002 and pw.start < b_start < cw.end:
+                    _set_contiguous_word_boundary(seg_p, sub_p, pw, seg_c, sub_c, cw, b_start)
+                    continue
+            if cw.start < b_start < cw.end:
+                c0["start"] = b_start
+                cw.start = b_start
+                if sub_c is not None and sub_c.words and sub_c.words[0] is cw:
+                    sub_c.start_time = b_start
+                if seg_c.words and seg_c.words[0] is cw:
+                    seg_c.start_time = b_start
+    if held_baseline_ends:
+        for idx, (seg_p, sub_p, pw) in enumerate(linear):
+            pphs = pw.phonemes or []
+            if not pphs:
+                continue
+            p_last = pphs[-1]
+            b_end = held_baseline_ends.get((p_last.get("peak_frame"), p_last.get("phoneme")))
+            if b_end is None:
+                continue
+            b_end = round(float(b_end), 3)
+            next_w = linear[idx + 1][2] if idx + 1 < len(linear) else None
+            if pw.end < b_end and (next_w is None or b_end <= float(next_w.start) + 0.002):
+                p_last["end"] = b_end
+                pw.end = b_end
+                _update_word_right_boundary(seg_p, sub_p, pw, b_end)
 
 
 def _apply_baseline_intra_word_starts(
@@ -1395,6 +1412,7 @@ def _refine_wasl_geminate_boundaries(
     segments: List[QuranSegment],
     audio_pcm: Optional[np.ndarray],
     held_baseline_starts: Optional[Dict[Tuple[Optional[int], str], float]] = None,
+    held_baseline_ends: Optional[Dict[Tuple[Optional[int], str], float]] = None,
 ) -> None:
     """Refines merged word boundaries on continuous Wasl, Idgham, Iqlab/Ikhfa, and obstruent onsets."""
     if not segments:
@@ -1410,7 +1428,7 @@ def _refine_wasl_geminate_boundaries(
             for w in seg.words:
                 linear.append((seg, None, w))
 
-    _restore_held_cross_word_boundaries(linear, held_baseline_starts)
+    _restore_held_cross_word_boundaries(linear, held_baseline_starts, held_baseline_ends)
 
     if audio_pcm is None or len(audio_pcm) == 0:
         return
@@ -1655,6 +1673,11 @@ class QuranMatcher:
             for t in aligned_phonemes
             if t.baseline_start is not None
         }
+        held_baseline_ends = {
+            (t.peak_frame, t.phoneme): float(t.baseline_end)
+            for t in aligned_phonemes
+            if t.baseline_end is not None
+        }
 
         # 1. Automatic Multi-Surah / Single-Surah Detection
         if target_surah is not None:
@@ -1695,7 +1718,7 @@ class QuranMatcher:
                 start_ayah=detected_start_ayah or 1,
                 end_ayah=detected_end_ayah,
             )
-            _refine_wasl_geminate_boundaries(segs, audio_pcm, held_baseline_starts)
+            _refine_wasl_geminate_boundaries(segs, audio_pcm, held_baseline_starts, held_baseline_ends)
             return segs
 
         # Multi-Surah Recitation Sequential Alignment
@@ -1734,7 +1757,7 @@ class QuranMatcher:
                 global_seg_idx += 1
                 all_segments.append(seg)
 
-        _refine_wasl_geminate_boundaries(all_segments, audio_pcm, held_baseline_starts)
+        _refine_wasl_geminate_boundaries(all_segments, audio_pcm, held_baseline_starts, held_baseline_ends)
         return all_segments
 
     def _align_surah_section(

@@ -37,7 +37,7 @@ import {
 } from './api';
 import { vaultSave, vaultLoad, vaultDelete, vaultDuplicate, persistProjectAudio, safeProjectFileName, uniqueVaultFileName, vaultList } from './projectVault';
 import { auditSurah } from './auditorEngine';
-import { auditProject, type ProjectAudit } from './projectAudit';
+import type { ProjectAudit } from './projectAudit';
 import { AutosaveService, type SaveStatus } from './autosaveService';
 import { parseCanonicalSurahs } from './segmentIngest';
 import type { Ref } from 'vue';

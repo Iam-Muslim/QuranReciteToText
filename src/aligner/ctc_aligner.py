@@ -1018,7 +1018,7 @@ class CtcViterbiAligner:
                 pause_intervals=pause_intervals,
             )
 
-        base_s_secs, _ = _finalize_aligned_times(
+        base_s_secs, base_e_secs = _finalize_aligned_times(
             raw_starts=raw_starts,
             raw_ends=raw_ends,
             lookahead=lookahead,
@@ -1070,6 +1070,7 @@ class CtcViterbiAligner:
             s_final = float(min(audio_duration, max(0.0, s_secs[i])))
             e_final = float(min(audio_duration, max(s_final, e_secs[i])))
             bs_final = float(min(audio_duration, max(0.0, base_s_secs[i])))
+            be_final = float(min(audio_duration, max(bs_final, base_e_secs[i])))
             pk_final = float(min(audio_duration, max(s_final, min(e_final, pk_secs[i]))))
             p_orig = target_phonemes[i]
 
@@ -1087,6 +1088,7 @@ class CtcViterbiAligner:
                     raw_start=p_orig.raw_start if p_orig.raw_start is not None else p_orig.start,
                     raw_end=p_orig.raw_end if p_orig.raw_end is not None else p_orig.end,
                     baseline_start=round(bs_final, 3) if abs(bs_final - s_final) > 1e-4 else None,
+                    baseline_end=round(be_final, 3) if abs(be_final - e_final) > 1e-4 else None,
                 )
             )
 

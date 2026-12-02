@@ -26,6 +26,7 @@ class PhonemeToken:
     raw_start: Optional[float] = None
     raw_end: Optional[float] = None
     baseline_start: Optional[float] = None
+    baseline_end: Optional[float] = None
 
     @property
     def duration(self) -> float:
