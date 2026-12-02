@@ -28,8 +28,18 @@ export interface AudioLoadPlan {
   needsDurationProbe: boolean;
 }
 
+/**
+ * True for Tauri local asset URLs (`asset://...`, `http(s)://asset.localhost/...`)
+ * and in-memory browser URLs (`blob:`, `data:`) that never hit the network.
+ */
+export function isLocalAssetUrl(url: string): boolean {
+  const trimmed = url.trim();
+  return /^(?:asset:|https?:\/\/asset\.localhost(?:\/|$)|blob:|data:)/i.test(trimmed);
+}
+
 export function isRemoteAudioUrl(url: string): boolean {
   const trimmed = url.trim();
+  if (isLocalAssetUrl(trimmed)) return false;
   // Local loopback proxy URLs (http://127.0.0.1:.../stream/...) serve cached remote streams.
   return /^https?:/i.test(trimmed);
 }
@@ -37,6 +47,7 @@ export function isRemoteAudioUrl(url: string): boolean {
 /**
  * Builds a lightweight waveform envelope directly from aligned word/intro timings
  * so remote streams render meaningful speech activity without downloading the audio file.
+ * Keeps silent gaps strictly at 0 so pauses drop cleanly to the center baseline.
  */
 export function deriveTimingEnvelopePeaks(
   surah: {
@@ -44,7 +55,7 @@ export function deriveTimingEnvelopePeaks(
     ayahs?: ReadonlyArray<{ segments?: ReadonlyArray<{ words?: ReadonlyArray<{ start: number; end: number }> }> }>;
   } | null | undefined,
   durationSeconds: number,
-  maxBuckets = 2400,
+  maxBuckets = 16000,
 ): number[] | null {
   if (!surah || !(durationSeconds > 0)) return null;
   const intervals: Array<{ start: number; end: number }> = [];
@@ -64,15 +75,18 @@ export function deriveTimingEnvelopePeaks(
   }
   if (intervals.length === 0) return null;
 
-  const buckets = Math.max(120, Math.min(maxBuckets, Math.round(durationSeconds * 8)));
-  const peaks = new Array<number>(buckets).fill(0.04);
+  const buckets = Math.max(240, Math.min(maxBuckets, Math.round(durationSeconds * 24)));
+  const peaks = new Array<number>(buckets).fill(0);
   for (const { start, end } of intervals) {
     const from = Math.max(0, Math.floor((start / durationSeconds) * buckets));
-    const to = Math.min(buckets - 1, Math.ceil((end / durationSeconds) * buckets));
+    const to = Math.min(buckets - 1, Math.floor((end / durationSeconds) * buckets));
+    const span = Math.max(1, to - from);
     for (let i = from; i <= to; i++) {
-      // Gentle speech envelope per word rather than a uniform solid bar.
-      const progress = to > from ? (i - from) / (to - from) : 0.5;
-      const shape = 0.35 + 0.45 * Math.sin(Math.PI * progress);
+      // Syllabic articulation modulation inside active speech only; silence stays 0.
+      const progress = to > from ? (i - from) / span : 0.5;
+      const edgeTaper = Math.sin(Math.PI * progress);
+      const syllablePulse = 0.65 + 0.35 * Math.abs(Math.sin(Math.PI * progress * 3));
+      const shape = Math.min(0.88, (0.22 + 0.58 * edgeTaper) * syllablePulse);
       if (shape > peaks[i]) peaks[i] = Number(shape.toFixed(3));
     }
   }
@@ -82,6 +96,15 @@ export function deriveTimingEnvelopePeaks(
 export function planAudioLoad(input: AudioLoadInput): AudioLoadPlan {
   const hasDuration = Number.isFinite(input.knownDuration) && input.knownDuration > 0;
 
+  // Real local files on disk always win so they get crisp FFmpeg waveform peaks
+  // regardless of asset URL scheme (e.g. Windows http://asset.localhost/...).
+  if (input.isNativeFile) {
+    return {
+      strategy: 'native-peaks',
+      needsDurationProbe: false,
+    };
+  }
+
   if (input.isRemote) {
     return {
       strategy: input.hasStoredPeaks && hasDuration ? 'stored-peaks' : 'remote-envelope',
@@ -90,7 +113,7 @@ export function planAudioLoad(input: AudioLoadInput): AudioLoadPlan {
   }
 
   return {
-    strategy: input.isNativeFile ? 'native-peaks' : 'local-decode',
+    strategy: 'local-decode',
     needsDurationProbe: false,
   };
 }

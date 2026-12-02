@@ -46,7 +46,7 @@
           >
             <span style="font-size: 13px;">🤗</span>
             <span>Hugging Face</span>
-            <span class="tab-badge tab-badge-cloud">{{ cloudProjects.length }}</span>
+            <span v-if="cloudProjectsLoaded" class="tab-badge tab-badge-cloud">{{ cloudProjects.length }}</span>
           </button>
         </div>
 
@@ -212,7 +212,7 @@
             <!-- Card Body: Clear, Prominent Project Name -->
             <div class="card-body">
               <h3 class="card-name" :title="item.project_name" dir="auto">{{ item.project_name }}</h3>
-              <p v-if="item.reciter" class="card-reciter" :title="item.reciter">{{ item.reciter }}</p>
+              <p v-if="item.reciter && item.reciter !== item.project_name" class="card-reciter" :title="item.reciter">{{ item.reciter }}</p>
 
               <div class="card-meta-line">
                 <span class="meta-tag surah-count-pill">
@@ -332,7 +332,7 @@
             <!-- Card Body: Clear, Prominent Project Name -->
             <div class="card-body">
               <h3 class="card-name" :title="p.project_name">{{ p.project_name }}</h3>
-              <p v-if="p.reciter" class="card-reciter" :title="p.reciter">{{ p.reciter }}</p>
+              <p v-if="p.reciter && p.reciter !== p.project_name" class="card-reciter" :title="p.reciter">{{ p.reciter }}</p>
 
               <div class="card-meta-line">
                 <span v-if="p.cloud_origin" class="meta-tag hf-origin-pill" title="Imported from Hugging Face dataset">
@@ -762,6 +762,30 @@ import {
 import { getProjectFileName, normalizeProjectSummary } from '../services/projectSummary';
 
 const CACHE_KEY = 'quran_studio_projects_cache';
+const CLONED_HF_KEY = 'quran_cloned_hf_projects';
+
+function readClonedHfKeys(): Set<string> {
+  try {
+    const raw = localStorage.getItem(CLONED_HF_KEY);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw);
+    return new Set(Array.isArray(parsed) ? parsed.filter((v: any) => typeof v === 'string') : []);
+  } catch {
+    return new Set();
+  }
+}
+
+function writeClonedHfKeys(keys: Set<string>) {
+  try {
+    localStorage.setItem(CLONED_HF_KEY, JSON.stringify([...keys]));
+  } catch {
+    // ignore
+  }
+}
+
+function hfCloneKey(item: any): string {
+  return `${String(currentHfRepo.value || '').trim()}::${String(item?.project_id || item?.id || item?.folder || '').trim()}`;
+}
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -769,6 +793,7 @@ function errorMessage(error: unknown): string {
 
 const activeViewMode = ref<'local' | 'cloud'>('local');
 const cloudProjects = ref<CloudReciterProject[]>([]);
+const cloudProjectsLoaded = ref(false);
 const isFetchingCloud = ref(false);
 const openingProjectId = ref<string | null>(null);
 const openingProjectProgress = ref('');
@@ -804,6 +829,7 @@ const newRiwayah = ref('Hafs');
 const isCreating = ref(false);
 const isFetching = ref(false);
 const projectsList = ref<ProjectSummary[]>([]);
+const clonedHfKeys = ref<Set<string>>(readClonedHfKeys());
 const fileInputRef = ref<HTMLInputElement | null>(null);
 
 /** Desktop app vs shared-link/browser mode (vault storage, no folder reveal). */
@@ -853,12 +879,23 @@ async function fetchCloudProjects() {
     isFetchingCloud.value = false;
     return;
   }
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    isFetchingCloud.value = false;
+    if (activeViewMode.value === 'cloud') {
+      loadError.value = 'Offline — connect to the internet to browse Hugging Face datasets.';
+      setTimeout(() => { loadError.value = ''; }, 4000);
+    }
+    return;
+  }
   isFetchingCloud.value = true;
   try {
     cloudProjects.value = await apiFetchCloudProjects();
+    cloudProjectsLoaded.value = true;
   } catch (err) {
-    loadError.value = `Failed to fetch Hugging Face dataset: ${errorMessage(err)}`;
-    setTimeout(() => { loadError.value = ''; }, 4000);
+    if (activeViewMode.value === 'cloud') {
+      loadError.value = `Failed to fetch Hugging Face dataset: ${errorMessage(err)}`;
+      setTimeout(() => { loadError.value = ''; }, 4000);
+    }
   } finally {
     isFetchingCloud.value = false;
   }
@@ -880,6 +917,8 @@ async function handleOpenHfProject(item: CloudReciterProject) {
       openingProjectProgress.value = `Loading ${loaded}/${total}…`;
     }, controller.signal);
     if (ok) {
+      clonedHfKeys.value.add(hfCloneKey(item));
+      writeClonedHfKeys(clonedHfKeys.value);
       showToast(`"${item.project_name}" imported from Hugging Face to Local Projects!`);
       await fetchProjects();
     } else {
@@ -1126,7 +1165,6 @@ onMounted(() => {
   }
 
   fetchProjects();
-  fetchCloudProjects();
 
   const handleGlobalKey = (e: KeyboardEvent) => {
     if (e.key === 'Escape') {
@@ -1254,6 +1292,48 @@ async function fetchProjects(retries?: number | Event) {
     }
 
     projectsList.value = list;
+
+    // Reconcile the "cloned from Hugging Face" flags with the local project list
+    // so a deleted local project no longer shows as cloned, while surviving a
+    // refresh/restart even when cloud metadata is sparse.
+    try {
+      const nextKeys = new Set<string>();
+      for (const key of clonedHfKeys.value) {
+        const parts = key.split('::');
+        const repo = parts[0] || '';
+        const id = parts.slice(1).join('::');
+        const stillExists = (list || []).some((p: any) => {
+          const localRepo = String(p?.cloud_repo || p?.settings?.cloud_repo || '').trim();
+          if (repo && localRepo && localRepo !== repo) return false;
+          const localId = String(
+            p?.cloud_project_id || p?.settings?.cloud_project_id ||
+            p?.cloud_id || p?.settings?.cloud_id ||
+            p?.cloud_folder || p?.settings?.cloud_folder ||
+            p?.project_name || ''
+          ).trim();
+          if (!id) return false;
+          return localId === id ||
+            normalizeCloudFolder(localId) === normalizeCloudFolder(id) ||
+            String(p?.project_name || '').trim().toLowerCase() === String(id).trim().toLowerCase();
+        });
+        if (stillExists) nextKeys.add(key);
+      }
+      for (const p of (list || []) as any[]) {
+        const repo = String(p?.cloud_repo || p?.settings?.cloud_repo || currentHfRepo.value || '').trim();
+        const ids = [
+          p?.cloud_project_id || p?.settings?.cloud_project_id,
+          p?.cloud_id || p?.settings?.cloud_id,
+          p?.cloud_folder || p?.settings?.cloud_folder,
+          p?.project_name,
+        ].filter((v: any) => typeof v === 'string' && v.trim().length > 0);
+        for (const id of ids) nextKeys.add(`${repo}::${String(id).trim()}`);
+      }
+      clonedHfKeys.value = nextKeys;
+      writeClonedHfKeys(nextKeys);
+    } catch {
+      // ignore
+    }
+
     try {
       localStorage.setItem(CACHE_KEY, JSON.stringify(list));
     } catch (error) {
@@ -1500,17 +1580,38 @@ function normalizeCloudFolder(value?: string): string {
 }
 
 function isClonedLocally(item: any): boolean {
+  if (clonedHfKeys.value.has(hfCloneKey(item))) return true;
   const itemFolder = normalizeCloudFolder(item?.folder || item?.id || '');
   const itemId = String(item?.project_id || item?.id || '').trim();
   return (projectsList.value || []).some((p: any) => {
     const cloudOrigin = Boolean(p?.cloud_origin || p?.settings?.cloud_origin);
-    if (!cloudOrigin) return false;
     const cloudRepo = p?.cloud_repo || p?.settings?.cloud_repo || '';
     if (cloudRepo && currentHfRepo.value && cloudRepo !== currentHfRepo.value) return false;
+
     const localFolder = normalizeCloudFolder(p?.cloud_folder || p?.settings?.cloud_folder);
     if (itemFolder && localFolder && localFolder === itemFolder) return true;
-    const localProjectId = String(p?.cloud_project_id || p?.settings?.cloud_project_id || '').trim();
+
+    const localProjectId = String(p?.cloud_project_id || p?.settings?.cloud_project_id || p?.cloud_id || p?.settings?.cloud_id || '').trim();
     if (itemId && localProjectId && localProjectId === itemId) return true;
+
+    // Fallback for projects whose cloud metadata did not survive a refresh:
+    // match by project name (and reciter when available).
+    const localName = String(p?.project_name || '').trim().toLowerCase();
+    const itemName = String(item?.project_name || '').trim().toLowerCase();
+    if (itemName && localName && localName === itemName) {
+      const localReciter = String(p?.reciter || p?.settings?.reciter_name || p?.settings?.reciter || '').trim().toLowerCase();
+      const itemReciter = String(item?.reciter || item?.reciter_english || '').trim().toLowerCase();
+      if (!itemReciter || !localReciter || localReciter === itemReciter) return true;
+    }
+
+    // If the project is cloud-originated at all, also accept a matching reciter
+    // folder derived from the reciter name.
+    if (cloudOrigin) {
+      const localReciter = String(p?.reciter || p?.settings?.reciter_name || '').trim().toLowerCase();
+      const itemReciter = String(item?.reciter || item?.reciter_english || '').trim().toLowerCase();
+      if (itemReciter && localReciter && localReciter === itemReciter && itemName === localName) return true;
+    }
+
     return false;
   });
 }

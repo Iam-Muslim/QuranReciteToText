@@ -672,7 +672,7 @@ import {
   removeBackgroundDialog,
 } from '../services/backgroundDialogs';
 import { projectStore } from '../services/projectStore';
-import { isEngineInstalled, isTauriEnvironment } from '../services/api';
+import { isEngineInstalled, isTauriEnvironment, warmAlignEngine } from '../services/api';
 import { useAlignmentRunner, type QueueItem } from '../composables/useAlignmentRunner';
 import { useTimingImporter, EXAMPLE_TIMINGS_STRING, TIMING_RULES } from '../composables/useTimingImporter';
 import { 
@@ -938,7 +938,12 @@ function open() {
   engineMissing.value = false;
   if (isTauri) {
     isEngineInstalled()
-      .then((ok) => { engineMissing.value = !ok; })
+      .then((ok) => {
+        engineMissing.value = !ok;
+        if (ok && activeMode.value === 'align') {
+          warmAlignEngine(fastMode.value).catch(() => {});
+        }
+      })
       .catch(() => {});
   }
 }

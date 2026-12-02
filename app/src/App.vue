@@ -67,7 +67,7 @@
   </div>
 </template>
 <script setup lang="ts">
-import { ref, onMounted, onUnmounted } from 'vue';
+import { ref, watch, onMounted, onUnmounted } from 'vue';
 import { isTauriEnvironment } from './services/api';
 
 const isTauri = isTauriEnvironment();
@@ -106,11 +106,27 @@ const editWordModalRef = ref<InstanceType<typeof EditWordModal> | null>(null);
 const exportModalRef = ref<InstanceType<typeof ExportModal> | null>(null);
 const alignmentModalRef = ref<InstanceType<typeof AlignmentModal> | null>(null);
 const updateModalRef = ref<InstanceType<typeof UpdateModal> | null>(null);
+let startupUpdateTimer: ReturnType<typeof setTimeout> | null = null;
 
 /** Opened by the Rust side once Python setup is confirmed missing. */
 function openEngineSetup() {
  updateModalRef.value?.open('app_init', { autoStart: true });
 }
+
+function maybePromptAppUpdate() {
+  if (!isTauri) return;
+  if (!versionService.shouldAutoPrompt()) return;
+  if (updateModalRef.value?.isOpen()) return;
+  versionService.markAutoPrompted();
+  updateModalRef.value?.open('app_update');
+}
+
+watch(
+  [() => versionService.hasUpdate.value, () => versionService.latestVersion.value],
+  ([hasUp]) => {
+    if (hasUp) maybePromptAppUpdate();
+  }
+);
 
 onMounted(async () => {
   projectStore.currentTab.value = 'projects';
@@ -123,25 +139,39 @@ onMounted(async () => {
    }
 
   if (isTauri) {
+    versionService.startBackgroundPolling();
+    window.addEventListener('keydown', handleGlobalKeydown);
+    window.addEventListener('quran-open-setup', openEngineSetup);
+
     try {
       const { invoke } = await import('@tauri-apps/api/core');
       const isInstalled = await invoke<boolean>('is_engine_installed');
       if (!isInstalled) {
         updateModalRef.value?.open('app_init');
       } else {
-        versionService.init();
+        await versionService.resolveCurrentVersion();
+        await versionService.syncWindowTitle();
+        startupUpdateTimer = setTimeout(() => {
+          startupUpdateTimer = null;
+          void versionService.checkForUpdates({ silent: true }).then(() => maybePromptAppUpdate());
+        }, 1200);
       }
     } catch (error) {
       console.warn('Engine install check failed:', error);
-      versionService.init();
+      startupUpdateTimer = setTimeout(() => {
+        startupUpdateTimer = null;
+        void versionService.init().then(() => maybePromptAppUpdate());
+      }, 1200);
     }
-    window.addEventListener('keydown', handleGlobalKeydown);
-    window.addEventListener('quran-open-setup', openEngineSetup);
-   
   }
 });
 
 onUnmounted(() => {
+  if (startupUpdateTimer !== null) {
+    clearTimeout(startupUpdateTimer);
+    startupUpdateTimer = null;
+  }
+  versionService.stopBackgroundPolling();
   window.removeEventListener('keydown', handleGlobalKeydown);
   window.removeEventListener('quran-open-setup', openEngineSetup);
 });

@@ -66,19 +66,45 @@ class AudioPipeline:
         ref_norm_ph_path: str = DEFAULT_REF_NORM_PH_PATH,
         ph_index_path: str = DEFAULT_PH_INDEX_PATH,
         num_threads: int = 2,
+        on_status: Optional[Callable[[str, int], None]] = None,
     ) -> None:
         if "ONNX_NUM_THREADS" not in os.environ:
             os.environ["ONNX_NUM_THREADS"] = str(num_threads)
 
-        if self.transcriber is None:
-            self.transcriber = ZipformerONNX.get_instance()
+        need_zipformer = self.transcriber is None
+        need_matcher = (not self.matcher.is_initialized) and os.path.exists(quran_phonemes_path)
 
-        if not self.matcher.is_initialized and os.path.exists(quran_phonemes_path):
-            self.matcher.initialize_from_file(
-                json_file_path=quran_phonemes_path,
-                ref_norm_ph_path=ref_norm_ph_path,
-                ph_index_path=ph_index_path,
-            )
+        if on_status:
+            on_status("Loading Zipformer & Quran lexicon...", 6)
+
+        if need_zipformer or need_matcher:
+            from concurrent.futures import ThreadPoolExecutor
+            from src.vad import _get_silero_session
+
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                fut_z = pool.submit(ZipformerONNX.get_instance) if need_zipformer else None
+                fut_m = (
+                    pool.submit(
+                        self.matcher.initialize_from_file,
+                        json_file_path=quran_phonemes_path,
+                        ref_norm_ph_path=ref_norm_ph_path,
+                        ph_index_path=ph_index_path,
+                    )
+                    if need_matcher
+                    else None
+                )
+                fut_v = pool.submit(_get_silero_session)
+                if fut_z is not None:
+                    self.transcriber = fut_z.result()
+                if fut_m is not None:
+                    fut_m.result()
+                try:
+                    fut_v.result()
+                except Exception:
+                    pass
+
+        if on_status:
+            on_status("Warming alignment kernels...", 8)
 
         # Warm up Numba JIT kernels so runtime Phase 2 and Phase 3 are instant
         try:

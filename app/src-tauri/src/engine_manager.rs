@@ -10,11 +10,11 @@
 //!     and forwarding stdout/stderr as Tauri events
 
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use lazy_static::lazy_static;
@@ -50,9 +50,26 @@ pub struct SetupMissingItem {
     pub reason: String,
 }
 
-struct EngineGlobalState {
-    /// The active alignment child process (if any).
+struct WorkerShared {
+    active_job: AtomicBool,
+    warm_ready: AtomicBool,
+    cancelled: AtomicBool,
+    stderr_lines: Mutex<Vec<String>>,
+}
+
+struct WarmWorker {
+    id: u64,
+    app_handle: Mutex<AppHandle>,
     child: Mutex<Option<Child>>,
+    stdin: Mutex<Option<ChildStdin>>,
+    resp_rx: Mutex<Option<mpsc::Receiver<String>>>,
+    shared: Arc<WorkerShared>,
+}
+
+struct EngineGlobalState {
+    /// Persistent warm alignment worker process (if running).
+    worker: Mutex<Option<Arc<WarmWorker>>>,
+    worker_seq: AtomicU64,
     ready: AtomicBool,
     installing: AtomicBool,
     progress: Mutex<u8>,
@@ -64,7 +81,8 @@ struct EngineGlobalState {
 
 lazy_static! {
     static ref STATE: EngineGlobalState = EngineGlobalState {
-        child: Mutex::new(None),
+        worker: Mutex::new(None),
+        worker_seq: AtomicU64::new(1),
         ready: AtomicBool::new(false),
         installing: AtomicBool::new(false),
         progress: Mutex::new(0),
@@ -75,6 +93,8 @@ lazy_static! {
     };
     /// Serializes `start_engine` so startup setup and user-triggered retries never race.
     static ref SETUP_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::new(());
+    /// Serializes worker spawn/reuse transitions so concurrent warm + run calls never race.
+    static ref WORKER_LOCK: Mutex<()> = Mutex::new(());
 }
 
 // ── Status helpers ────────────────────────────────────────────────────────────
@@ -1980,22 +2000,40 @@ fn extract_json_payload(stdout_buffer: &str) -> Result<serde_json::Value, String
     Err("Aligner script returned no JSON output".to_string())
 }
 
-/// Spawns the local aligner script directly and streams output as Tauri events.
-///
-/// Progress lines on stderr prefixed `STATUS:<json>` are forwarded as
-/// `align-event` `{type: "progress", data: <json>}`; other stderr lines are
-/// forwarded as `align-event` `{type: "stderr", text: <str>}`. On completion an
-/// `align-event` `{type: "complete"}` or `{type: "error"}` is emitted.
-pub fn run_alignment(
-    app_handle: AppHandle,
-    audio_path: Option<String>,
-    fast: bool,
-    qiraat: Option<String>,
-) -> Result<(), String> {
-    // Kill any running alignment first
-    stop_engine();
+fn kill_worker_process(worker: &WarmWorker) {
+    worker.shared.cancelled.store(true, Ordering::Release);
+    worker.shared.active_job.store(false, Ordering::Release);
+    *lock_or_recover!(worker.stdin) = None;
+    if let Ok(mut lock) = worker.child.lock() {
+        if let Some(mut child) = lock.take() {
+            #[cfg(target_os = "windows")]
+            {
+                let pid = child.id();
+                let mut kill_cmd = Command::new("taskkill");
+                kill_cmd.args(["/pid", &pid.to_string(), "/T", "/F"]);
+                configure_command_no_window(&mut kill_cmd);
+                let _ = kill_cmd.output();
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
 
-    if !is_environment_fully_installed(&app_handle) {
+fn clear_worker_if_id(worker_id: u64) {
+    let mut slot = lock_or_recover!(STATE.worker);
+    if let Some(ref current) = *slot {
+        if current.id == worker_id {
+            *slot = None;
+        }
+    }
+}
+
+fn build_worker_command(
+    app_handle: &AppHandle,
+    fast: bool,
+) -> Result<(Command, PathBuf), String> {
+    if !is_environment_fully_installed(app_handle) {
         return Err(
             "Local alignment engine is not installed yet. Open Setup to install Python & speech models."
                 .to_string(),
@@ -2004,7 +2042,7 @@ pub fn run_alignment(
 
     let mut python_exe_str = lock_or_recover!(STATE.python_exe).clone();
     if python_exe_str.is_empty() || !PathBuf::from(&python_exe_str).exists() {
-        if let Some(ready_exe) = resolve_ready_python_exe(&app_handle) {
+        if let Some(ready_exe) = resolve_ready_python_exe(app_handle) {
             python_exe_str = ready_exe.to_string_lossy().to_string();
             *lock_or_recover!(STATE.python_exe) = python_exe_str.clone();
         }
@@ -2017,33 +2055,16 @@ pub fn run_alignment(
         return Err(format!("Python executable not found: {}", python_exe_str));
     }
 
-    let project_root = resolve_project_root(&app_handle)?;
-    let model_dir_override = resolve_model_dir_override(&app_handle, &project_root);
+    let project_root = resolve_project_root(app_handle)?;
+    let model_dir_override = resolve_model_dir_override(app_handle, &project_root);
+    let script_py = resolve_aligner_script(app_handle)?;
 
-    // Resolve the local aligner script path.
-    let script_py = resolve_aligner_script(&app_handle)?;
+    let cmd_args: Vec<String> = vec![
+        script_py.to_string_lossy().to_string(),
+        "--worker".to_string(),
+        if fast { "--fast" } else { "--no-fast" }.to_string(),
+    ];
 
-    let mut cmd_args: Vec<String> = vec![script_py.to_string_lossy().to_string()];
-
-    let audio_path = audio_path.ok_or("audio_path must be provided.")?;
-    cmd_args.push(audio_path.clone());
-
-    // Be explicit; the script must not infer mode from its own defaults.
-    cmd_args.push(if fast {
-        "--fast".to_string()
-    } else {
-        "--no-fast".to_string()
-    });
-
-    if let Some(ref q) = qiraat {
-        let q_trimmed = q.trim();
-        if !q_trimmed.is_empty() {
-            cmd_args.push("--qiraat".to_string());
-            cmd_args.push(q_trimmed.to_lowercase());
-        }
-    }
-
-    // Environment
     let path_var = std::env::var("PATH").unwrap_or_default();
     let sep = if cfg!(target_os = "windows") { ";" } else { ":" };
     let data_bin_dir = project_root.join("data").join("bin");
@@ -2089,17 +2110,172 @@ pub fn run_alignment(
     cmd.env("OMP_WAIT_POLICY", "PASSIVE");
     cmd.env("KMP_BLOCKTIME", "0");
     cmd.env("PIP_DISABLE_PIP_VERSION_CHECK", "1");
+    cmd.stdin(Stdio::piped());
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
     configure_command_no_window(&mut cmd);
+
+    Ok((cmd, script_py))
+}
+
+fn is_worker_alive(worker: &WarmWorker) -> bool {
+    let mut lock = lock_or_recover!(worker.child);
+    match *lock {
+        Some(ref mut child) => matches!(child.try_wait(), Ok(None)),
+        None => false,
+    }
+}
+
+fn spawn_warm_worker(app_handle: &AppHandle, fast: bool) -> Result<Arc<WarmWorker>, String> {
+    let (mut cmd, _script_py) = build_worker_command(app_handle, fast)?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn Python segmenter worker: {}", e))?;
+
+    let stdin_stream = child.stdin.take().ok_or("Failed to capture worker stdin")?;
+    let stdout_stream = child.stdout.take().ok_or("Failed to capture worker stdout")?;
+    let stderr_stream = child.stderr.take().ok_or("Failed to capture worker stderr")?;
+
+    let (resp_tx, resp_rx) = mpsc::channel::<String>();
+    let shared = Arc::new(WorkerShared {
+        active_job: AtomicBool::new(false),
+        warm_ready: AtomicBool::new(false),
+        cancelled: AtomicBool::new(false),
+        stderr_lines: Mutex::new(Vec::new()),
+    });
+
+    let worker_id = STATE.worker_seq.fetch_add(1, Ordering::Relaxed);
+    let worker = Arc::new(WarmWorker {
+        id: worker_id,
+        app_handle: Mutex::new(app_handle.clone()),
+        child: Mutex::new(Some(child)),
+        stdin: Mutex::new(Some(stdin_stream)),
+        resp_rx: Mutex::new(Some(resp_rx)),
+        shared: Arc::clone(&shared),
+    });
+
+    // Long-lived stderr forwarder: marks `warm_ready` on "ready" and forwards active-job events.
+    let worker_for_stderr = Arc::clone(&worker);
+    std::thread::spawn(move || {
+        let reader = BufReader::new(stderr_stream);
+        for line in reader.lines().flatten() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(json_str) = trimmed.strip_prefix("STATUS:") {
+                if let Ok(status_data) = serde_json::from_str::<serde_json::Value>(json_str) {
+                    if status_data.get("step").and_then(|s| s.as_str()) == Some("ready") {
+                        worker_for_stderr.shared.warm_ready.store(true, Ordering::Release);
+                    }
+                    if worker_for_stderr.shared.active_job.load(Ordering::Acquire)
+                        && !worker_for_stderr.shared.cancelled.load(Ordering::Acquire)
+                    {
+                        let handle = lock_or_recover!(worker_for_stderr.app_handle).clone();
+                        let _ = handle.emit(
+                            "align-event",
+                            serde_json::json!({"type": "progress", "data": status_data}),
+                        );
+                    }
+                }
+            } else {
+                {
+                    let mut l = lock_or_recover!(worker_for_stderr.shared.stderr_lines);
+                    l.push(trimmed.to_string());
+                    if l.len() > 120 {
+                        let drain = l.len() - 120;
+                        l.drain(0..drain);
+                    }
+                }
+                if worker_for_stderr.shared.active_job.load(Ordering::Acquire)
+                    && !worker_for_stderr.shared.cancelled.load(Ordering::Acquire)
+                {
+                    let handle = lock_or_recover!(worker_for_stderr.app_handle).clone();
+                    let _ = handle.emit(
+                        "align-event",
+                        serde_json::json!({"type": "stderr", "text": trimmed}),
+                    );
+                }
+            }
+        }
+    });
+
+    // Long-lived stdout reader: pushes each single-line job JSON response to resp_rx.
+    std::thread::spawn(move || {
+        let reader = BufReader::new(stdout_stream);
+        for line in reader.lines().flatten() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if resp_tx.send(trimmed.to_string()).is_err() {
+                break;
+            }
+        }
+    });
+
+    *lock_or_recover!(STATE.worker) = Some(Arc::clone(&worker));
+    Ok(worker)
+}
+
+fn acquire_idle_or_new_worker(app_handle: &AppHandle, fast: bool) -> Result<(Arc<WarmWorker>, bool), String> {
+    let _guard = lock_or_recover!(WORKER_LOCK);
+    let existing = lock_or_recover!(STATE.worker).clone();
+    if let Some(worker) = existing {
+        if worker.shared.active_job.load(Ordering::Acquire) {
+            // Cancel an in-flight previous job before launching the replacement.
+            *lock_or_recover!(STATE.worker) = None;
+            kill_worker_process(&worker);
+        } else if is_worker_alive(&worker) {
+            *lock_or_recover!(worker.app_handle) = app_handle.clone();
+            return Ok((worker, true));
+        } else {
+            clear_worker_if_id(worker.id);
+        }
+    }
+    let worker = spawn_warm_worker(app_handle, fast)?;
+    Ok((worker, false))
+}
+
+/// Pre-warms the persistent Python alignment worker in the background (non-blocking).
+/// Safe to call repeatedly when opening the Align dialog; no-ops if already warm or busy.
+pub fn warm_align_engine(app_handle: AppHandle, fast: bool) -> Result<(), String> {
+    if !is_environment_fully_installed(&app_handle) {
+        return Ok(());
+    }
+    let _guard = lock_or_recover!(WORKER_LOCK);
+    let existing = lock_or_recover!(STATE.worker).clone();
+    if let Some(worker) = existing {
+        if is_worker_alive(&worker) {
+            return Ok(());
+        }
+        clear_worker_if_id(worker.id);
+    }
+    let _ = spawn_warm_worker(&app_handle, fast)?;
+    Ok(())
+}
+
+/// Dispatches an alignment job to the persistent warm Python worker (spawning it if needed)
+/// and streams output as `align-event` Tauri events.
+pub fn run_alignment(
+    app_handle: AppHandle,
+    audio_path: Option<String>,
+    fast: bool,
+    qiraat: Option<String>,
+) -> Result<(), String> {
+    let audio_path = audio_path.ok_or("audio_path must be provided.")?;
+    let qiraat_clean = qiraat
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase)
+        .unwrap_or_else(|| "hafs".to_string());
 
     let display_target = PathBuf::from(&audio_path)
         .file_name()
         .unwrap_or_default()
         .to_string_lossy()
         .to_string();
-
-    // Target forwarded to the frontend so it can resolve playback audio.
     let target_path = audio_path.clone();
 
     let _ = app_handle.emit(
@@ -2110,166 +2286,169 @@ pub fn run_alignment(
         }),
     );
 
-    // The Python engine spends its first seconds importing NumPy/ONNX and
-    // building model sessions before any real progress exists. Emit a
-    // "loading" stage immediately so the UI shows live feedback from t=0.
-    let _ = app_handle.emit(
-        "align-event",
-        serde_json::json!({
-            "type": "progress",
-            "data": {
-                "stage": "loading",
-                "progress": 4,
-                "message": "Starting Python alignment engine…",
-            },
-        }),
-    );
+    let (mut worker, mut reused) = acquire_idle_or_new_worker(&app_handle, fast)?;
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed to spawn Python segmenter: {}", e))?;
+    let job_line = serde_json::json!({
+        "audio_path": audio_path,
+        "fast": fast,
+        "qiraat": qiraat_clean,
+    })
+    .to_string()
+        + "\n";
 
-    // Capture stderr in a separate thread (QuranCaption pattern)
-    let stderr_stream = child.stderr.take().ok_or("Failed to capture stderr")?;
-    let stdout_stream = child.stdout.take().ok_or("Failed to capture stdout")?;
+    // Prepare worker state and write job request; if an idle worker just exited (e.g. idle timeout),
+    // cleanly respawn once and submit.
+    for attempt in 0..2 {
+        lock_or_recover!(worker.shared.stderr_lines).clear();
+        worker.shared.cancelled.store(false, Ordering::Release);
+        worker.shared.active_job.store(true, Ordering::Release);
 
-    let app_clone_stderr = app_handle.clone();
-    let stderr_lines = Arc::new(Mutex::new(Vec::<String>::new()));
-    let stderr_lines_clone = Arc::clone(&stderr_lines);
-
-    let stderr_handle = std::thread::spawn(move || {
-        let reader = BufReader::new(stderr_stream);
-        for line in reader.lines().flatten() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if trimmed.starts_with("STATUS:") {
-                let json_str = trimmed.trim_start_matches("STATUS:");
-                if let Ok(status_data) = serde_json::from_str::<serde_json::Value>(json_str) {
-                    let _ = app_clone_stderr.emit(
-                        "align-event",
-                        serde_json::json!({"type": "progress", "data": status_data}),
-                    );
-                }
-            } else {
-                let _ = app_clone_stderr.emit(
-                    "align-event",
-                    serde_json::json!({"type": "stderr", "text": trimmed}),
-                );
-                if let Ok(mut l) = stderr_lines_clone.lock() {
-                    l.push(trimmed.to_string());
-                    if l.len() > 120 {
-                        let drain = l.len() - 120;
-                        l.drain(0..drain);
-                    }
-                }
-            }
+        // Drain any stale leftover messages before writing the new job.
+        if let Some(ref rx) = *lock_or_recover!(worker.resp_rx) {
+            while rx.try_recv().is_ok() {}
         }
-    });
 
-    // Store child for potential cancellation
-    *lock_or_recover!(STATE.child) = Some(child);
+        let is_ready = worker.shared.warm_ready.load(Ordering::Acquire);
+        let (init_pct, init_msg) = if is_ready {
+            (10, "Alignment engine warm — preparing audio…")
+        } else if reused {
+            (6, "Finishing alignment engine warmup…")
+        } else {
+            (4, "Starting Python alignment engine…")
+        };
+        let _ = app_handle.emit(
+            "align-event",
+            serde_json::json!({
+                "type": "progress",
+                "data": {
+                    "stage": "loading",
+                    "progress": init_pct,
+                    "message": init_msg,
+                },
+            }),
+        );
 
-    // Read stdout in background thread, deserialize JSON payload directly in memory
-    let app_clone_stdout = app_handle.clone();
-    let target_path_for_thread = target_path.clone();
+        let write_ok = {
+            let mut stdin_guard = lock_or_recover!(worker.stdin);
+            match *stdin_guard {
+                Some(ref mut stdin) => stdin
+                    .write_all(job_line.as_bytes())
+                    .and_then(|_| stdin.flush())
+                    .is_ok(),
+                None => false,
+            }
+        };
 
+        if write_ok {
+            break;
+        }
+
+        worker.shared.active_job.store(false, Ordering::Release);
+        clear_worker_if_id(worker.id);
+        kill_worker_process(&worker);
+
+        if attempt == 1 {
+            return Err("Failed to send alignment request to Python worker".to_string());
+        }
+        let next = acquire_idle_or_new_worker(&app_handle, fast)?;
+        worker = next.0;
+        reused = next.1;
+    }
+
+    // Take receiver ownership for this job and return it cleanly when the job finishes
+    // so subsequent jobs reuse the same warm worker.
+    let rx = lock_or_recover!(worker.resp_rx)
+        .take()
+        .ok_or("Alignment worker channel unavailable")?;
+
+    let app_clone = app_handle.clone();
     std::thread::spawn(move || {
-        let mut stdout_buffer = String::new();
-        let reader = BufReader::new(stdout_stream);
-        for line in reader.lines().flatten() {
-            stdout_buffer.push_str(&line);
-            stdout_buffer.push('\n');
+        let recv_result = rx.recv();
+        *lock_or_recover!(worker.resp_rx) = Some(rx);
+        worker.shared.active_job.store(false, Ordering::Release);
+
+        if worker.shared.cancelled.load(Ordering::Acquire) {
+            return;
         }
 
-        // Wait for child process without holding STATE.child across blocking calls
-        let mut exit_code: i32 = -1;
-        let wait_deadline = Instant::now() + Duration::from_secs(15);
-        loop {
-            let poll_state = {
-                let mut lock = lock_or_recover!(STATE.child);
-                match *lock {
-                    Some(ref mut child) => child.try_wait(),
-                    None => break,
-                }
-            };
-            match poll_state {
-                Ok(Some(status)) => {
-                    exit_code = status.code().unwrap_or(-1);
-                    break;
-                }
-                Ok(None) => {
-                    if Instant::now() >= wait_deadline {
-                        stop_engine();
-                        break;
+        match recv_result {
+            Ok(line) => {
+                match extract_json_payload(&line) {
+                    Ok(result_data) => {
+                        if let Some(err) = result_data.get("error").and_then(|e| e.as_str()) {
+                            let _ = app_clone.emit(
+                                "align-event",
+                                serde_json::json!({
+                                    "type": "error",
+                                    "message": err,
+                                }),
+                            );
+                        } else {
+                            let _ = app_clone.emit(
+                                "align-event",
+                                serde_json::json!({
+                                    "type": "complete",
+                                    "code": 0,
+                                    "audio_path": target_path,
+                                    "result": result_data,
+                                }),
+                            );
+                        }
                     }
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                Err(_) => break,
-            }
-        }
-        *lock_or_recover!(STATE.child) = None;
-        let _ = stderr_handle.join();
-
-        if exit_code == 0 {
-            // Direct in-memory JSON deserialization with robust reverse scanning
-            let parsed_result = extract_json_payload(&stdout_buffer);
-
-            match parsed_result {
-                Ok(result_data) => {
-                    if let Some(err) = result_data.get("error").and_then(|e| e.as_str()) {
-                        let _ = app_clone_stdout.emit(
+                    Err(err) => {
+                        let stderr_text = lock_or_recover!(worker.shared.stderr_lines).join("\n");
+                        let msg = if stderr_text.trim().is_empty() {
+                            err
+                        } else {
+                            format!("{} (stderr: {})", err, stderr_text.trim())
+                        };
+                        let _ = app_clone.emit(
                             "align-event",
                             serde_json::json!({
                                 "type": "error",
-                                "message": err,
-                            }),
-                        );
-                    } else {
-                        let _ = app_clone_stdout.emit(
-                            "align-event",
-                            serde_json::json!({
-                                "type": "complete",
-                                "code": exit_code,
-                                "audio_path": target_path_for_thread,
-                                "result": result_data,
+                                "message": msg,
                             }),
                         );
                     }
                 }
-                Err(err) => {
-                    let stderr_text = stderr_lines
-                        .lock()
-                        .map(|l| l.join("\n"))
-                        .unwrap_or_default();
-                    let msg = if stderr_text.trim().is_empty() {
-                        err
-                    } else {
-                        format!("{} (stderr: {})", err, stderr_text.trim())
-                    };
-                    let _ = app_clone_stdout.emit(
-                        "align-event",
-                        serde_json::json!({
-                            "type": "error",
-                            "message": msg,
-                        }),
-                    );
-                }
             }
-        } else {
-            let stderr_text = stderr_lines
-                .lock()
-                .map(|l| l.join("\n"))
-                .unwrap_or_default();
-            let _ = app_clone_stdout.emit(
-                "align-event",
-                serde_json::json!({
-                    "type": "error",
-                    "code": exit_code,
-                    "message": format!("Python segmenter exited with code {}. {}", exit_code, stderr_text.trim()),
-                }),
-            );
+            Err(_) => {
+                clear_worker_if_id(worker.id);
+                let mut exit_code: i32 = -1;
+                let wait_deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    let poll_state = {
+                        let mut lock = lock_or_recover!(worker.child);
+                        match *lock {
+                            Some(ref mut child) => child.try_wait(),
+                            None => break,
+                        }
+                    };
+                    match poll_state {
+                        Ok(Some(status)) => {
+                            exit_code = status.code().unwrap_or(-1);
+                            break;
+                        }
+                        Ok(None) => {
+                            if Instant::now() >= wait_deadline {
+                                kill_worker_process(&worker);
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(25));
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let stderr_text = lock_or_recover!(worker.shared.stderr_lines).join("\n");
+                let _ = app_clone.emit(
+                    "align-event",
+                    serde_json::json!({
+                        "type": "error",
+                        "code": exit_code,
+                        "message": format!("Python segmenter exited with code {}. {}", exit_code, stderr_text.trim()),
+                    }),
+                );
+            }
         }
     });
 
@@ -2279,19 +2458,12 @@ pub fn run_alignment(
 // ── Stop / cleanup ────────────────────────────────────────────────────────────
 
 pub fn stop_engine() {
-    if let Ok(mut lock) = STATE.child.lock() {
-        if let Some(mut child) = lock.take() {
-            #[cfg(target_os = "windows")]
-            {
-                let pid = child.id();
-                let mut kill_cmd = Command::new("taskkill");
-                kill_cmd.args(["/pid", &pid.to_string(), "/T", "/F"]);
-                configure_command_no_window(&mut kill_cmd);
-                let _ = kill_cmd.output();
-            }
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+    let worker_opt = {
+        let mut slot = lock_or_recover!(STATE.worker);
+        slot.take()
+    };
+    if let Some(worker) = worker_opt {
+        kill_worker_process(&worker);
     }
 }
 

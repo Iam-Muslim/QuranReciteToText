@@ -214,7 +214,11 @@ pub async fn resolve_remote_audio_proxy_url(
     if trimmed.is_empty() {
         return Err("Audio URL cannot be empty".into());
     }
-    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+    if (!trimmed.starts_with("http://") && !trimmed.starts_with("https://"))
+        || trimmed.starts_with("http://asset.localhost/")
+        || trimmed.starts_with("https://asset.localhost/")
+        || trimmed.starts_with("http://127.0.0.1:")
+    {
         return Ok(trimmed.to_string());
     }
     Ok(state.register_stream(trimmed.to_string(), token).await)

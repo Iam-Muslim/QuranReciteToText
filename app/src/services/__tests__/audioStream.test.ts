@@ -51,12 +51,23 @@ afterEach(() => {
 });
 
 describe('audio load policy', () => {
-  it('detects remote urls without treating native paths or blobs as remote', () => {
+  it('detects remote urls without treating native paths, asset URLs, or blobs as remote', () => {
     expect(isRemoteAudioUrl('https://huggingface.co/a.mp3')).toBe(true);
     expect(isRemoteAudioUrl('HTTP://example.test/a.mp3')).toBe(true);
     expect(isRemoteAudioUrl('asset://localhost/a.mp3')).toBe(false);
+    expect(isRemoteAudioUrl('http://asset.localhost/C%3A%5Caudio%5Ca.mp3')).toBe(false);
+    expect(isRemoteAudioUrl('https://asset.localhost/C%3A%5Caudio%5Ca.mp3')).toBe(false);
     expect(isRemoteAudioUrl('blob:http://localhost/abc')).toBe(false);
     expect(isRemoteAudioUrl('C:\\audio\\a.mp3')).toBe(false);
+  });
+
+  it('always prefers native-peaks for local files even if isRemote is passed true', () => {
+    expect(planAudioLoad({
+      isRemote: true,
+      isNativeFile: true,
+      knownDuration: 640,
+      hasStoredPeaks: false,
+    })).toEqual({ strategy: 'native-peaks', needsDurationProbe: false });
   });
 
   it('uses stored peaks for a remote surah with a known duration', () => {
@@ -169,7 +180,7 @@ describe('deriveTimingEnvelopePeaks', () => {
     expect(peaks).not.toBeNull();
     expect(peaks!.length).toBeGreaterThanOrEqual(80);
     expect(Math.max(...peaks!)).toBeGreaterThan(0.5);
-    expect(Math.min(...peaks!)).toBeLessThan(0.1);
+    expect(Math.min(...peaks!)).toBe(0);
   });
 
   it('returns null when no word timings exist', () => {

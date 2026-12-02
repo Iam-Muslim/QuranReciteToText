@@ -144,37 +144,7 @@ pub async fn audio_timestamp_stretch_ms(
         .map_err(|e| format!("Timestamp stretch task failed: {}", e))?
 }
 
-fn audio_timestamp_stretch_ms_impl(app_handle: &AppHandle, file_path: String) -> Result<i64, String> {
-    let path = Path::new(&file_path);
-    if !path.exists() {
-        return Err(format!("File not found: {}", file_path));
-    }
-
-    let ffprobe_path = resolve_ffprobe(Some(app_handle))
-        .ok_or_else(|| "ffprobe binary not found".to_string())?;
-
-    let mut stream_cmd = Command::new(&ffprobe_path);
-    stream_cmd.args([
-        "-v",
-        "error",
-        "-select_streams",
-        "a:0",
-        "-count_packets",
-        "-show_entries",
-        "stream=codec_name,profile,sample_rate,nb_read_packets,duration",
-        "-of",
-        "default=noprint_wrappers=1",
-        &file_path,
-    ]);
-    configure_command_no_window(&mut stream_cmd);
-    let stream_out = stream_cmd
-        .output()
-        .map_err(|e| format!("Unable to execute ffprobe: {}", e))?;
-    if !stream_out.status.success() {
-        return Err(String::from_utf8_lossy(&stream_out.stderr).to_string());
-    }
-
-    let stdout = String::from_utf8_lossy(&stream_out.stdout);
+fn parse_ffprobe_kv(stdout: &str) -> (String, String, f64, f64, f64) {
     let mut codec_name = String::new();
     let mut profile = String::new();
     let mut sample_rate: f64 = 0.0;
@@ -187,19 +157,62 @@ fn audio_timestamp_stretch_ms_impl(app_handle: &AppHandle, file_path: String) ->
             profile = v.trim().to_string();
         } else if let Some(v) = line.strip_prefix("sample_rate=") {
             sample_rate = v.trim().parse().unwrap_or(0.0);
-        } else if let Some(v) = line.strip_prefix("nb_read_packets=") {
-            packets = v.trim().parse().unwrap_or(0.0);
+        } else if let Some(v) = line.strip_prefix("nb_frames=").or_else(|| line.strip_prefix("nb_read_packets=")) {
+            let parsed = v.trim().parse::<f64>().unwrap_or(0.0);
+            if parsed > 0.0 {
+                packets = parsed;
+            }
         } else if let Some(v) = line.strip_prefix("duration=") {
             audio_duration_s = v.trim().parse().unwrap_or(0.0);
         }
     }
+    (codec_name, profile, sample_rate, packets, audio_duration_s)
+}
 
+fn run_ffprobe_stream_probe(
+    ffprobe_path: &str,
+    file_path: &str,
+    count_packets: bool,
+) -> Result<(String, String, f64, f64, f64), String> {
+    let mut stream_cmd = Command::new(ffprobe_path);
+    stream_cmd.args(["-v", "error", "-select_streams", "a:0"]);
+    if count_packets {
+        stream_cmd.arg("-count_packets");
+    }
+    stream_cmd.args([
+        "-show_entries",
+        if count_packets {
+            "stream=codec_name,profile,sample_rate,nb_read_packets,duration"
+        } else {
+            "stream=codec_name,profile,sample_rate,nb_frames,duration"
+        },
+        "-of",
+        "default=noprint_wrappers=1",
+        file_path,
+    ]);
+    configure_command_no_window(&mut stream_cmd);
+    let stream_out = stream_cmd
+        .output()
+        .map_err(|e| format!("Unable to execute ffprobe: {}", e))?;
+    if !stream_out.status.success() {
+        return Err(String::from_utf8_lossy(&stream_out.stderr).to_string());
+    }
+    Ok(parse_ffprobe_kv(&String::from_utf8_lossy(&stream_out.stdout)))
+}
+
+fn compute_stretch_ms(
+    codec_name: &str,
+    profile: &str,
+    sample_rate: f64,
+    packets: f64,
+    audio_duration_s: f64,
+) -> i64 {
     if sample_rate <= 0.0 || packets <= 0.0 || audio_duration_s <= 0.0 {
-        return Ok(0);
+        return 0;
     }
 
     let is_he_aac = profile.contains("HE");
-    let samples_per_frame: f64 = match codec_name.as_str() {
+    let samples_per_frame: f64 = match codec_name {
         "aac" if is_he_aac => 2048.0,
         "aac" => 1024.0,
         "mp3" => 1152.0,
@@ -212,10 +225,59 @@ fn audio_timestamp_stretch_ms_impl(app_handle: &AppHandle, file_path: String) ->
     let stretch_s = audio_duration_s - content_duration_s;
 
     if stretch_s.abs() > audio_duration_s * 0.25 {
+        return 0;
+    }
+
+    (stretch_s * 1000.0).round() as i64
+}
+
+fn audio_timestamp_stretch_ms_impl(app_handle: &AppHandle, file_path: String) -> Result<i64, String> {
+    let path = Path::new(&file_path);
+    if !path.exists() {
+        return Err(format!("File not found: {}", file_path));
+    }
+
+    // Sample-accurate uncompressed/PCM/FLAC formats have no lossy packet-frame PTS stretch.
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_lowercase())
+        .unwrap_or_default();
+    if matches!(ext.as_str(), "wav" | "flac" | "aif" | "aiff" | "pcm") {
         return Ok(0);
     }
 
-    Ok((stretch_s * 1000.0).round() as i64)
+    let ffprobe_path = resolve_ffprobe(Some(app_handle))
+        .ok_or_else(|| "ffprobe binary not found".to_string())?;
+
+    // Fast path: read header nb_frames first (<25ms) without scanning every packet in the file.
+    let (codec_name, profile, sample_rate, packets, audio_duration_s) =
+        run_ffprobe_stream_probe(&ffprobe_path, &file_path, false)?;
+
+    if packets > 0.0 {
+        return Ok(compute_stretch_ms(
+            &codec_name,
+            &profile,
+            sample_rate,
+            packets,
+            audio_duration_s,
+        ));
+    }
+
+    // Only packetized lossy codecs without header nb_frames (e.g. raw ADTS/CBR MP3) need -count_packets.
+    if !matches!(codec_name.as_str(), "aac" | "mp3" | "ac3" | "eac3" | "opus") {
+        return Ok(0);
+    }
+
+    let (codec_name, profile, sample_rate, packets, audio_duration_s) =
+        run_ffprobe_stream_probe(&ffprobe_path, &file_path, true)?;
+    Ok(compute_stretch_ms(
+        &codec_name,
+        &profile,
+        sample_rate,
+        packets,
+        audio_duration_s,
+    ))
 }
 
 fn probe_audio_for_retime(app_handle: &AppHandle, file_path_str: &str) -> (String, String, u32, u32, u32, u32) {
@@ -513,8 +575,38 @@ fn normalize_audio_timestamps_impl(app_handle: &AppHandle, file_path: String) ->
     }
 }
 
-/// Extracts a simplified waveform peak array (100 peaks/sec normalized 0.0-1.0)
-/// downsampled to 4kHz using FFmpeg (identical to QuranCaption commands::waveform).
+pub const DEFAULT_WAVEFORM_SAMPLE_RATE_HZ: u32 = 8000;
+pub const DEFAULT_SAMPLES_PER_PEAK: usize = 40; // 8000 Hz / 40 = 200 peaks/sec (5 ms resolution)
+
+/// Converts mono 16-bit signed LE PCM bytes into normalized absolute peak amplitudes (0.0..=1.0).
+pub fn extract_peaks_from_pcm_s16le(raw_data: &[u8], samples_per_peak: usize) -> Vec<f32> {
+    let chunk_size = samples_per_peak.max(1);
+    let mut peaks = Vec::with_capacity(raw_data.len() / (2 * chunk_size) + 1);
+    let mut chunk_max = 0.0f32;
+    let mut sample_count = 0usize;
+
+    for chunk in raw_data.chunks_exact(2) {
+        let sample = i16::from_le_bytes([chunk[0], chunk[1]]);
+        let abs_sample = (sample as f32).abs() / 32768.0;
+        if abs_sample > chunk_max {
+            chunk_max = abs_sample;
+        }
+        sample_count += 1;
+        if sample_count >= chunk_size {
+            peaks.push(chunk_max);
+            chunk_max = 0.0;
+            sample_count = 0;
+        }
+    }
+    if sample_count > 0 {
+        peaks.push(chunk_max);
+    }
+
+    peaks
+}
+
+/// Extracts a high-resolution waveform peak array (200 peaks/sec normalized 0.0-1.0)
+/// downsampled to 8kHz using FFmpeg for Audacity-style crisp speech and silence detail.
 #[tauri::command]
 pub async fn get_audio_waveform(app_handle: AppHandle, file_path: String) -> Result<Vec<f32>, String> {
     // ffmpeg.decode + exit wait is blocking: keep it off the async runtime.
@@ -533,13 +625,14 @@ fn get_audio_waveform_impl(app_handle: &AppHandle, file_path: String) -> Result<
         .ok_or_else(|| "FFmpeg binary not found on system".to_string())?;
 
     let mut cmd = Command::new(&ffmpeg_bin);
+    let filter_arg = format!("aresample={}", DEFAULT_WAVEFORM_SAMPLE_RATE_HZ);
     cmd.args([
         "-i",
         &file_path,
         "-ac",
         "1",
         "-filter:a",
-        "aresample=4000",
+        &filter_arg,
         "-map",
         "0:a",
         "-c:a",
@@ -556,30 +649,10 @@ fn get_audio_waveform_impl(app_handle: &AppHandle, file_path: String) -> Result<
         return Err(format!("FFmpeg error extracting waveform: {}", stderr));
     }
 
-    let raw_data = output.stdout;
-    let mut peaks = Vec::new();
-    let samples_per_peak = 40; // 4000 Hz / 40 = 100 peaks per second
-    let mut chunk_max = 0.0f32;
-    let mut sample_count = 0;
-
-    for chunk in raw_data.chunks_exact(2) {
-        let sample = i16::from_le_bytes([chunk[0], chunk[1]]);
-        let abs_sample = (sample as f32).abs() / 32768.0;
-        if abs_sample > chunk_max {
-            chunk_max = abs_sample;
-        }
-        sample_count += 1;
-        if sample_count >= samples_per_peak {
-            peaks.push(chunk_max);
-            chunk_max = 0.0;
-            sample_count = 0;
-        }
-    }
-    if sample_count > 0 {
-        peaks.push(chunk_max);
-    }
-
-    Ok(peaks)
+    Ok(extract_peaks_from_pcm_s16le(
+        &output.stdout,
+        DEFAULT_SAMPLES_PER_PEAK,
+    ))
 }
 
 /// Returns exact audio duration in milliseconds via ffprobe (matches QuranCaption commands::media::get_duration).
@@ -626,9 +699,23 @@ pub fn get_duration(app_handle: AppHandle, file_path: &str) -> Result<i64, Strin
 
 #[cfg(test)]
 mod tests {
-    use super::collect_media_tool_candidates;
+    use super::{collect_media_tool_candidates, extract_peaks_from_pcm_s16le};
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn extract_peaks_from_pcm_s16le_preserves_silences_and_peaks() {
+        // 8 samples (4 per peak): [0, 0, 0, 0] -> 0.0, [16384, -32768, 100, 0] -> 1.0
+        let samples: [i16; 8] = [0, 0, 0, 0, 16384, -32768, 100, 0];
+        let mut bytes = Vec::with_capacity(samples.len() * 2);
+        for s in samples {
+            bytes.extend_from_slice(&s.to_le_bytes());
+        }
+        let peaks = extract_peaks_from_pcm_s16le(&bytes, 4);
+        assert_eq!(peaks.len(), 2);
+        assert_eq!(peaks[0], 0.0);
+        assert!((peaks[1] - 1.0).abs() < 1e-6);
+    }
 
     #[test]
     fn collect_media_tool_candidates_prefers_bundled_resource_binary() {

@@ -34,15 +34,30 @@
       <h3 class="modal-title">{{ modalTitle }}</h3>
       <span class="modal-subtitle">{{ modalSubtitle }}</span>
 
+      <!-- App Update Checking State -->
+      <div v-if="dialogMode === 'app_update' && versionService.updateState.value === 'checking'" class="update-checking-box">
+        <Loader2 class="animate-spin" :size="16" />
+        <span>Checking GitHub Releases for newer versions…</span>
+      </div>
+
+      <!-- App Update Up-to-Date State -->
+      <div
+        v-else-if="dialogMode === 'app_update' && !versionService.hasUpdate.value && !effectiveErrorMessage"
+        class="update-uptodate-box"
+      >
+        <CheckCircle2 :size="16" class="text-success" />
+        <span>Quran Recite2Text v{{ versionService.currentVersion.value }} is the latest release.</span>
+      </div>
+
       <!-- App Update Version Row -->
-      <div v-if="dialogMode === 'app_update'" class="version-banner">
-        <span class="ver-val">{{ versionService.currentVersion.value }}</span>
+      <div v-else-if="dialogMode === 'app_update' && versionService.hasUpdate.value" class="version-banner">
+        <span class="ver-val">v{{ versionService.currentVersion.value }}</span>
         <ArrowRight :size="14" class="arrow-icon" />
         <span class="ver-val ver-new">v{{ versionService.latestVersion.value }}</span>
       </div>
 
       <!-- Release Notes / Changelog for App Update -->
-      <div v-if="dialogMode === 'app_update'" class="changelog-content">
+      <div v-if="dialogMode === 'app_update' && versionService.hasUpdate.value" class="changelog-content">
         <pre class="changelog-text">{{ versionService.changelog.value || 'Bug fixes, performance optimizations, and stability improvements.' }}</pre>
       </div>
 
@@ -90,9 +105,9 @@
       </div>
 
       <!-- Error Box -->
-      <div v-if="errorMessage" class="error-box">
+      <div v-if="effectiveErrorMessage" class="error-box">
         <AlertTriangle :size="14" class="error-icon" />
-        <span>{{ errorMessage }}</span>
+        <span>{{ effectiveErrorMessage }}</span>
       </div>
 
       <!-- Manual Recovery Cards when partial downloads failed -->
@@ -153,7 +168,7 @@
           class="btn btn-secondary"
           @click="handleCancel"
         >
-          Later
+          {{ dialogMode === 'app_init' || versionService.hasUpdate.value ? 'Later' : 'Close' }}
         </button>
 
         <button 
@@ -167,25 +182,45 @@
           <span>{{ isRetrying ? 'Retrying...' : 'Retry Setup' }}</span>
         </button>
 
-        <button 
-          v-if="isDone" 
-          class="btn btn-primary btn-done" 
+        <button
+          v-if="isDone"
+          class="btn btn-primary btn-done"
           @click="close"
         >
           <CheckCircle2 :size="14" />
           <span>Done</span>
         </button>
 
-        <button 
-          v-else-if="dialogMode === 'app_update'" 
-          class="btn btn-primary btn-update" 
-          @click="startUpdate" 
-          :disabled="isBusy"
+        <button
+          v-else-if="dialogMode === 'app_update' && !versionService.hasUpdate.value"
+          class="btn btn-primary"
+          @click="recheckUpdates"
+          :disabled="versionService.updateState.value === 'checking'"
         >
-          <Loader2 v-if="isBusy" class="animate-spin" :size="14" />
-          <DownloadCloud v-else :size="14" />
-          <span>{{ updateButtonText }}</span>
+          <Loader2 v-if="versionService.updateState.value === 'checking'" class="animate-spin" :size="14" />
+          <RefreshCw v-else :size="14" />
+          <span>{{ versionService.updateState.value === 'checking' ? 'Checking...' : 'Check Again' }}</span>
         </button>
+
+        <template v-else-if="dialogMode === 'app_update'">
+          <button
+            v-if="effectiveErrorMessage && versionService.downloadUrl.value && !isBusy"
+            class="btn btn-secondary"
+            @click="openFallbackDownload"
+          >
+            <ExternalLink :size="14" />
+            <span>Open Release Page</span>
+          </button>
+          <button
+            class="btn btn-primary btn-update"
+            @click="startUpdate"
+            :disabled="isBusy"
+          >
+            <Loader2 v-if="isBusy" class="animate-spin" :size="14" />
+            <DownloadCloud v-else :size="14" />
+            <span>{{ updateButtonText }}</span>
+          </button>
+        </template>
       </div>
     </div>
   </div>
@@ -294,14 +329,35 @@ const isModelsDone = computed(() => {
   return false;
 });
 
+const effectiveErrorMessage = computed(() => {
+  if (dialogMode.value === 'app_update') {
+    return errorMessage.value || versionService.updateError.value;
+  }
+  return errorMessage.value;
+});
+
 const modalTitle = computed(() => {
   if (dialogMode.value === 'app_init') return 'Initializing Quran Recite Studio';
+  if (versionService.updateState.value === 'checking') return 'Checking for Updates';
+  if (versionService.updateState.value === 'error' && !versionService.hasUpdate.value) return 'Update Check Failed';
+  if (!versionService.hasUpdate.value) return "You're Up to Date";
   return 'New Update Available';
 });
 
 const modalSubtitle = computed(() => {
-  if (dialogMode.value === 'app_init') return 'Preparing portable Python runtime, dependencies & speech models';
-  return 'A newer version of Quran Recite2Text is ready to install';
+  if (dialogMode.value === 'app_update') {
+    if (versionService.updateState.value === 'checking') return 'Contacting GitHub Releases…';
+    if (versionService.updateState.value === 'error') {
+      return versionService.hasUpdate.value
+        ? 'Update download failed — check your connection and retry'
+        : 'Unable to reach update server right now';
+    }
+    if (!versionService.hasUpdate.value) return 'No newer desktop release is available on GitHub';
+    return versionService.isNativeUpdateSupported.value
+      ? 'A signed update package is ready to install automatically'
+      : 'A newer release of Quran Recite2Text is available on GitHub';
+  }
+  return 'Preparing portable Python runtime, dependencies & speech models';
 });
 
 const currentProgress = computed(() => {
@@ -315,6 +371,11 @@ const currentStatusText = computed(() => {
   if (dialogMode.value === 'app_update') {
     if (versionService.updateState.value === 'installing') return 'Installing update package...';
     if (versionService.updateState.value === 'done') return 'Update ready. Relaunching application...';
+    if (versionService.totalBytes.value > 0) {
+      const dlMb = (versionService.downloadedBytes.value / (1024 * 1024)).toFixed(1);
+      const totalMb = (versionService.totalBytes.value / (1024 * 1024)).toFixed(1);
+      return `Downloading update (${dlMb} / ${totalMb} MB)...`;
+    }
     return 'Downloading update package...';
   }
   return setupStatusMessage.value || (isDone.value ? 'Ready!' : 'Preparing components...');
@@ -324,7 +385,10 @@ const updateButtonText = computed(() => {
   if (versionService.updateState.value === 'downloading') return `Downloading (${versionService.downloadProgress.value}%)`;
   if (versionService.updateState.value === 'installing') return 'Installing & Restarting...';
   if (versionService.updateState.value === 'done') return 'Relaunching...';
-  return 'Update Now';
+  if (effectiveErrorMessage.value) {
+    return versionService.isNativeUpdateSupported.value ? 'Retry Update' : 'Download Release';
+  }
+  return versionService.isNativeUpdateSupported.value ? 'Update & Restart' : 'Download Release';
 });
 
 function handleBackdropClick() {
@@ -396,6 +460,9 @@ function handleCancel() {
     abortController.abort();
     abortController = null;
   }
+  if (dialogMode.value === 'app_update' && versionService.hasUpdate.value) {
+    versionService.deferCurrentUpdate();
+  }
   close();
 }
 
@@ -412,8 +479,8 @@ function markSetupReady() {
   autoCloseTimer = setTimeout(() => {
     autoCloseTimer = null;
     close();
-    // Automatically check for app updates right after initial setup (QuranCaption pattern)
-    versionService.checkForUpdates();
+    // Automatically check for app updates right after initial setup
+    void versionService.checkForUpdates({ silent: true });
   }, closeDelayMs);
 }
 
@@ -436,6 +503,20 @@ function open(mode: DialogMode = 'app_update', options?: { autoStart?: boolean }
 
   if (mode === 'app_init') {
     startAppInitListening(Boolean(options?.autoStart));
+  } else if (
+    mode === 'app_update' &&
+    !versionService.hasUpdate.value &&
+    versionService.updateState.value !== 'checking' &&
+    versionService.updateState.value !== 'downloading' &&
+    versionService.updateState.value !== 'installing'
+  ) {
+    void versionService.checkForUpdates();
+  } else if (
+    mode === 'app_update' &&
+    versionService.hasUpdate.value &&
+    versionService.updateState.value === 'error'
+  ) {
+    versionService.clearUpdateError();
   }
 }
 
@@ -465,7 +546,7 @@ watchEffect(() => {
   const updateState = versionService.updateState.value;
   const appUpdateDone = dialogMode.value === 'app_update' && updateState === 'done';
   const completed = isDone.value || appUpdateDone;
-  const hasErr = Boolean(errorMessage.value);
+  const hasErr = Boolean(effectiveErrorMessage.value);
   const status = hasErr
     ? 'error'
     : completed
@@ -506,6 +587,14 @@ watchEffect(() => {
 
 async function startUpdate() {
   await versionService.downloadAndInstall();
+}
+
+async function recheckUpdates() {
+  await versionService.checkForUpdates();
+}
+
+async function openFallbackDownload() {
+  await versionService.openExternalUrl(versionService.downloadUrl.value);
 }
 
 async function attachInstallListener() {
@@ -627,6 +716,7 @@ async function retryAppInit() {
 defineExpose({
   open,
   close,
+  isOpen: () => visible.value || isMinimized.value,
 });
 </script>
 
@@ -1042,5 +1132,19 @@ defineExpose({
 
 .text-success {
   color: var(--emerald-primary);
+}
+
+.update-checking-box,
+.update-uptodate-box {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 14px 18px 4px;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  background: var(--bg-surface-elevated);
+  border: 1px solid var(--border-subtle);
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
 }
 </style>

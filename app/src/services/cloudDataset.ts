@@ -246,7 +246,8 @@ function parseCloudProject(value: unknown, index: number): CloudReciterProject {
   const projectName = optionalString(value.project_name, `manifest[${index}].project_name`) ?? folderLabel;
   const reciter = optionalString(value.reciter, `manifest[${index}].reciter`)
     ?? optionalString(value.reciter_english, `manifest[${index}].reciter_english`)
-    ?? projectName;
+    ?? '';
+  // Only show a reciter subtitle when the user actually added one; never fall back to the project name.
   const riwayah = optionalString(value.riwayah, `manifest[${index}].riwayah`) ?? 'Hafs';
   const audioFormat = (optionalString(value.audio_format, `manifest[${index}].audio_format`) ?? '').toLowerCase();
   const availableSurahs = parseSurahList(value.available_surahs, `manifest[${index}].available_surahs`);
@@ -347,7 +348,7 @@ export function buildCloudProjectsFromFilePaths(paths: string[], repo: string): 
       return {
         id: folder.length > 0 ? folder.replace(/^reciters\//, '') : repoLabel,
         project_name: display,
-        reciter: display,
+        reciter: '',
         riwayah: 'Hafs',
         status: 'needs_review' as SurahStatus,
         folder,
@@ -550,9 +551,11 @@ function parseWord(value: unknown, surah: number, ayah: number, field: string): 
 
   const phonemes = value.phonemes === undefined ? undefined : cleanPhonemes(value.phonemes as unknown[]);
   const score = optionalNumber(value.score, `${field}.score`);
+  const ref = optionalString(value.ref, `${field}.ref`);
   return {
     word: text,
     location: `${surah}:${ayah}:${position}`,
+    ...(ref ? { ref } : {}),
     start,
     end,
     ...(score !== undefined ? { score } : {}),
@@ -651,10 +654,12 @@ function parseAyah(value: unknown, index: number, surah: number): AyahItem {
     throw new Error(`Cloud ayah ${ayah} has no usable word timings.`);
   }
 
+  const matchedRef = optionalString(value.matched_ref, `ayahs[${index}].matched_ref`);
   return {
     ayah,
     start,
     end,
+    ...(matchedRef ? { matched_ref: matchedRef } : {}),
     segments,
     ...(optionalBoolean(value.is_repetition, `ayahs[${index}].is_repetition`) === true ? { is_repetition: true } : {}),
     ...(parseStringArray(value.repeated_ranges, `ayahs[${index}].repeated_ranges`)
@@ -747,7 +752,7 @@ export async function openAndImportHfProject(
   const repo = getHfRepo();
   const folder = stripFolderSlashes(project.folder || project.id || '');
   const displayName = project.project_name?.trim() || labelFromFolder(folder, repo.split('/').pop() || repo);
-  const reciter = project.reciter?.trim() || project.reciter_english?.trim() || displayName;
+  const reciter = project.reciter?.trim() || project.reciter_english?.trim() || '';
   const riwayah = project.riwayah?.trim() || 'Hafs';
 
   // Pin to the current remote HEAD so the tree listing and downloaded JSON belong
@@ -1868,7 +1873,7 @@ export async function uploadProjectToHfDataset(
 
     const projectName = project.project_name?.trim()
       || labelFromFolder(folder, repo.split('/').filter(Boolean).pop() || 'Recitation');
-    const reciter = project.reciter?.trim() || project.settings?.reciter_name?.trim() || projectName;
+    const reciter = project.reciter?.trim() || project.settings?.reciter_name?.trim() || '';
     const riwayah = project.settings?.riwayah?.trim() || 'Hafs';
     const configuredEnglish = project.settings?.reciter_name?.trim();
     const reciterEnglish = configuredEnglish && (configuredEnglish !== reciter || Boolean(existingEntry?.reciter_english))

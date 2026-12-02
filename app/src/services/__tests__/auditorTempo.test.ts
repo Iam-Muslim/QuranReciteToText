@@ -114,6 +114,38 @@ describe('tempo and timing thresholds', () => {
     expect(auditSurah(aboveBoundary, new Set()).some((issue) => issue.type === 'word_too_long')).toBe(true);
   });
 
+  it('still detects word_too_long and interior missing_word when ref and matched_ref are stripped (cloud/export shape)', () => {
+    const stripRef = (w: AlignedWord): AlignedWord => ({ ...w, ref: undefined });
+    const surah: SurahItem = {
+      surah_number: 1,
+      surah_name_arabic: 'الفاتحة',
+      surah_name_english: 'Al-Fatihah',
+      status: 'aligned',
+      ayahs: [{
+        ayah: 1,
+        start: 0,
+        end: 5,
+        segments: [{
+          segment: 1,
+          start: 0,
+          end: 5,
+          words: [
+            stripRef(plain('1:1:1', 0)),
+            stripRef(plain('1:1:2', 0.6)),
+            stripRef(plain('1:1:3', 1.2)),
+            stripRef(plain('1:1:4', 1.8)),
+            // word 5 missing between 4 and 7 (interior gap), word 7 stretched
+            stripRef(plain('1:1:6', 2.4)),
+            stripRef(word('1:1:7', 3.0, 4.5, ['بِ', 'س', 'مِ'])),
+          ],
+        }],
+      }],
+    };
+    const issues = auditSurah(surah, new Set());
+    expect(issues.some((i) => i.type === 'missing_word' && i.location === '1:1:5')).toBe(true);
+    expect(issues.some((i) => i.type === 'word_too_long' && i.location === '1:1:7')).toBe(true);
+  });
+
   it('does not mutate the surah while deriving tempo', () => {
     const surah = surahWithWords([plain('1:1:1', 0), plain('1:1:2', 0.6)]);
     const before = JSON.stringify(surah);

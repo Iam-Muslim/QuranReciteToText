@@ -126,7 +126,7 @@ class PhoneticSearch:
 
         with open(ref_path, "r", encoding="utf-8") as f:
             self._ref_ph_norm = f.read().strip()
-        self._ref_codes = np.array([ord(c) for c in self._ref_ph_norm], dtype=np.int32)
+        self._ref_codes = np.frombuffer(self._ref_ph_norm.encode("utf-32-le"), dtype="<i4").astype(np.int32, copy=False)
 
         arr = np.load(npy_path)
         if arr.ndim == 1:

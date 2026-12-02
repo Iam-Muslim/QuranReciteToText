@@ -12,6 +12,7 @@ from typing import List, Tuple, Optional, Dict, Any
 import numpy as np
 
 import os
+import threading
 import urllib.request
 
 from scipy.ndimage import median_filter
@@ -39,6 +40,7 @@ logger = logging.getLogger(__name__)
 
 _SILERO_SESSION_INSTANCE = None
 _SILERO_INPUT_NAMES = None
+_SILERO_LOCK = threading.Lock()
 
 # silero_vad_half.onnx works correctly with ONNX Runtime (the default silero_vad.onnx
 # has a broken ONNX export that outputs ~0.0005 probability for all frames).
@@ -51,7 +53,11 @@ def _get_silero_session():
     Returns (session, input_names_set) or (None, None).
     """
     global _SILERO_SESSION_INSTANCE, _SILERO_INPUT_NAMES
-    if _SILERO_SESSION_INSTANCE is None and _HAS_ORT:
+    if _SILERO_SESSION_INSTANCE is not None or not _HAS_ORT:
+        return _SILERO_SESSION_INSTANCE, _SILERO_INPUT_NAMES
+    with _SILERO_LOCK:
+        if _SILERO_SESSION_INSTANCE is not None:
+            return _SILERO_SESSION_INSTANCE, _SILERO_INPUT_NAMES
         candidate_paths = [
             getattr(config, "DEFAULT_SILERO_PATH", None),
             os.path.join("data", "onnx", "silero_vad_half.onnx"),

@@ -9,18 +9,42 @@ import { getHfToken } from '../services/cloudDataset';
 import type { AlignedWord } from '../types/aligner';
 
 // Stored peaks describe amplitude over time; they are not audio. They are drawn
-// as one sample per peak, which the renderer reduces to one bar per pixel.
-// At the default 120 px/s zoom this is one peak every 1.2 px, so the curve reads
-// as audio rather than a coarse envelope. Projects stay a few hundred KB.
+// per pixel column by `drawPeakEnvelope`. Storing ~100 peaks/sec (capped at
+// 60k) keeps projects compact while native local audio gets 200 peaks/sec.
 const PEAKS_PER_SECOND = 100;
 const MAX_STORED_PEAKS = 60000;
+/** Any stored peaks array sparser than this (e.g. legacy 2400-bucket blobs) is refreshed. */
+const MIN_ACCEPTABLE_PEAKS_PER_SEC = 18;
+/** Estimated native peak rate when probe duration is unavailable. */
+const NATIVE_PEAKS_PER_SECOND = 200;
 
 /** Peak JSON is small; keep the last few per session instead of refetching. */
 const waveformJsonCache = new Map<string, { peaks: number[]; duration: number }>();
+/** Session cache of FFmpeg-extracted native waveform peaks so switching surahs is instant. */
+const nativeWaveformCache = new Map<string, { peaks: number[]; duration: number }>();
 
 function peakCountFor(duration: number, scale = 1): number {
   if (!(duration > 0)) return MAX_STORED_PEAKS;
   return Math.max(600, Math.min(MAX_STORED_PEAKS, Math.round(duration * PEAKS_PER_SECOND * scale)));
+}
+
+/** Downsamples a high-resolution peak array to compact storage size using max-pooling per bucket. */
+function downsamplePeaksForStorage(peaks: number[], duration: number): number[] {
+  const target = peakCountFor(duration);
+  if (peaks.length <= target) return peaks;
+  const out = new Array<number>(target);
+  const step = peaks.length / target;
+  for (let b = 0; b < target; b++) {
+    const from = Math.floor(b * step);
+    const to = Math.min(peaks.length, Math.ceil((b + 1) * step));
+    let m = 0;
+    for (let i = from; i < to; i++) {
+      const v = Math.abs(peaks[i]);
+      if (v > m) m = v;
+    }
+    out[b] = Number(m.toFixed(4));
+  }
+  return out;
 }
 
 /** Minimal mono AudioBuffer; WaveSurfer's renderer only reads these fields. */
@@ -97,11 +121,15 @@ function isDegeneratePeaks(peaks: number[]): boolean {
 }
 
 /**
- * Picks the peaks worth drawing. Any real envelope is drawn, however coarse;
- * only flat/degenerate data is rejected, because that paints a solid block.
+ * Picks the peaks worth drawing. Rejects flat/degenerate data as well as
+ * stale ultra-coarse peak buffers (e.g. legacy 2400-bucket envelopes over long surahs)
+ * that would render as wide polygon blobs instead of real audio waveforms.
  */
-function choosePeaks(peaks: number[] | null | undefined, _seconds = 0): number[] | null {
+function choosePeaks(peaks: number[] | null | undefined, seconds = 0): number[] | null {
   if (!peaks || peaks.length < 2) return null;
+  if (seconds > 30 && peaks.length / seconds < MIN_ACCEPTABLE_PEAKS_PER_SEC) {
+    return null;
+  }
   return isDegeneratePeaks(peaks) ? null : peaks;
 }
 
@@ -719,6 +747,7 @@ export function usePlaybackTransport(
 
   let inFlightLoadUrl: string | null = null;
   let inFlightLoadPromise: Promise<void> | null = null;
+  let activeLoadGeneration = 0;
   let pendingPlayAfterLoad = false;
 
   function validatePeaks(value: unknown): number[] {
@@ -771,16 +800,25 @@ export function usePlaybackTransport(
     }
   }
 
-  /** Peaks let WaveSurfer skip fetch+decode, so remote audio starts at once. */
+  /** Loads peaks directly into WaveSurfer so decodedData, Minimap, and zoom stay in sync. */
   async function loadWithPeaks(streamUrl: string, peaks: number[], seconds: number) {
     if (!wavesurfer) return;
     const known = seconds > 0;
-    // Draw a neutral first frame when the duration is known: handing WaveSurfer
-    // the raw positive peak values paints them as a solid block until the real
-    // waveform below replaces it.
-    const channelData = known ? [new Float32Array(2)] : [peaks];
-    await wavesurfer.load(streamUrl, channelData, known ? seconds : undefined);
-    await renderPeaks(peaks, known ? seconds : wavesurfer.getDuration());
+    const samples = new Float32Array(peaks.length);
+    for (let i = 0; i < peaks.length; i++) {
+      const v = peaks[i];
+      samples[i] = Number.isFinite(v) ? Math.abs(v) : 0;
+    }
+    if (known) {
+      renderSourceBuffer = samplesToBuffer(samples, peaks.length / seconds, seconds);
+    } else {
+      renderSourceBuffer = null;
+    }
+    await wavesurfer.load(streamUrl, [samples], known ? seconds : undefined);
+    const resolvedDuration = known ? seconds : wavesurfer.getDuration();
+    if (!known && resolvedDuration > 0) {
+      await renderPeaks(peaks, resolvedDuration);
+    }
   }
 
   async function fetchCachedPeaks(waveformUrl: string) {
@@ -809,9 +847,10 @@ export function usePlaybackTransport(
         const buffer = await context.decodeAudioData(bytes);
         const channel = buffer.getChannelData(0);
         const seconds = Number(buffer.duration.toFixed(3));
-        const peaks = downsamplePeaks(channel, peakCountFor(seconds));
-        projectStore.recordPeaksForAudioUrl(streamUrl, peaks, seconds);
-        return { peaks, seconds };
+        const displayPeaks = downsamplePeaks(channel, peakCountFor(seconds, 2));
+        const storagePeaks = downsamplePeaksForStorage(displayPeaks, seconds);
+        projectStore.recordPeaksForAudioUrl(streamUrl, storagePeaks, seconds);
+        return { peaks: displayPeaks, seconds };
       } finally {
         void context.close().catch(() => {});
       }
@@ -837,19 +876,50 @@ export function usePlaybackTransport(
     }
   }
 
-  /** Desktop: FFmpeg peaks are the cheapest known waveform for a native file. */
-  async function loadNativePeaks(streamUrl: string, nativePath: string) {
+  /** Desktop: FFmpeg peaks are the crispest known waveform for a native file on disk. */
+  async function loadNativePeaks(streamUrl: string, nativePath: string, loadGen: number) {
     try {
-      const seconds = (await getDuration(nativePath)) / 1000;
+      const cached = nativeWaveformCache.get(nativePath);
+      let seconds = cached?.duration ?? 0;
+      let peaks = cached?.peaks ?? null;
+
+      if (!peaks) {
+        const [durationResult, waveformResult] = await Promise.allSettled([
+          getDuration(nativePath),
+          getAudioWaveform(nativePath),
+        ]);
+        if (loadGen !== activeLoadGeneration) return;
+
+        if (durationResult.status === 'fulfilled' && durationResult.value > 0) {
+          seconds = durationResult.value / 1000;
+        }
+        if (waveformResult.status === 'fulfilled') {
+          peaks = waveformResult.value;
+        }
+        if (peaks && peaks.length >= 2 && !isDegeneratePeaks(peaks)) {
+          const resolvedDur = seconds > 0 ? seconds : peaks.length / NATIVE_PEAKS_PER_SECOND;
+          nativeWaveformCache.set(nativePath, { peaks, duration: resolvedDur });
+          seconds = resolvedDur;
+        }
+      }
+
+      if (loadGen !== activeLoadGeneration) return;
       if (seconds > 0) duration.value = seconds;
-      const peaks = await getAudioWaveform(nativePath);
-      if (peaks.length >= 2 && !isDegeneratePeaks(peaks)) {
-        await loadWithPeaks(streamUrl, peaks, seconds || peaks.length / 100);
+
+      if (peaks && peaks.length >= 2 && !isDegeneratePeaks(peaks)) {
+        const activeSurah = projectStore.activeSurah.value;
+        // Persist compact peaks onto surahs that have none yet (e.g. fresh import/alignment)
+        // without dirtying already-saved projects that already carry peaks.
+        if (activeSurah && !activeSurah.peaks?.length && seconds > 0) {
+          projectStore.recordAudioPeaks(downsamplePeaksForStorage(peaks, seconds), seconds);
+        }
+        await loadWithPeaks(streamUrl, peaks, seconds || peaks.length / NATIVE_PEAKS_PER_SECOND);
       } else {
         // Flat FFmpeg output would paint a solid band; decode the real audio.
         await wavesurfer?.load(streamUrl);
       }
     } catch (error) {
+      if (loadGen !== activeLoadGeneration) return;
       console.warn('Native waveform peaks unavailable:', error);
       await wavesurfer?.load(streamUrl);
     }
@@ -899,6 +969,7 @@ export function usePlaybackTransport(
     }
 
     inFlightLoadUrl = streamUrl;
+    const loadGen = ++activeLoadGeneration;
     const requestedSeek = projectStore.currentTime.value > 0 ? projectStore.currentTime.value : 0;
 
     const loadTask = (async () => {
@@ -915,7 +986,7 @@ export function usePlaybackTransport(
       const isNativeFile = isTauriEnvironment()
         && nativePath.length > 0
         && !/^(blob|data|https?):/.test(nativePath);
-      const isRemote = isRemoteAudioUrl(streamUrl);
+      const isRemote = !isNativeFile && isRemoteAudioUrl(streamUrl);
       const media = wavesurfer!.getMediaElement();
       if (media) {
         // Keep preload='auto' so the proxy / CDN buffers the opening chunk around the cursor
@@ -927,10 +998,12 @@ export function usePlaybackTransport(
         const playbackUrl = isRemote && isTauriEnvironment()
           ? await resolveRemoteAudioProxyUrl(streamUrl, getHfToken())
           : streamUrl;
+        if (loadGen !== activeLoadGeneration) return;
 
         if (isRemote && !(seconds > 0)) {
           // A metadata probe costs only the container header chunk; never the full file.
           seconds = await probeRemoteAudioDuration(playbackUrl);
+          if (loadGen !== activeLoadGeneration) return;
         }
 
         const plan = planAudioLoad({
@@ -941,10 +1014,11 @@ export function usePlaybackTransport(
         });
 
         if (plan.strategy === 'native-peaks') {
-          await loadNativePeaks(playbackUrl, nativePath);
+          await loadNativePeaks(playbackUrl, nativePath, loadGen);
         } else if (plan.strategy === 'local-decode') {
           // blob:/data: audio is local; decode once for the real waveform.
           const decoded = await decodeLocalPeaks(playbackUrl);
+          if (loadGen !== activeLoadGeneration) return;
           if (decoded) {
             duration.value = decoded.seconds;
             await loadWithPeaks(playbackUrl, decoded.peaks, decoded.seconds);
@@ -958,6 +1032,7 @@ export function usePlaybackTransport(
         } else {
           await loadRemoteFromPeaks(playbackUrl, waveformUrl, seconds);
         }
+        if (loadGen !== activeLoadGeneration) return;
         currentlyLoadedAudioUrl = streamUrl;
         hasAudioLoaded.value = true;
 

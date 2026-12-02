@@ -59,6 +59,16 @@ async fn run_align(app_handle: AppHandle, request: AlignRequest) -> Result<(), S
     .map_err(|e| format!("Alignment task failed: {}", e))?
 }
 
+/// Pre-warms the persistent Python alignment worker in the background.
+#[tauri::command]
+async fn warm_align(app_handle: AppHandle, fast: Option<bool>) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        engine_manager::warm_align_engine(app_handle, fast.unwrap_or(true))
+    })
+    .await
+    .map_err(|e| format!("Warm align task failed: {}", e))?
+}
+
 /// Stops the active alignment process.
 #[tauri::command]
 fn stop_align() {
@@ -486,6 +496,9 @@ pub fn run() {
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
+            #[cfg(desktop)]
+            app.handle().plugin(tauri_plugin_updater::Builder::new().build())?;
+
             let cache_dir = app
                 .path()
                 .app_data_dir()
@@ -511,6 +524,7 @@ pub fn run() {
             ensure_engine,
             // Alignment
             run_align,
+            warm_align,
             stop_align,
             // Projects
             list_projects,
@@ -534,7 +548,10 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building Quran Recite2Text application")
         .run(|_app_handle, event| {
-            if let tauri::RunEvent::ExitRequested { .. } = event {
+            if matches!(
+                event,
+                tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
+            ) {
                 engine_manager::stop_engine();
             }
         });

@@ -42,15 +42,16 @@
         <PanelLeft :size="14" />
       </button>
 
-      <!-- Subtle Update Badge (Desktop Only) -->
+      <!-- Update Notification Pill in App Title Bar (Desktop Only) -->
       <button
         v-if="isTauri && versionService.hasUpdate.value"
         class="update-nav-btn"
+        :class="{ 'is-deferred': versionService.isDeferred.value, 'is-busy': versionService.updateState.value === 'downloading' || versionService.updateState.value === 'installing' }"
         @click="$emit('open-update-modal')"
-        title="Update Available"
+        :title="updateBadgeTooltip"
       >
         <span class="update-dot"></span>
-        <span class="update-nav-text">Update</span>
+        <span class="update-nav-text">{{ updateBadgeText }}</span>
       </button>
     </div>
 
@@ -227,6 +228,23 @@ const isMaximized = ref(false);
 const closeArmed = ref(false);
 let closeArmTimer: ReturnType<typeof setTimeout> | null = null;
 
+const updateBadgeText = computed(() => {
+  const st = versionService.updateState.value;
+  if (st === 'downloading') return `Updating ${versionService.downloadProgress.value}%`;
+  if (st === 'installing' || st === 'done') return 'Restarting…';
+  return `Update v${versionService.latestVersion.value}`;
+});
+
+const updateBadgeTooltip = computed(() => {
+  const ver = versionService.latestVersion.value;
+  if (versionService.updateState.value === 'downloading') {
+    return `Downloading update v${ver} (${versionService.downloadProgress.value}%)`;
+  }
+  return versionService.isDeferred.value
+    ? `Update v${ver} deferred — click to install when ready`
+    : `Update v${ver} available — click to install`;
+});
+
 async function minimizeWindow() {
   if (!isTauri) return;
   try {
@@ -397,19 +415,33 @@ onUnmounted(() => {
 .update-nav-btn {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  background: transparent;
-  border: none;
-  padding: 3px 8px;
+  gap: 6px;
+  background: rgba(56, 189, 248, 0.12);
+  border: 1px solid rgba(56, 189, 248, 0.34);
+  border-radius: 999px;
+  padding: 3px 10px;
   font-size: 11px;
-  font-weight: 500;
+  font-weight: 600;
   color: var(--sky-primary);
   cursor: pointer;
-  border-radius: var(--radius-sm);
-  transition: background var(--dur-fast) var(--ease-out);
+  transition: background var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out);
 }
 .update-nav-btn:hover {
-  background: var(--bg-surface-hover);
+  background: rgba(56, 189, 248, 0.22);
+  border-color: rgba(56, 189, 248, 0.55);
+}
+.update-nav-btn.is-deferred {
+  background: rgba(245, 158, 11, 0.14);
+  border-color: rgba(245, 158, 11, 0.42);
+  color: #fbbf24;
+}
+.update-nav-btn.is-deferred:hover {
+  background: rgba(245, 158, 11, 0.24);
+  border-color: rgba(245, 158, 11, 0.62);
+}
+.update-nav-btn.is-deferred .update-dot {
+  background: #fbbf24;
+  box-shadow: 0 0 8px rgba(251, 191, 36, 0.75);
 }
 .update-nav-text {
   font-family: var(--font-mono);
@@ -419,6 +451,7 @@ onUnmounted(() => {
   height: 6px;
   border-radius: 50%;
   background: var(--sky-primary);
+  box-shadow: 0 0 7px rgba(56, 189, 248, 0.7);
 }
 
 .right-actions {

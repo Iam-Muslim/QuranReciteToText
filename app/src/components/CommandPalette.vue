@@ -199,7 +199,7 @@ function buildCommands(): Command[] {
     if (!fname) continue;
     cmds.push({
       id: `open-${fname}`,
-      label: `Open: ${p.project_name}${p.reciter ? ` — ${p.reciter}` : ''}`,
+      label: `Open: ${p.project_name}${p.reciter && p.reciter !== p.project_name ? ` — ${p.reciter}` : ''}`,
       section: 'Projects',
       icon: FolderKanban,
       keywords: `open project ${p.project_name} ${p.reciter || ''}`,

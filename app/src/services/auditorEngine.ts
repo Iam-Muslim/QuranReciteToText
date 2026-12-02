@@ -184,7 +184,9 @@ export function deriveMillisecondsPerPhoneme(surah: SurahItem): number | null {
     const attached = word.phonemes ?? [];
     const weight = weightedPhonemeCount(attached);
     if (weight <= 0) continue;
-    if (referenceBaseSequence(word.ref ?? '').length === 0) continue;
+    // Cloud/exported JSON strips `word.ref`; fall back to `word.word` so tempo
+    // derivation still works across every project source.
+    if (referenceBaseSequence(word.ref ?? word.word ?? '').length === 0) continue;
 
     const wordDuration = word.end - word.start;
     if (!Number.isFinite(wordDuration) || wordDuration <= 0) continue;
@@ -451,12 +453,13 @@ function inspectWordPhonemeTimings(
   }
 
   const effectiveRatio = totalExpectedBudget > 0 ? timing.duration / totalExpectedBudget : timing.durationRatio;
-  // Whole-word check only applies to plain segment-final words (no Tajweed holds)
-  // so legitimate 4-6s madd/ghunna/shadda extensions never trigger false alarms.
+  // Whole-word check applies to plain words (no Tajweed holds) when stretched well past
+  // expected tempo, whether at a pause or mid-segment (higher tolerance mid-segment so
+  // slight prosodic variation is ignored while swallowed silences are still caught).
+  const plainWordRatioThreshold = isLastInSegment ? WORD_TOO_LONG_RATIO : WORD_TOO_LONG_RATIO + 0.5;
   const plainWordTooLong =
-    isLastInSegment &&
     !hasHoldPhoneme &&
-    effectiveRatio > WORD_TOO_LONG_RATIO + RATIO_EPSILON &&
+    effectiveRatio > plainWordRatioThreshold + RATIO_EPSILON &&
     timing.duration > PLAIN_PHONEME_MIN_CEILING_SECONDS;
 
   return {
@@ -519,7 +522,8 @@ function wordIssuesForWord(
   msPerPhoneme: number | null,
   resolvedIds: Set<string>
 ): ConfidenceIssue[] {
-  const reference = referenceBaseSequence(word.ref ?? '');
+  const hasExplicitRef = Boolean(word.ref && word.ref.trim());
+  const reference = referenceBaseSequence(hasExplicitRef ? word.ref! : (word.word ?? ''));
   const phonemes = word.phonemes ?? [];
   const attached = attachedBaseSequence(phonemes);
   const { timing, tooLong, worstPhoneme, effectiveRatio } = inspectWordPhonemeTimings(
@@ -559,16 +563,21 @@ function wordIssuesForWord(
 
   if (reference.length > 0 && phonemes.length > 0) {
     const distance = editDistance(attached, reference);
+    const matchRatio = phonemeMatchRatio(attached, reference);
     const terminalMismatch =
+      hasExplicitRef &&
       isLastInSegment &&
       timing !== null &&
       effectiveRatio > TERMINAL_MISMATCH_MIN_RATIO + RATIO_EPSILON &&
       distance >= 2;
-    const strongMismatch = distance >= PHONEME_MISMATCH_STRONG_EDITS;
+    // Without explicit `ref`, Uthmani orthography can vary by 1-2 silent letters,
+    // so only flag clear mismatches (>= 3 edits AND low base-letter agreement).
+    const strongMismatch =
+      distance >= PHONEME_MISMATCH_STRONG_EDITS &&
+      (hasExplicitRef || matchRatio < 0.6);
 
     if (terminalMismatch || strongMismatch) {
       const id = wordIssueId('phoneme_mismatch', word, segmentIndex);
-      const matchRatio = phonemeMatchRatio(attached, reference);
       return [{
         ...baseIssue(id, surahNumber, ayahNumber, word.location, word.word, word.start),
         type: 'phoneme_mismatch',
@@ -681,17 +690,33 @@ export function auditSurah(surah: SurahItem, resolvedIds: Set<string>): Confiden
       }
     }
 
-    const expectedIndices = canonicalWordIndices(ayah.matched_ref, surahNumber, ayah.ayah);
-    if (expectedIndices === null) continue;
+    const presentIndices = presentWordIndices(ayah, surahNumber);
+    const ayahTimestamp = Number.isFinite(ayah.start) ? ayah.start : 0;
+
+    let indicesToCheck: number[] | null = canonicalWordIndices(ayah.matched_ref, surahNumber, ayah.ayah);
+    if (indicesToCheck === null && !ayah.is_repetition && presentIndices.size >= 2) {
+      // Cloud/exported timing JSON omits `matched_ref`, so check small interior gaps (1..8 words)
+      // between aligned words inside the same ayah without hallucinating trailing/partial ranges.
+      const sorted = Array.from(presentIndices).sort((a, b) => a - b);
+      const interiorMissing: number[] = [];
+      for (let i = 0; i < sorted.length - 1; i++) {
+        const gap = sorted[i + 1] - sorted[i];
+        if (gap > 1 && gap <= 9) {
+          for (let w = sorted[i] + 1; w < sorted[i + 1]; w++) {
+            interiorMissing.push(w);
+          }
+        }
+      }
+      if (interiorMissing.length > 0) indicesToCheck = interiorMissing;
+    }
+
+    if (indicesToCheck === null) continue;
 
     // A spurious pre-intro fragment is already reported as `extra_segment`.
     // Its truncated word list must not be read as missing words of the real ayah.
     if (isPreIntroAyah(ayah, introStart)) continue;
 
-    const presentIndices = presentWordIndices(ayah, surahNumber);
-    const ayahTimestamp = Number.isFinite(ayah.start) ? ayah.start : 0;
-
-    for (const index of expectedIndices) {
+    for (const index of indicesToCheck) {
       if (presentIndices.has(index)) continue;
 
       const location = `${surahNumber}:${ayah.ayah}:${index}`;

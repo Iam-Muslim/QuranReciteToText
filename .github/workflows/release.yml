@@ -22,6 +22,10 @@ on:
         default: false
         type: boolean
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build-and-release:
     strategy:
@@ -124,6 +128,47 @@ jobs:
           chmod +x app/src-tauri/binaries/ffmpeg app/src-tauri/binaries/ffprobe
 
       # ─── Build & Publish ───
+      - name: Verify Tauri updater signing key secret
+        shell: bash
+        env:
+          SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          if [ -z "$SIGNING_KEY" ]; then
+            echo "::error::Missing repository secret TAURI_SIGNING_PRIVATE_KEY. Add it in GitHub Settings -> Secrets and variables -> Actions so signed updater artifacts and latest.json can be generated."
+            exit 1
+          fi
+
+      - name: Sync release version from tag
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            const tag = (process.env.RELEASE_TAG || "").trim().replace(/^v/i, "");
+            if (!/^\d+\.\d+\.\d+([-.+][0-9A-Za-z.-]+)?$/.test(tag)) {
+              console.log("Tag does not match semver, keeping configured version:", tag);
+              process.exit(0);
+            }
+            const pkgPath = "app/package.json";
+            const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+            pkg.version = tag;
+            fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + "\n");
+
+            const confPath = "app/src-tauri/tauri.conf.json";
+            const conf = JSON.parse(fs.readFileSync(confPath, "utf8"));
+            conf.version = tag;
+            fs.writeFileSync(confPath, JSON.stringify(conf, null, 2) + "\n");
+
+            const cargoPath = "app/src-tauri/Cargo.toml";
+            const cargo = fs.readFileSync(cargoPath, "utf8").replace(
+              /^(\[package\][\s\S]*?^version\s*=\s*)"[^"]*"/m,
+              `$1"${tag}"`
+            );
+            fs.writeFileSync(cargoPath, cargo);
+            console.log("Synced release version to", tag);
+          '
+
       - name: Install Frontend Dependencies
         working-directory: app
         run: npm ci || npm install
@@ -145,6 +190,8 @@ jobs:
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           projectPath: './app'
           tagName: ${{ inputs.tag || github.ref_name }}
@@ -154,4 +201,7 @@ jobs:
           prerelease: ${{ inputs.prerelease || false }}
           args: ${{ matrix.args }}
           assetNamePattern: ${{ matrix.assetNamePattern }}
+          uploadUpdaterJson: true
+          updaterJsonPreferNsis: true
+          retryAttempts: 3
         timeout-minutes: 60

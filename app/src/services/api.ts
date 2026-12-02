@@ -54,6 +54,12 @@ export async function runAlign(request: AlignRequest): Promise<void> {
   await invoke('run_align', { request });
 }
 
+export async function warmAlignEngine(fast = true): Promise<void> {
+  if (!isTauriEnvironment()) return;
+  const invoke = await getInvoke();
+  await invoke('warm_align', { fast });
+}
+
 export async function stopAlign(): Promise<void> {
   const invoke = await getInvoke();
   await invoke('stop_align');
@@ -223,6 +229,10 @@ export async function resolveRemoteAudioProxyUrl(url: string, token?: string): P
   const trimmed = url.trim();
   if (!trimmed || !isTauriEnvironment()) return trimmed;
   if (!/^https?:/i.test(trimmed)) return trimmed;
+  // Never route Tauri local asset URLs or existing loopback proxy URLs through the remote HTTP proxy.
+  if (/^https?:\/\/(?:asset\.localhost|127\.0\.0\.1|localhost)(?:[:/]|$)/i.test(trimmed)) {
+    return trimmed;
+  }
   try {
     const invoke = await getInvoke();
     return await invoke<string>('resolve_remote_audio_proxy_url', {
