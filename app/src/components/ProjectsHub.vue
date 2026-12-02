@@ -190,17 +190,8 @@
             class="project-card cloud-card"
             @click="handleOpenHfProject(item)"
           >
-            <!-- Top Row: Status Chip on Left + Dataset folder on Right -->
+            <!-- Top Row: Dataset folder on Right -->
             <div class="card-header-row">
-              <span 
-                class="card-status-chip"
-                :class="getStatusClass(item.status)"
-              >
-                <CircleCheck :size="11" v-if="item.status === 'verified'" />
-                <Circle :size="11" v-else />
-                <span class="status-chip-label">{{ item.status === 'verified' ? 'Verified' : 'Review' }}</span>
-              </span>
-
               <div class="cloud-card-tail">
                 <span class="cloud-folder-pill" :title="`Dataset folder: ${item.folder || item.id}`">
                   <Folder :size="10" />
@@ -221,6 +212,7 @@
             <!-- Card Body: Clear, Prominent Project Name -->
             <div class="card-body">
               <h3 class="card-name" :title="item.project_name" dir="auto">{{ item.project_name }}</h3>
+              <p v-if="item.reciter" class="card-reciter" :title="item.reciter">{{ item.reciter }}</p>
 
               <div class="card-meta-line">
                 <span class="meta-tag surah-count-pill">
@@ -229,6 +221,10 @@
 
                 <span v-if="item.riwayah" class="meta-tag riwayah-pill" :title="`Riwayah: ${item.riwayah}`">
                   <span>{{ item.riwayah }}</span>
+                </span>
+
+                <span v-if="isClonedLocally(item)" class="meta-tag cloned-pill" title="Already imported to your local projects">
+                  <span>Cloned</span>
                 </span>
               </div>
             </div>
@@ -336,6 +332,7 @@
             <!-- Card Body: Clear, Prominent Project Name -->
             <div class="card-body">
               <h3 class="card-name" :title="p.project_name">{{ p.project_name }}</h3>
+              <p v-if="p.reciter" class="card-reciter" :title="p.reciter">{{ p.reciter }}</p>
 
               <div class="card-meta-line">
                 <span v-if="p.cloud_origin" class="meta-tag hf-origin-pill" title="Imported from Hugging Face dataset">
@@ -1383,7 +1380,6 @@ async function toggleReview(p: ProjectSummary) {
   } catch (error) {
     console.warn('Could not cache project list:', error);
   }
-  await fetchProjects();
 }
 
 async function deleteProject(p: ProjectSummary) {
@@ -1497,6 +1493,26 @@ function getStatusClass(status?: string): string {
   const st = (status || '').toLowerCase();
   if (st === 'verified') return 'status-verified';
   return 'status-review';
+}
+
+function normalizeCloudFolder(value?: string): string {
+  return String(value || '').trim().replace(/^\/+|\/+$/g, '');
+}
+
+function isClonedLocally(item: any): boolean {
+  const itemFolder = normalizeCloudFolder(item?.folder || item?.id || '');
+  const itemId = String(item?.project_id || item?.id || '').trim();
+  return (projectsList.value || []).some((p: any) => {
+    const cloudOrigin = Boolean(p?.cloud_origin || p?.settings?.cloud_origin);
+    if (!cloudOrigin) return false;
+    const cloudRepo = p?.cloud_repo || p?.settings?.cloud_repo || '';
+    if (cloudRepo && currentHfRepo.value && cloudRepo !== currentHfRepo.value) return false;
+    const localFolder = normalizeCloudFolder(p?.cloud_folder || p?.settings?.cloud_folder);
+    if (itemFolder && localFolder && localFolder === itemFolder) return true;
+    const localProjectId = String(p?.cloud_project_id || p?.settings?.cloud_project_id || '').trim();
+    if (itemId && localProjectId && localProjectId === itemId) return true;
+    return false;
+  });
 }
 
 function formatDateRelative(dateStr: string): string {

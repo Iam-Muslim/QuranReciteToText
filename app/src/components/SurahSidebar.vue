@@ -346,7 +346,10 @@ function confirmDelete() {
   font-family: var(--font-arabic);
   font-size: 15px;
   color: var(--text-main);
-  line-height: 1.3;
+  /* Amiri-style Arabic glyphs need the font's own metrics; a tight
+     line-height plus overflow:hidden clipped the lower diacritics. */
+  line-height: normal;
+  padding: 2px 0;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;

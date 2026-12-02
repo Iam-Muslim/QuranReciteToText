@@ -98,7 +98,7 @@ class ProjectStore {
   public isMuted = ref<boolean>(false);
   
   // UI & View Mode States
-  public viewMode = ref<StudioViewMode>('mushaf_page');
+  public viewMode = ref<StudioViewMode>('phoneme_inspector');
   public loopMode = ref<StudioLoopMode>('none');
   public autoScrollMushaf = ref<boolean>(true);
   public issuesDrawerOpen = ref<boolean>(false);

@@ -99,7 +99,7 @@ function buildSummary(project: AlignerProject, fileName: string, sizeBytes: numb
     project_name: projectName,
     reciter: project.reciter ?? project.settings?.reciter_name ?? '',
     riwayah,
-    status: worstStatus(surahs),
+    status: (typeof project.status === 'string' && project.status.length > 0) ? project.status : worstStatus(surahs),
     surahs_count: surahs.length,
     surah_numbers: surahs.map(s => s.surah_number),
     primary_surah: surahs.length > 0
