@@ -54,6 +54,22 @@
     <AlignmentModal ref="alignmentModalRef" />
     <AudioAttachPrompt />
     <MinimizedDialogsDock />
+
+    <!-- Web-only: prompt to download the desktop build for audio alignment -->
+    <div
+      v-if="!isTauri && showDownloadToast"
+      class="download-toast"
+      role="status"
+      @click="openReleases"
+    >
+      <span class="download-toast__icon" aria-hidden="true">⬇</span>
+      <div class="download-toast__body">
+        <span class="download-toast__title">Download Windows / Linux version</span>
+        <span class="download-toast__sub">to align audios</span>
+      </div>
+      <button class="download-toast__close" type="button" aria-label="Dismiss" @click.stop="dismissDownloadToast">×</button>
+    </div>
+
     <!-- Desktop-only overlays (unmounted on mobile browser) -->
     <template v-if="isTauri">
       <UpdateModal ref="updateModalRef" />
@@ -71,6 +87,21 @@ import { ref, watch, onMounted, onUnmounted } from 'vue';
 import { isTauriEnvironment } from './services/api';
 
 const isTauri = isTauriEnvironment();
+
+const showDownloadToast = ref(false);
+let downloadToastTimer: ReturnType<typeof setTimeout> | null = null;
+
+function openReleases() {
+  window.open('https://github.com/Iam-Muslim/QuranReciteToText/releases', '_blank', 'noopener,noreferrer');
+}
+
+function dismissDownloadToast() {
+  showDownloadToast.value = false;
+  if (downloadToastTimer !== null) {
+    clearTimeout(downloadToastTimer);
+    downloadToastTimer = null;
+  }
+}
 
 function handleGlobalKeydown(e: KeyboardEvent) {
   if (!isTauri) return;
@@ -131,6 +162,15 @@ watch(
 onMounted(async () => {
   projectStore.currentTab.value = 'projects';
 
+  // Web build: nudge visitors to the desktop build for audio alignment.
+  if (!isTauri) {
+    showDownloadToast.value = true;
+    downloadToastTimer = setTimeout(() => {
+      showDownloadToast.value = false;
+      downloadToastTimer = null;
+    }, 10000);
+  }
+
   // Small screens: start with the sidebar closed (it becomes a drawer)
   try {
     if (window.innerWidth <= 760) projectStore.sidebarCollapsed.value = true;
@@ -170,6 +210,10 @@ onUnmounted(() => {
   if (startupUpdateTimer !== null) {
     clearTimeout(startupUpdateTimer);
     startupUpdateTimer = null;
+  }
+  if (downloadToastTimer !== null) {
+    clearTimeout(downloadToastTimer);
+    downloadToastTimer = null;
   }
   versionService.stopBackgroundPolling();
   window.removeEventListener('keydown', handleGlobalKeydown);
@@ -239,6 +283,82 @@ function handleOpenEditWord(word: AlignedWord) {
 /* Mobile drawer backdrop (hidden on desktop) */
 .sidebar-backdrop {
   display: none;
+}
+
+/* Web-only download toast */
+.download-toast {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 90;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  max-width: min(360px, calc(100vw - 32px));
+  padding: 10px 12px;
+  background: var(--bg-elevated, #1e1e2e);
+  color: var(--text-main, #e6e6f0);
+  border: 1px solid var(--border-medium, rgba(255, 255, 255, 0.12));
+  border-radius: var(--radius-md, 10px);
+  box-shadow: var(--shadow-e4, 0 10px 30px rgba(0, 0, 0, 0.35));
+  cursor: pointer;
+  user-select: none;
+  animation: download-toast-in 0.22s ease-out;
+}
+
+.download-toast__icon {
+  font-size: 18px;
+  line-height: 1;
+  color: var(--accent-primary, #7c6cff);
+}
+
+.download-toast__body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.download-toast__title {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.2;
+}
+
+.download-toast__sub {
+  font-size: 11.5px;
+  color: var(--text-muted, rgba(230, 230, 240, 0.7));
+  line-height: 1.2;
+}
+
+.download-toast__close {
+  border: none;
+  background: transparent;
+  color: var(--text-muted, rgba(230, 230, 240, 0.7));
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 2px 4px;
+  border-radius: 6px;
+}
+
+.download-toast__close:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text-main, #e6e6f0);
+}
+
+@keyframes download-toast-in {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@media (max-width: 760px) {
+  .download-toast {
+    right: 12px;
+    bottom: 12px;
+    left: 12px;
+    max-width: none;
+  }
 }
 
 @media (max-width: 760px) {
