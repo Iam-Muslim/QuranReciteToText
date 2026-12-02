@@ -91,6 +91,10 @@ export interface SurahItem {
 
 export interface CloudReciterProject {
   id: string;
+  /** Stable identity of the project that owns this folder (never the display name). */
+  project_id?: string;
+  /** Commit OID this manifest entry was last published in. */
+  last_commit?: string;
   project_name: string;
   reciter: string;
   reciter_english?: string;
@@ -113,10 +117,19 @@ export interface ProjectSettings {
   cloud_folder?: string;
   cloud_id?: string;
   cloud_origin?: boolean;
+  /** Stable project id used by Hugging Face sync; never derived from the display name. */
+  cloud_project_id?: string;
+  /** Remote HEAD at the last successful sync (optimistic concurrency guard). */
+  cloud_commit_oid?: string;
+  cloud_last_sync?: string;
+  /** SHA-256 of audio already published, keyed by surah number. */
+  cloud_audio_hashes?: Record<string, string>;
 }
 
 export interface AlignerProject {
   file_name?: string;
+  /** Stable identity; assigned once when the project is created/imported. */
+  id?: string;
   project_name: string;
   reciter?: string;
   app_version: string;

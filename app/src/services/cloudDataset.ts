@@ -10,7 +10,15 @@ import type {
 import { projectStore } from './projectStore';
 import { isTauriEnvironment, createProject, resolveAudioSourceUrl } from './api';
 import { vaultSave, safeProjectFileName, uniqueVaultFileName } from './projectVault';
-import { uploadFiles, uploadFilesWithProgress, listFiles, deleteFiles, createRepo } from '@huggingface/hub';
+import {
+  listFiles,
+  createRepo,
+  commitIter,
+  listCommits,
+  pathsInfo,
+  type CommitOperation,
+  type CommitOutput,
+} from '@huggingface/hub';
 import { exportCanonicalJson, cleanPhonemes } from './exporters';
 import { getSurahMeta } from '../data/quranMetadata';
 
@@ -244,6 +252,8 @@ function parseCloudProject(value: unknown, index: number): CloudReciterProject {
 
   return {
     id,
+    project_id: optionalString(value.project_id, `manifest[${index}].project_id`),
+    last_commit: optionalString(value.last_commit, `manifest[${index}].last_commit`),
     project_name: projectName,
     reciter,
     reciter_english: optionalString(value.reciter_english, `manifest[${index}].reciter_english`),
@@ -743,6 +753,9 @@ export async function openAndImportHfProject(
       cloud_repo: repo,
       cloud_folder: folder,
       cloud_id: project.id,
+      ...(project.project_id ? { cloud_project_id: project.project_id } : {}),
+      ...(project.last_commit ? { cloud_commit_oid: project.last_commit } : {}),
+      cloud_last_sync: new Date().toISOString(),
     },
     surahs,
   };
@@ -774,6 +787,11 @@ export interface UploadCloudResult {
   suggestedFolder?: string;
   error?: string;
   uploadedFiles?: string[];
+  deletedFiles?: string[];
+  skippedFiles?: string[];
+  commitOid?: string;
+  /** Remote moved on since the last sync; nothing was committed. */
+  conflict?: boolean;
 }
 
 export interface UploadProgress {
@@ -792,6 +810,13 @@ export interface UploadHfProjectOptions {
   token?: string;
   uploadAudio?: boolean;
   audioFormat?: string;
+  /** Stable local identity; prevents two same-named projects from sharing a folder. */
+  projectId?: string;
+  /** Remote HEAD captured at the last successful sync. */
+  expectedParentCommit?: string;
+  /** Commit anyway when the remote HEAD moved (last writer wins). */
+  force?: boolean;
+  abortSignal?: AbortSignal;
   onProgress?: (status: string) => void;
   onUploadProgress?: (progress: UploadProgress) => void;
 }
@@ -852,14 +877,22 @@ export async function verifyHfConnection(
 export async function checkCloudProjectCollision(
   folder: string,
   repoName?: string,
-): Promise<{ collision: boolean; existing?: CloudReciterProject; suggestedFolder: string }> {
+  projectId?: string,
+): Promise<{ collision: boolean; existing?: CloudReciterProject; suggestedFolder: string; sameProject: boolean }> {
   const repo = normalizeHfRepoInput(repoName ?? getHfRepo());
   const target = stripFolderSlashes(folder);
   const projects = await fetchCloudProjects(repo);
   const match = projects.find(project =>
     project.folder.toLowerCase() === target.toLowerCase() || project.id.toLowerCase() === target.toLowerCase());
 
-  if (!match) return { collision: false, suggestedFolder: target };
+  if (!match) return { collision: false, suggestedFolder: target, sameProject: false };
+
+  const sameProject = Boolean(
+    projectId &&
+    (match.project_id === projectId || match.id === projectId || match.folder === projectId),
+  );
+  // The folder belongs to this very project: a re-export is a sync, not a collision.
+  if (sameProject) return { collision: false, existing: match, suggestedFolder: target, sameProject: true };
 
   let suffix = 2;
   let candidate = `${target}_${suffix}`;
@@ -867,7 +900,31 @@ export async function checkCloudProjectCollision(
     suffix++;
     candidate = `${target}_${suffix}`;
   }
-  return { collision: true, existing: match, suggestedFolder: candidate };
+  return { collision: true, existing: match, suggestedFolder: candidate, sameProject: false };
+}
+
+/** Smallest possible identity for a local project, used for manifest entries. */
+function identityOf(project: AlignerProject): string {
+  // An imported cloud project keeps the remote identity; a local project uses
+  // its generated id. Both are copied into settings on first publish.
+  return project.settings?.cloud_project_id || project.id || '';
+}
+
+async function remoteHeadOid(repo: string, token: string): Promise<string> {
+  for await (const commit of listCommits({
+    repo: { type: 'dataset', name: repo },
+    accessToken: token,
+    batchSize: 1,
+  })) {
+    return commit.oid;
+  }
+  return '';
+}
+
+async function sha256Hex(blob: Blob): Promise<string> {
+  const buffer = await blob.arrayBuffer();
+  const digest = await crypto.subtle.digest('SHA-256', buffer);
+  return Array.from(new Uint8Array(digest)).map(byte => byte.toString(16).padStart(2, '0')).join('');
 }
 
 function extensionFromMime(mime: string): string {
@@ -921,7 +978,12 @@ export async function inspectProjectAudioReachability(project: AlignerProject): 
     const url = resolveAudioSourceUrl(surah);
     const sessionUrl = /^(blob|data):/.test(url);
     const localAsset = /^https?:\/\/(asset\.localhost|127\.0\.0\.1|localhost)/.test(url);
-    if (sessionUrl || localAsset) {
+    const hostedPrefix = project.settings?.cloud_repo && project.settings?.cloud_folder
+      ? `https://huggingface.co/datasets/${project.settings.cloud_repo}/resolve/main/${encodeRepoPath(project.settings.cloud_folder)}/audio/`
+      : '';
+    const hosted = hostedPrefix.length > 0 && url.toLowerCase().startsWith(hostedPrefix.toLowerCase())
+      && new RegExp(`\\.(${AUDIO_EXTENSION_PATTERN})(?:\\?.*)?$`, 'i').test(url);
+    if (sessionUrl || localAsset || hosted) {
       reachableCount++;
       surahsWithAudio.push(surah.surah_number);
     }
@@ -983,20 +1045,35 @@ function hostedAudioExtension(
   return match ? match[1].toLowerCase() : null;
 }
 
+function operationPath(operation: CommitOperation): string {
+  return operation.path;
+}
+
+function operationSize(operation: CommitOperation): number {
+  if (operation.operation !== 'addOrUpdate') return 0;
+  return operation.content instanceof Blob ? operation.content.size || 0 : 0;
+}
+
 /**
- * One commit, streamed with per-file progress events so the modal can show a
- * real bar instead of an indeterminate spinner.
+ * One atomic commit carrying upserts AND deletions, streamed with real progress.
+ *
+ * Xet (the Hub's chunk-deduplicating transfer protocol) is enabled by default.
+ * Its WASM chunker is vendored inside @huggingface/hub, so no external runtime
+ * is needed; both the web and Tauri CSPs must allow `wasm-unsafe-eval`. If a
+ * webview still refuses to instantiate WASM, we retry once on the plain LFS path.
  */
-async function commitFilesWithProgress(
+async function commitOperationsWithProgress(
   repo: string,
   token: string,
-  files: Array<{ path: string; content: Blob }>,
+  operations: CommitOperation[],
   commitTitle: string,
+  parentCommit?: string,
+  abortSignal?: AbortSignal,
   onUploadProgress?: (progress: UploadProgress) => void,
   onStatus?: (status: string) => void,
-): Promise<void> {
-  const totalBytes = files.reduce((sum, file) => sum + (file.content.size || 0), 0);
-  const sizeByPath = new Map(files.map(file => [file.path, file.content.size || 0]));
+): Promise<CommitOutput | undefined> {
+  const totalBytes = operations.reduce((sum, op) => sum + operationSize(op), 0);
+  const sizeByPath = new Map(operations.map(op => [operationPath(op), operationSize(op)]));
   const sent = new Map<string, number>();
   let reportedPercent = -1;
 
@@ -1012,42 +1089,58 @@ async function commitFilesWithProgress(
     onUploadProgress({ percent, uploadedBytes: Math.round(uploadedBytes), totalBytes, label });
   };
 
-  const iterator = uploadFilesWithProgress({
-    repo: { type: 'dataset', name: repo },
-    accessToken: token,
-    commitTitle,
-    files,
-    // The regular upload path works for datasets of any size without relying on
-    // the optional Xet WASM runtime, which is not available in every webview.
-    useXet: false,
-  });
+  const run = async (useXet: boolean): Promise<CommitOutput | undefined> => {
+    const iterator = commitIter({
+      repo: { type: 'dataset', name: repo },
+      accessToken: token,
+      title: commitTitle,
+      operations,
+      parentCommit,
+      useXet,
+      // SHA-256 off the main thread so editing stays responsive during a sync.
+      useWebWorkers: true,
+      abortSignal,
+    });
 
-  while (true) {
-    const next = await iterator.next();
-    if (next.done) break;
-    const event = next.value;
-    if (event.event === 'phase') {
-      const label = event.phase === 'preuploading'
-        ? 'Checking files…'
-        : event.phase === 'uploadingLargeFiles'
-          ? 'Uploading files…'
-          : 'Finalizing commit…';
-      onStatus?.(label);
-      publish(label, true);
-      continue;
+    while (true) {
+      const next = await iterator.next();
+      if (next.done) return next.value;
+      const event = next.value;
+      if (event.event === 'phase') {
+        const label = event.phase === 'preuploading'
+          ? 'Checking files…'
+          : event.phase === 'uploadingLargeFiles'
+            ? 'Uploading files…'
+            : 'Finalizing commit…';
+        onStatus?.(label);
+        publish(label, true);
+        continue;
+      }
+      if (event.state === 'error') continue;
+      // Hashing happens before a single byte is sent; counting it would push the
+      // bar to 100% before the upload even starts. Only transfer progress counts.
+      if (event.state === 'hashing') {
+        publish('Hashing files…');
+        continue;
+      }
+      sent.set(event.path, Math.max(0, Math.min(1, event.progress)));
+      publish('Uploading files…');
     }
-    if (event.state === 'error') continue;
-    // Hashing happens before a single byte is sent; counting it would push the
-    // bar to 100% before the upload even starts. Only transfer progress counts.
-    if (event.state === 'hashing') {
-      publish('Hashing files…');
-      continue;
-    }
-    sent.set(event.path, Math.max(0, Math.min(1, event.progress)));
-    publish('Uploading files…');
+  };
+
+  let result: CommitOutput | undefined;
+  try {
+    result = await run(true);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (!/wasm|webassembly|xet|shard|chunk/i.test(message) || abortSignal?.aborted) throw error;
+    onStatus?.('Fast transfer unavailable — using standard upload…');
+    sent.clear();
+    result = await run(false);
   }
 
   onUploadProgress?.({ percent: 100, uploadedBytes: totalBytes, totalBytes, label: 'Committed' });
+  return result;
 }
 
 export async function uploadProjectToHfDataset(
@@ -1065,6 +1158,7 @@ export async function uploadProjectToHfDataset(
   }
 
   const folder = targetFolderFor(project, options);
+  const projectId = options.projectId ?? identityOf(project);
   const isCloudOrigin = Boolean(project.settings?.cloud_origin && project.settings?.cloud_folder);
 
   try {
@@ -1097,8 +1191,9 @@ export async function uploadProjectToHfDataset(
     }
 
     options.onProgress?.('Checking destination folder…');
-    if (!options.overwrite && !isCloudOrigin) {
-      const collision = await checkCloudProjectCollision(folder, repo);
+    const sameSyncedFolder = isCloudOrigin && project.settings?.cloud_folder === folder;
+    if (!options.overwrite && !sameSyncedFolder) {
+      const collision = await checkCloudProjectCollision(folder, repo, projectId);
       if (collision.collision) {
         return {
           success: false,
@@ -1106,41 +1201,124 @@ export async function uploadProjectToHfDataset(
           folder,
           existingProject: collision.existing,
           suggestedFolder: collision.suggestedFolder,
-          error: `A recitation project already exists in folder "${folder}".`,
+          error: collision.existing?.project_id === projectId
+            ? 'This project already owns that folder.'
+            : `Folder "${folder}" belongs to another project (${collision.existing?.project_name ?? 'unknown'}).`,
         };
       }
     }
 
+    // Optimistic concurrency: refuse to silently overwrite a manifest written
+    // by another client since our last successful sync.
+    const head = await remoteHeadOid(repo, token);
+    const expected = options.expectedParentCommit ?? project.settings?.cloud_commit_oid ?? '';
+    if (expected && head && expected !== head && !options.force) {
+      return {
+        success: false,
+        folder,
+        conflict: true,
+        error: 'The dataset changed since your last sync. Review the remote project before publishing again.',
+      };
+    }
+
     options.onProgress?.('Serializing canonical Surah JSON timings…');
-    const files: Array<{ path: string; content: Blob }> = [];
+    const surahs = project.surahs ?? [];
+    const surahNumbers = surahs.map(surah => surah.surah_number).sort((a, b) => a - b);
+    const currentNumbers = new Set(surahNumbers);
+    const operations: CommitOperation[] = [];
+    const uploadedFiles: string[] = [];
+    const skippedFiles: string[] = [];
     const uploadedExtensions = new Set<string>();
 
-    for (const surah of project.surahs ?? []) {
+    for (const surah of surahs) {
       const padded = String(surah.surah_number).padStart(3, '0');
-      files.push({
-        path: `${folder}/json/${padded}.json`,
+      const path = `${folder}/json/${padded}.json`;
+      operations.push({
+        operation: 'addOrUpdate',
+        path,
         content: new Blob([exportCanonicalJson(surah, true)], { type: 'application/json' }),
       });
+      uploadedFiles.push(path);
+    }
 
-      if (options.uploadAudio) {
-        // A cloud project's audio already lives in this folder. Re-uploading it
-        // would mean downloading the whole recitation first — skip it.
+    // Audio preparation is the expensive part: bounded parallelism, with the
+    // SHA-256 computed once and reused for remote dedup + local sync metadata.
+    const audioPlans = options.uploadAudio
+      ? await mapWithConcurrency(surahs, 4, async surah => {
         const hostedExt = hostedAudioExtension(surah, repo, folder);
         if (hostedExt) {
           uploadedExtensions.add(hostedExt);
-          continue;
+          return { surah, ext: hostedExt };
         }
+        const padded = String(surah.surah_number).padStart(3, '0');
         options.onProgress?.(`Extracting audio for Surah ${padded}…`);
         const audio = await getSurahAudioBlob(surah);
-        files.push({ path: `${folder}/audio/${padded}.${audio.ext}`, content: audio.blob });
-        uploadedExtensions.add(audio.ext);
+        return { surah, ext: audio.ext, blob: audio.blob, hash: await sha256Hex(audio.blob) };
+      }, options.abortSignal)
+      : [];
+
+    options.onProgress?.('Comparing with published files…');
+    const remoteFiles = await listRepoFiles(repo, token, folder);
+    const desiredAudioPaths = new Map<number, string>();
+    for (const plan of audioPlans) {
+      if (plan.blob) {
+        const padded = String(plan.surah.surah_number).padStart(3, '0');
+        desiredAudioPaths.set(plan.surah.surah_number, `${folder}/audio/${padded}.${plan.ext}`);
       }
     }
+    const existingAudioPaths = audioPlans
+      .map(plan => desiredAudioPaths.get(plan.surah.surah_number))
+      .filter((path): path is string => Boolean(path))
+      .filter(path => remoteFiles.some(file => file.type === 'file' && file.path === path));
+    let remoteOids = new Map<string, string>();
+    if (existingAudioPaths.length > 0) {
+      try {
+        const infos = await pathsInfo({
+          repo: { type: 'dataset', name: repo },
+          accessToken: token,
+          paths: existingAudioPaths,
+        });
+        remoteOids = new Map(infos.map(info => [info.path, info.lfs?.oid ?? info.oid ?? '']));
+      } catch (error) {
+        console.warn('Could not compare remote audio hashes:', error);
+      }
+    }
+
+    const folderPrefix = folder.length > 0 ? `${folder}/` : '';
+    for (const plan of audioPlans) {
+      if (!plan.blob) continue;
+      const path = desiredAudioPaths.get(plan.surah.surah_number)!;
+      if (plan.hash && remoteOids.get(path) === plan.hash) {
+        skippedFiles.push(path);
+        uploadedExtensions.add(plan.ext);
+        continue;
+      }
+      operations.push({ operation: 'addOrUpdate', path, content: plan.blob });
+      uploadedFiles.push(path);
+      uploadedExtensions.add(plan.ext);
+    }
+
+    // True sync: remove published files whose surah no longer exists locally,
+    // plus an old audio file superseded by a different format.
+    const deletePaths: string[] = [];
+    for (const file of remoteFiles) {
+      if (file.type !== 'file' || !folderPrefix || !file.path.startsWith(folderPrefix)) continue;
+      const match = /^(?:json|audio)\/(\d{1,3})\.[^/]+$/.exec(file.path.slice(folderPrefix.length));
+      if (!match) continue;
+      const number = Number(match[1]);
+      const isAudio = file.path.includes('/audio/');
+      if (!currentNumbers.has(number) || (isAudio && desiredAudioPaths.has(number) && desiredAudioPaths.get(number) !== file.path)) {
+        deletePaths.push(file.path);
+      }
+    }
+    for (const path of deletePaths) operations.push({ operation: 'delete', path });
 
     options.onProgress?.('Fetching repository manifest…');
     const manifest = await readManifest(repo, token);
     const existingIndex = manifest.findIndex(entry =>
-      entry.folder.toLowerCase() === folder.toLowerCase() || entry.id.toLowerCase() === folder.toLowerCase());
+      entry.folder.toLowerCase() === folder.toLowerCase()
+      || entry.id.toLowerCase() === folder.toLowerCase()
+      || (Boolean(projectId) && entry.project_id === projectId));
 
     // Audio format is metadata only. Timing-only uploads are valid: the
     // manifest simply declares no audio for a project that has none.
@@ -1157,16 +1335,13 @@ export async function uploadProjectToHfDataset(
       audioFormat = inferAudioFormat(project);
     }
 
-    const surahNumbers = (project.surahs ?? []).map(surah => surah.surah_number).sort((a, b) => a - b);
-    // Older projects predate these settings; metadata must never block an upload.
     const projectName = project.project_name?.trim()
       || labelFromFolder(folder, repo.split('/').filter(Boolean).pop() || 'Recitation');
-    const reciter = project.reciter?.trim()
-      || project.settings?.reciter_name?.trim()
-      || projectName;
+    const reciter = project.reciter?.trim() || project.settings?.reciter_name?.trim() || projectName;
     const riwayah = project.settings?.riwayah?.trim() || 'Hafs';
     const entry: CloudReciterProject = {
       id: stripFolderSlashes(folder).replace(/^reciters\//, ''),
+      ...(projectId ? { project_id: projectId } : {}),
       project_name: projectName,
       reciter,
       reciter_english: project.settings?.reciter_name,
@@ -1182,39 +1357,60 @@ export async function uploadProjectToHfDataset(
     if (existingIndex >= 0) manifest[existingIndex] = { ...manifest[existingIndex], ...entry };
     else manifest.push(entry);
 
-    files.push({
+    operations.push({
+      operation: 'addOrUpdate',
       path: 'projects.json',
       content: new Blob([JSON.stringify(manifest, null, 2)], { type: 'application/json' }),
     });
+    uploadedFiles.push('projects.json');
 
     const commitMessage = options.commitMessage
-      ?? `${isCloudOrigin ? 'Update' : 'Add'} ${project.project_name} [Quran Recite Studio]`;
-    options.onProgress?.(`Uploading ${files.length} files to Hugging Face…`);
-    await commitFilesWithProgress(
+      ?? `${isCloudOrigin ? 'Sync' : 'Publish'} ${project.project_name}: ${uploadedFiles.length} updated, ${deletePaths.length} removed [Quran Recite Studio]`;
+    options.onProgress?.(`Committing ${uploadedFiles.length} files and ${deletePaths.length} deletions…`);
+    const result = await commitOperationsWithProgress(
       repo,
       token,
-      files,
+      operations,
       commitMessage,
+      head || undefined,
+      options.abortSignal,
       options.onUploadProgress,
       options.onProgress,
     );
 
     options.onProgress?.('Updating local sync metadata…');
     if (!project.settings) {
-      project.settings = {
-        snapping_tolerance_ms: 25,
-        auto_save_interval_s: 30,
-        riwayah,
-      };
+      project.settings = { snapping_tolerance_ms: 25, auto_save_interval_s: 30, riwayah };
     }
     project.settings.cloud_origin = true;
     project.settings.cloud_folder = folder;
     project.settings.cloud_repo = repo;
     project.settings.cloud_id = entry.id;
+    project.settings.cloud_project_id = projectId || entry.id;
+    project.settings.cloud_commit_oid = result?.commit?.oid || head || undefined;
+    project.settings.cloud_last_sync = new Date().toISOString();
+    const audioHashes: Record<string, string> = { ...(project.settings.cloud_audio_hashes ?? {}) };
+    for (const key of Object.keys(audioHashes)) {
+      if (!currentNumbers.has(Number(key))) delete audioHashes[key];
+    }
+    for (const plan of audioPlans) {
+      if (plan.hash) audioHashes[String(plan.surah.surah_number)] = plan.hash;
+    }
+    project.settings.cloud_audio_hashes = audioHashes;
     projectStore.scheduleAutosave();
 
-    return { success: true, folder, uploadedFiles: files.map(file => file.path) };
+    return {
+      success: true,
+      folder,
+      uploadedFiles,
+      skippedFiles,
+      deletedFiles: deletePaths,
+      commitOid: result?.commit?.oid,
+    };
   } catch (error) {
+    if (options.abortSignal?.aborted) {
+      return { success: false, folder, error: 'Sync cancelled.' };
+    }
     const message = error instanceof Error ? error.message : String(error);
     return { success: false, folder, error: message };
   }
@@ -1263,32 +1459,49 @@ export async function deleteHfProject(
         return /^(?:json|audio)\//.test(path) || /^\d{1,3}\.(?:json|mp3|wav|m4a|ogg|flac|aac|opus)$/i.test(path);
       });
 
+    // Manifest change and file deletions belong to ONE commit: a failure must
+    // never leave the index pointing at files that are already gone.
+    const operations: CommitOperation[] = [];
     if (manifest) {
       const remaining = manifest.filter(entry =>
-        stripFolderSlashes(entry.folder || entry.id) !== folder && entry.id !== project.id);
+        stripFolderSlashes(entry.folder || entry.id) !== folder
+        && entry.id !== project.id
+        && !(project.project_id && entry.project_id === project.project_id));
       if (remaining.length > 0) {
-        await uploadFiles({
-          repo: { type: 'dataset', name: repo },
-          accessToken: token,
-          commitTitle: `Remove ${project.project_name} from the dataset index`,
-          files: [{
-            path: 'projects.json',
-            content: new Blob([JSON.stringify(remaining, null, 2)], { type: 'application/json' }),
-          }],
+        operations.push({
+          operation: 'addOrUpdate',
+          path: 'projects.json',
+          content: new Blob([JSON.stringify(remaining, null, 2)], { type: 'application/json' }),
         });
-      } else if (hasManifest) {
+      } else if (hasManifest && !paths.includes('projects.json')) {
         paths.push('projects.json');
       }
     }
+    for (const path of paths) operations.push({ operation: 'delete', path });
+    if (operations.length === 0) return { success: true, deletedFiles: 0 };
 
-    if (paths.length === 0) return { success: true, deletedFiles: 0 };
+    await commitOperationsWithProgress(
+      repo,
+      token,
+      operations,
+      `Delete ${project.project_name} [Quran Recite Studio]`,
+    );
 
-    await deleteFiles({
-      repo: { type: 'dataset', name: repo },
-      accessToken: token,
-      paths,
-      commitTitle: `Delete ${project.project_name} [Quran Recite Studio]`,
-    });
+    const active = projectStore.project;
+    if (active.settings && (
+      (project.project_id && active.settings.cloud_project_id === project.project_id)
+      || active.settings.cloud_folder === folder
+    )) {
+      delete active.settings.cloud_origin;
+      delete active.settings.cloud_folder;
+      delete active.settings.cloud_repo;
+      delete active.settings.cloud_id;
+      delete active.settings.cloud_project_id;
+      delete active.settings.cloud_commit_oid;
+      delete active.settings.cloud_last_sync;
+      delete active.settings.cloud_audio_hashes;
+      projectStore.scheduleAutosave();
+    }
     return { success: true, deletedFiles: paths.length };
   } catch (error) {
     return {

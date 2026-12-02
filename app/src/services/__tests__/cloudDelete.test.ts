@@ -1,15 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CloudReciterProject } from '../../types/aligner';
+import type { CommitOperation } from '@huggingface/hub';
 
-const { uploadFiles, deleteFiles, listFiles } = vi.hoisted(() => ({
-  uploadFiles: vi.fn(),
-  deleteFiles: vi.fn(),
+const { commitIter, listFiles } = vi.hoisted(() => ({
+  commitIter: vi.fn(),
   listFiles: vi.fn(),
 }));
 
 vi.mock('@huggingface/hub', () => ({
-  uploadFiles,
-  deleteFiles,
+  commitIter,
   listFiles,
 }));
 
@@ -42,13 +41,26 @@ function installStorage(): void {
   });
 }
 
+function committedOperations(): CommitOperation[] {
+  expect(commitIter).toHaveBeenCalledTimes(1);
+  return commitIter.mock.calls[0][0].operations as CommitOperation[];
+}
+
+async function manifestFrom(operations: CommitOperation[]): Promise<CloudReciterProject[] | null> {
+  const op = operations.find(item => item.operation === 'addOrUpdate' && item.path === 'projects.json');
+  if (!op || op.operation !== 'addOrUpdate') return null;
+  const content = await (op.content as Blob).text();
+  return JSON.parse(content) as CloudReciterProject[];
+}
+
 beforeEach(() => {
   installStorage();
   setHfToken('hf_test_token');
   state.files = [];
   state.manifest = [];
-  uploadFiles.mockReset();
-  deleteFiles.mockReset();
+  commitIter.mockReset().mockImplementation(async function* () {
+    return { commit: { oid: 'mock_oid', url: '' }, hookOutput: '' };
+  });
   listFiles.mockReset().mockImplementation(() => (async function* () {
     for (const file of state.files) yield file;
   })());
@@ -76,17 +88,12 @@ describe('deleteHfProject', () => {
     const result = await deleteHfProject(project('drop', 'drop', 'Drop'), 'owner/dataset');
 
     expect(result).toEqual({ success: true, deletedFiles: 2 });
-    expect(deleteFiles).toHaveBeenCalledTimes(1);
-    expect(deleteFiles.mock.calls[0][0].paths).toEqual([
+    const operations = committedOperations();
+    expect(operations.filter(op => op.operation === 'delete').map(op => op.path)).toEqual([
       'drop/json/002.json',
       'drop/audio/002.mp3',
     ]);
-
-    expect(uploadFiles).toHaveBeenCalledTimes(1);
-    const uploaded = uploadFiles.mock.calls[0][0];
-    expect(uploaded.files[0].path).toBe('projects.json');
-    const manifest = JSON.parse(await uploaded.files[0].content.text());
-    expect(manifest.map((entry: CloudReciterProject) => entry.id)).toEqual(['keep']);
+    expect((await manifestFrom(operations))?.map(entry => entry.id)).toEqual(['keep']);
   });
 
   it('removes projects.json when the deleted project was the last one', async () => {
@@ -100,12 +107,13 @@ describe('deleteHfProject', () => {
     const result = await deleteHfProject(project('only', 'only'), 'owner/dataset');
 
     expect(result.success).toBe(true);
-    expect(uploadFiles).not.toHaveBeenCalled();
-    expect(deleteFiles.mock.calls[0][0].paths).toEqual([
+    const operations = committedOperations();
+    expect(operations.filter(op => op.operation === 'delete').map(op => op.path)).toEqual([
       'only/json/001.json',
       'only/audio/001.wav',
       'projects.json',
     ]);
+    expect(await manifestFrom(operations)).toBeNull();
   });
 
   it('leaves a malformed manifest untouched but still deletes the folder', async () => {
@@ -118,8 +126,9 @@ describe('deleteHfProject', () => {
     const result = await deleteHfProject(project('drop', 'drop'), 'owner/dataset');
 
     expect(result).toEqual({ success: true, deletedFiles: 1 });
-    expect(uploadFiles).not.toHaveBeenCalled();
-    expect(deleteFiles.mock.calls[0][0].paths).toEqual(['drop/json/002.json']);
+    const operations = committedOperations();
+    expect(operations.filter(op => op.operation === 'delete').map(op => op.path)).toEqual(['drop/json/002.json']);
+    expect(await manifestFrom(operations)).toBeNull();
   });
 
   it('refuses to delete without a write token', async () => {
@@ -128,6 +137,6 @@ describe('deleteHfProject', () => {
     expect(result.success).toBe(false);
     expect(result.error).toMatch(/token/i);
     expect(listFiles).not.toHaveBeenCalled();
-    expect(deleteFiles).not.toHaveBeenCalled();
+    expect(commitIter).not.toHaveBeenCalled();
   });
 });

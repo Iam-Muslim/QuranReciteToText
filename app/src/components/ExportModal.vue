@@ -116,17 +116,43 @@
 
         <label v-if="audioAvailable" class="audio-row">
           <input type="checkbox" v-model="includeAudio" :disabled="isUploading" />
-          <span>Upload audio files too (audio/001.mp3 …)</span>
+          <span>
+            Upload audio files too (audio/001.mp3 …)
+            <small v-if="isCloudOrigin">— already-hosted files are detected and skipped automatically.</small>
+          </span>
         </label>
 
         <div v-if="collision" class="notice notice-warn">
           <AlertTriangle :size="15" />
           <div>
-            <strong>Folder already exists.</strong>
-            <p>{{ collisionFolder }} is already in this dataset.</p>
+            <strong>Folder already belongs to another project.</strong>
+            <p>{{ collisionFolder }} is already used in this dataset.</p>
             <div class="notice-actions">
-              <button class="btn btn-warning" :disabled="isUploading" @click="upload(true, collisionFolder)">Overwrite</button>
-              <button class="btn btn-secondary" :disabled="isUploading" @click="upload(false, collisionSuggested)">New version</button>
+              <button
+                class="btn btn-warning"
+                :disabled="isUploading || !collisionSameId"
+                title="Only available when the folder belongs to this project"
+                @click="upload(true, collisionFolder)"
+              >
+                Replace my folder
+              </button>
+              <button class="btn btn-secondary" :disabled="isUploading" @click="upload(false, collisionSuggested)">
+                New version ({{ collisionSuggested }})
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div v-if="conflict" class="notice notice-warn">
+          <AlertTriangle :size="15" />
+          <div>
+            <strong>Remote changed since your last sync.</strong>
+            <p>{{ error }}</p>
+            <div class="notice-actions">
+              <button class="btn btn-warning" :disabled="isUploading" @click="upload(false, proposedFolder, true)">
+                Sync anyway (overwrite remote)
+              </button>
+              <button class="btn btn-secondary" :disabled="isUploading" @click="openDatasetConfig">Review dataset</button>
             </div>
           </div>
         </div>
@@ -136,6 +162,9 @@
           <div>
             <strong>Published.</strong>
             <p>{{ uploadedFiles.length }} files committed to <code>{{ uploadedFolder }}</code>.</p>
+            <p v-if="syncSummary" class="sync-summary">
+              {{ syncSummary.updated }} updated · {{ syncSummary.removed }} removed · {{ syncSummary.unchanged }} unchanged
+            </p>
           </div>
         </div>
 
@@ -145,7 +174,8 @@
         </div>
 
         <footer class="modal-footer">
-          <button class="btn btn-secondary" :disabled="isUploading" @click="close">Close</button>
+          <button v-if="isUploading" class="btn btn-secondary" @click="cancelUpload">Cancel</button>
+          <button v-else class="btn btn-secondary" @click="close">Close</button>
           <button class="btn btn-primary" :disabled="isUploading || !hasToken || surahCount === 0" @click="startUpload">
             <Loader2 v-if="isUploading" :size="14" class="spin" /><UploadCloud v-else :size="14" />
             <span>{{ isUploading ? (uploadTotalBytes > 0 ? `Uploading ${uploadPercent}%` : 'Publishing…') : 'Publish to Hugging Face' }}</span>
@@ -210,6 +240,10 @@ const error = ref('');
 const collision = ref(false);
 const collisionFolder = ref('');
 const collisionSuggested = ref('');
+const collisionSameId = ref(false);
+const conflict = ref(false);
+const syncSummary = ref<{ updated: number; removed: number; unchanged: number } | null>(null);
+let uploadAbort: AbortController | null = null;
 
 const includeAudio = ref(false);
 const audioAvailable = ref(false);
@@ -275,7 +309,9 @@ async function open() {
   try {
     const status = await inspectProjectAudioReachability(project.value);
     audioAvailable.value = status.reachableCount > 0;
-    includeAudio.value = !isCloudOrigin.value && audioAvailable.value;
+    // Audio is on by default whenever there is something publishable. Files
+    // already hosted in this project's folder are skipped by the sync service.
+    includeAudio.value = audioAvailable.value;
   } catch (err) {
     console.warn('Audio reachability check failed:', err);
     audioAvailable.value = false;
@@ -323,11 +359,16 @@ async function handleDownload() {
 }
 
 function resetUpload() {
+  uploadAbort?.abort();
+  uploadAbort = null;
   success.value = false;
   error.value = '';
   collision.value = false;
   collisionFolder.value = '';
   collisionSuggested.value = '';
+  collisionSameId.value = false;
+  conflict.value = false;
+  syncSummary.value = null;
   progress.value = '';
   uploadPercent.value = 0;
   uploadLabel.value = '';
@@ -379,6 +420,10 @@ function openDatasetConfig() {
   window.dispatchEvent(new CustomEvent('open-dataset-config'));
 }
 
+function projectIdentity(): string {
+  return project.value.settings?.cloud_project_id || project.value.id || '';
+}
+
 async function startUpload() {
   resetUpload();
   if (!hasToken.value) {
@@ -386,33 +431,43 @@ async function startUpload() {
     return;
   }
 
-  if (!isCloudOrigin.value) {
-    isUploading.value = true;
-    progress.value = 'Checking destination…';
-    try {
-      const result = await checkCloudProjectCollision(proposedFolder.value, currentHfRepo.value);
-      if (result.collision) {
-        collision.value = true;
-        collisionFolder.value = proposedFolder.value;
-        collisionSuggested.value = result.suggestedFolder;
-        return;
-      }
-    } catch (err) {
-      console.warn('Collision check failed; continuing:', err);
-    } finally {
-      isUploading.value = false;
-      progress.value = '';
+  isUploading.value = true;
+  progress.value = 'Checking destination…';
+  try {
+    const result = await checkCloudProjectCollision(
+      proposedFolder.value,
+      currentHfRepo.value,
+      projectIdentity(),
+    );
+    // A legacy cloud project may have no stable id yet; its own folder is still
+    // a sync target, not a foreign project to be overwritten.
+    const linkedFolder = isCloudOrigin.value
+      && result.existing?.folder === project.value.settings?.cloud_folder;
+    if (result.collision && !linkedFolder) {
+      collision.value = true;
+      collisionFolder.value = proposedFolder.value;
+      collisionSuggested.value = result.suggestedFolder;
+      collisionSameId.value = result.sameProject;
+      return;
     }
+  } catch (err) {
+    console.warn('Collision check failed; continuing:', err);
+  } finally {
+    isUploading.value = false;
+    progress.value = '';
   }
 
-  await upload(isCloudOrigin.value, proposedFolder.value);
+  await upload(false, proposedFolder.value);
 }
 
-async function upload(overwrite: boolean, folder: string) {
+async function upload(overwrite: boolean, folder: string, force = false) {
   collision.value = false;
-  isUploading.value = true;
+  conflict.value = false;
   error.value = '';
+  syncSummary.value = null;
+  isUploading.value = true;
   progress.value = 'Preparing files…';
+  uploadAbort = new AbortController();
 
   try {
     const result = await uploadProjectToHfDataset(project.value, {
@@ -421,6 +476,10 @@ async function upload(overwrite: boolean, folder: string) {
       repo: currentHfRepo.value,
       token: currentHfToken.value,
       uploadAudio: includeAudio.value,
+      projectId: projectIdentity(),
+      expectedParentCommit: project.value.settings?.cloud_commit_oid,
+      force,
+      abortSignal: uploadAbort.signal,
       onProgress: status => { progress.value = status; },
       onUploadProgress: p => {
         uploadPercent.value = p.percent;
@@ -434,10 +493,19 @@ async function upload(overwrite: boolean, folder: string) {
       success.value = true;
       uploadedFiles.value = result.uploadedFiles ?? [];
       uploadedFolder.value = result.folder;
+      syncSummary.value = {
+        updated: (result.uploadedFiles ?? []).length,
+        removed: (result.deletedFiles ?? []).length,
+        unchanged: (result.skippedFiles ?? []).length,
+      };
     } else if (result.collision) {
       collision.value = true;
       collisionFolder.value = result.folder;
       collisionSuggested.value = result.suggestedFolder ?? '';
+      collisionSameId.value = result.existingProject?.project_id === projectIdentity();
+    } else if (result.conflict) {
+      conflict.value = true;
+      error.value = result.error || 'The remote dataset changed since your last sync.';
     } else {
       error.value = result.error || 'Upload failed.';
     }
@@ -446,7 +514,12 @@ async function upload(overwrite: boolean, folder: string) {
   } finally {
     isUploading.value = false;
     progress.value = '';
+    uploadAbort = null;
   }
+}
+
+function cancelUpload() {
+  uploadAbort?.abort();
 }
 
 defineExpose({ open, close });
@@ -638,6 +711,8 @@ onUnmounted(() => window.removeEventListener('keydown', handleKeydown));
 .token-btn { border-color: rgba(225, 29, 72, 0.25); background: rgba(225, 29, 72, 0.12); color: #f43f5e; cursor: pointer; }
 
 .audio-row { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--text-secondary); }
+.audio-row small { color: var(--text-muted); }
+.sync-summary { margin: 2px 0 0; font-size: 11px; color: var(--text-muted); }
 
 .notice {
   display: flex;

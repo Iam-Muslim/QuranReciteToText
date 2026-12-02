@@ -188,6 +188,7 @@ export function manifestEntry(project: AlignerProject, folder: string, audioForm
   const number = project.surahs.map(surah => surah.surah_number).sort((a, b) => a - b);
   return {
     id: folder.replace(/^reciters\//, ''),
+    ...(project.id ? { project_id: project.id } : {}),
     project_name: project.project_name,
     reciter,
     reciter_english: project.settings?.reciter_name,

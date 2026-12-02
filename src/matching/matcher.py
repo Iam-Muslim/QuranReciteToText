@@ -1523,6 +1523,13 @@ def _refine_wasl_geminate_boundaries(
             c0_e = float(cphs[0].get("end", cw.end))
             c0_ph = str(cphs[0].get("phoneme", ""))
             r_db, p01 = _ensure_rms()
+            pk_prev = float(pphs[-1].get("peak_timestamp", pw.start)) if pphs else pw.start
+            if (
+                c0_ph[:1] in ("و", "ي", "م", "ن")
+                and (cw.start - pk_prev) >= 0.30
+                and _has_pause_dip_between(r_db, p01, pk_prev, cw.start, left_window_only=False)
+            ):
+                continue
             if _has_pause_dip_between(r_db, p01, c0_s, min(c0_e, c0_s + 0.16), left_window_only=False):
                 continue
             idg_hor = 0.20 if (c0_ph[:1] in ("و", "ي", "ع") and (c0_e - c0_s) >= 0.20) else 0.16

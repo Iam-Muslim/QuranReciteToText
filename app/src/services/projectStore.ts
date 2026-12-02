@@ -13,6 +13,16 @@ import type {
   SurahStatus
 } from '../types/aligner';
 
+/** Stable, opaque project identity used by Hugging Face sync and manifest entries. */
+function generateProjectId(): string {
+  try {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') return crypto.randomUUID();
+  } catch (error) {
+    console.warn('Could not use crypto.randomUUID:', error);
+  }
+  return `p_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
 const EMPTY_PROJECT: AlignerProject = {
   project_name: 'مشروع جديد',
   app_version: '2.0.0',
@@ -121,6 +131,24 @@ class ProjectStore {
     this.isSaving = this.autosave.isSaving;
     this.lastSavedAt = this.autosave.lastSavedAt;
     this.saveStatus = this.autosave.saveStatus;
+  }
+
+  /** Backfills an id on legacy projects; the id never changes afterwards. */
+  private ensureProjectId(): string {
+    const current = this.project.id;
+    if (typeof current === 'string' && current.length > 0) {
+      if (this.project.settings && !this.project.settings.cloud_project_id) {
+        this.project.settings.cloud_project_id = current;
+      }
+      return current;
+    }
+    const id = generateProjectId();
+    this.project.id = id;
+    if (!this.project.settings) {
+      this.project.settings = { snapping_tolerance_ms: 25, auto_save_interval_s: 30 };
+    }
+    this.project.settings.cloud_project_id = id;
+    return id;
   }
 
   public scheduleAutosave(): void {
@@ -1530,6 +1558,7 @@ class ProjectStore {
     this.project.project_name = name.trim() || 'Imported timings';
     // Persisting/uploading requires a riwayah; Hafs is the engine default.
     this.project.settings.riwayah = (riwayah || 'Hafs').trim();
+    this.ensureProjectId();
     const result = this.loadAlignedSurah(document, undefined, undefined, undefined, true);
     return result ?? null;
   }
@@ -1586,7 +1615,9 @@ class ProjectStore {
       throw new Error('A riwayah is required to create a project.');
     }
     try {
+      const id = generateProjectId();
       const projectData: Partial<AlignerProject> = {
+        id,
         project_name: name,
         reciter: reciter ?? '',
         app_version: '2.0.0',
@@ -1596,6 +1627,7 @@ class ProjectStore {
           snapping_tolerance_ms: 25,
           auto_save_interval_s: 30,
           riwayah: trimmedRiwayah,
+          cloud_project_id: id,
         },
         surahs: [],
       };
@@ -1750,6 +1782,7 @@ class ProjectStore {
       delete (this.project as any)[key];
     }
     Object.assign(this.project, JSON.parse(JSON.stringify(EMPTY_PROJECT)), JSON.parse(JSON.stringify(newProject)));
+    this.ensureProjectId();
     this.clearHistory();
 
     // Hydrate embedded (portable) audio: data URLs are valid everywhere,
