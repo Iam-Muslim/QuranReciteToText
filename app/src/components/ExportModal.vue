@@ -149,19 +149,42 @@
             <strong>Remote changed since your last sync.</strong>
             <p>{{ error }}</p>
             <div class="notice-actions">
-              <button class="btn btn-warning" :disabled="isUploading" @click="upload(false, proposedFolder, true)">
-                Sync anyway (overwrite remote)
+              <button class="btn btn-warning" :disabled="isBusy" @click="startSync()">
+                Pull remote changes
               </button>
-              <button class="btn btn-secondary" :disabled="isUploading" @click="openDatasetConfig">Review dataset</button>
+              <button class="btn btn-secondary" :disabled="isBusy" @click="upload(false, proposedFolder, true)">
+                Overwrite remote
+              </button>
             </div>
           </div>
+        </div>
+
+        <div v-if="syncDecision" class="notice notice-warn">
+          <AlertTriangle :size="15" />
+          <div>
+            <strong>Local edits and newer remote commits.</strong>
+            <p>{{ syncMessage }}</p>
+            <div class="notice-actions">
+              <button class="btn btn-warning" :disabled="isBusy" @click="startSync('discard')">
+                Discard my changes
+              </button>
+              <button class="btn btn-secondary" :disabled="isBusy" @click="startSync('keep-local-copy')">
+                Keep mine as a copy
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div v-if="syncMessage && !syncDecision" class="notice" :class="syncOk ? 'notice-ok' : 'notice-warn'">
+          <Check v-if="syncOk" :size="15" /><AlertTriangle v-else :size="15" />
+          <div><p class="notice-inline">{{ syncMessage }}</p></div>
         </div>
 
         <div v-if="success" class="notice notice-ok">
           <Check :size="15" />
           <div>
-            <strong>Published.</strong>
-            <p>{{ uploadedFiles.length }} files committed to <code>{{ uploadedFolder }}</code>.</p>
+            <strong>{{ uploadedFiles.length === 0 ? 'Already up to date.' : 'Published.' }}</strong>
+            <p v-if="uploadedFiles.length">{{ uploadedFiles.length }} files committed to <code>{{ uploadedFolder }}</code>.</p>
             <p v-if="syncSummary" class="sync-summary">
               {{ syncSummary.updated }} updated · {{ syncSummary.removed }} removed · {{ syncSummary.unchanged }} unchanged
             </p>
@@ -174,10 +197,20 @@
         </div>
 
         <footer class="modal-footer">
-          <button v-if="isUploading" class="btn btn-secondary" @click="cancelUpload">Cancel</button>
+          <button v-if="isBusy" class="btn btn-secondary" @click="cancelUpload">Cancel</button>
           <button v-else class="btn btn-secondary" @click="close">Close</button>
-          <button class="btn btn-primary" :disabled="isUploading || !hasToken || surahCount === 0" @click="startUpload">
-            <Loader2 v-if="isUploading" :size="14" class="spin" /><UploadCloud v-else :size="14" />
+          <button
+            v-if="isCloudOrigin"
+            class="btn btn-secondary"
+            :disabled="isBusy"
+            title="Download only the timing files that changed on the dataset"
+            @click="startSync()"
+          >
+            <RefreshCw :size="14" :class="{ spin: isSyncing }" />
+            <span>{{ isSyncing ? 'Syncing…' : 'Sync from dataset' }}</span>
+          </button>
+          <button class="btn btn-primary" :disabled="isBusy || !hasToken || surahCount === 0" @click="startUpload">
+            <Loader2 v-if="isBusy" :size="14" class="spin" /><UploadCloud v-else :size="14" />
             <span>{{ isUploading ? (uploadTotalBytes > 0 ? `Uploading ${uploadPercent}%` : 'Publishing…') : 'Publish to Hugging Face' }}</span>
           </button>
         </footer>
@@ -202,13 +235,14 @@ import {
   getHfRepo,
   getHfToken,
   uploadProjectToHfDataset,
-  checkCloudProjectCollision,
+  syncProjectFromHf,
   inspectProjectAudioReachability,
   verifyHfConnection,
+  type CloudSyncStrategy,
 } from '../services/cloudDataset';
 import {
   Download, UploadCloud, X, Copy, Check, FileText, Layers, Loader2,
-  ExternalLink, ShieldCheck, ShieldAlert, AlertTriangle, CloudCheck,
+  ExternalLink, ShieldCheck, ShieldAlert, AlertTriangle, CloudCheck, RefreshCw,
 } from 'lucide-vue-next';
 
 const visible = ref(false);
@@ -243,6 +277,10 @@ const collisionSuggested = ref('');
 const collisionSameId = ref(false);
 const conflict = ref(false);
 const syncSummary = ref<{ updated: number; removed: number; unchanged: number } | null>(null);
+const isSyncing = ref(false);
+const syncDecision = ref(false);
+const syncMessage = ref('');
+const syncOk = ref(false);
 let uploadAbort: AbortController | null = null;
 
 const includeAudio = ref(false);
@@ -255,6 +293,7 @@ const surahCount = computed(() => project.value.surahs?.length || 0);
 const ayahCount = computed(() =>
   (project.value.surahs || []).reduce((total, surah) => total + (surah.ayahs?.length || 0), 0));
 const isCloudOrigin = computed(() => Boolean(project.value.settings?.cloud_origin && project.value.settings?.cloud_folder));
+const isBusy = computed(() => isUploading.value || isSyncing.value);
 
 const proposedFolder = computed(() => {
   if (project.value.settings?.cloud_folder) return project.value.settings.cloud_folder;
@@ -369,6 +408,9 @@ function resetUpload() {
   collisionSameId.value = false;
   conflict.value = false;
   syncSummary.value = null;
+  syncDecision.value = false;
+  syncMessage.value = '';
+  syncOk.value = false;
   progress.value = '';
   uploadPercent.value = 0;
   uploadLabel.value = '';
@@ -430,33 +472,8 @@ async function startUpload() {
     error.value = 'Set a Hugging Face write token first.';
     return;
   }
-
-  isUploading.value = true;
-  progress.value = 'Checking destination…';
-  try {
-    const result = await checkCloudProjectCollision(
-      proposedFolder.value,
-      currentHfRepo.value,
-      projectIdentity(),
-    );
-    // A legacy cloud project may have no stable id yet; its own folder is still
-    // a sync target, not a foreign project to be overwritten.
-    const linkedFolder = isCloudOrigin.value
-      && result.existing?.folder === project.value.settings?.cloud_folder;
-    if (result.collision && !linkedFolder) {
-      collision.value = true;
-      collisionFolder.value = proposedFolder.value;
-      collisionSuggested.value = result.suggestedFolder;
-      collisionSameId.value = result.sameProject;
-      return;
-    }
-  } catch (err) {
-    console.warn('Collision check failed; continuing:', err);
-  } finally {
-    isUploading.value = false;
-    progress.value = '';
-  }
-
+  // The upload service reads the manifest and returns a collision itself, so
+  // there is no separate round-trip just to check the folder.
   await upload(false, proposedFolder.value);
 }
 
@@ -465,6 +482,8 @@ async function upload(overwrite: boolean, folder: string, force = false) {
   conflict.value = false;
   error.value = '';
   syncSummary.value = null;
+  syncMessage.value = '';
+  syncOk.value = false;
   isUploading.value = true;
   progress.value = 'Preparing files…';
   uploadAbort = new AbortController();
@@ -493,11 +512,17 @@ async function upload(overwrite: boolean, folder: string, force = false) {
       success.value = true;
       uploadedFiles.value = result.uploadedFiles ?? [];
       uploadedFolder.value = result.folder;
-      syncSummary.value = {
-        updated: (result.uploadedFiles ?? []).length,
-        removed: (result.deletedFiles ?? []).length,
-        unchanged: (result.skippedFiles ?? []).length,
-      };
+      syncSummary.value = result.upToDate
+        ? null
+        : {
+          updated: (result.uploadedFiles ?? []).length,
+          removed: (result.deletedFiles ?? []).length,
+          unchanged: (result.skippedFiles ?? []).length,
+        };
+      if (result.upToDate) {
+        syncOk.value = true;
+        syncMessage.value = 'Already up to date — nothing to upload.';
+      }
     } else if (result.collision) {
       collision.value = true;
       collisionFolder.value = result.folder;
@@ -520,6 +545,77 @@ async function upload(overwrite: boolean, folder: string, force = false) {
 
 function cancelUpload() {
   uploadAbort?.abort();
+}
+
+/**
+ * Pull-only sync. One click checks the remote commit; if the remote is ahead it
+ * downloads only the timing files whose content actually changed. Local edits
+ * trigger a single, simple choice instead of a merge UI.
+ */
+async function startSync(strategy?: CloudSyncStrategy) {
+  if (!isCloudOrigin.value) {
+    error.value = 'Publish this project first to link it to a dataset.';
+    return;
+  }
+  uploadAbort?.abort();
+  uploadAbort = new AbortController();
+  syncDecision.value = false;
+  syncMessage.value = '';
+  syncOk.value = false;
+  error.value = '';
+  isSyncing.value = true;
+  progress.value = 'Checking for updates…';
+
+  try {
+    const result = await syncProjectFromHf(project.value, {
+      repo: project.value.settings?.cloud_repo || currentHfRepo.value,
+      token: currentHfToken.value,
+      strategy,
+      abortSignal: uploadAbort.signal,
+      onProgress: status => { progress.value = status; },
+      onDownloadProgress: (loaded, total) => {
+        progress.value = total > 0 ? `Downloading timings ${loaded}/${total}…` : 'Checking for updates…';
+      },
+    });
+
+    if (result.needsDecision) {
+      syncDecision.value = true;
+      syncMessage.value = 'The dataset has newer commits and this project also has local edits.';
+      return;
+    }
+    if (!result.success) {
+      error.value = result.error || 'Sync failed.';
+      return;
+    }
+
+    syncOk.value = true;
+    if (result.upToDate) {
+      syncMessage.value = 'Already up to date — no files downloaded.';
+      return;
+    }
+
+    const parts = [
+      `${result.updated ?? 0} updated`,
+      `${result.added ?? 0} added`,
+      `${result.removed ?? 0} removed`,
+    ];
+    if (result.copyFile) parts.push(`your edits kept in ${result.copyFile}`);
+    syncMessage.value = `Synced: ${parts.join(' · ')}. ${result.downloaded ?? 0} timing files downloaded.`;
+
+    try {
+      const status = await inspectProjectAudioReachability(project.value);
+      audioAvailable.value = status.reachableCount > 0;
+      includeAudio.value = audioAvailable.value;
+    } catch (err) {
+      console.warn('Audio reachability check failed:', err);
+    }
+  } catch (err) {
+    error.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    isSyncing.value = false;
+    progress.value = '';
+    uploadAbort = null;
+  }
 }
 
 defineExpose({ open, close });

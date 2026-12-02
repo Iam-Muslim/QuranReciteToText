@@ -124,6 +124,18 @@ export interface ProjectSettings {
   cloud_last_sync?: string;
   /** SHA-256 of audio already published, keyed by surah number. */
   cloud_audio_hashes?: Record<string, string>;
+  /**
+   * Canonical local hash of every published timing file at the last sync,
+   * keyed by repo-relative path (`json/001.json`). Used to detect local edits
+   * without any network request.
+   */
+  cloud_synced_files?: Record<string, string>;
+  /**
+   * Remote object id of every published timing file at the last sync. Lets a
+   * pull skip files the remote has not touched, even when the remote bytes were
+   * formatted by another tool.
+   */
+  cloud_remote_oids?: Record<string, string>;
 }
 
 export interface AlignerProject {
