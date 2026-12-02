@@ -12,7 +12,8 @@
     <div class="hub-hero-banner">
       <div v-if="loadError" class="error-banner anim-rise">
         <span>{{ loadError }}</span>
-        <button class="error-dismiss" @click="loadError = ''">✕</button>
+        <button v-if="failedCloudProject" class="error-retry" @click="retryCloudImport">Retry</button>
+        <button class="error-dismiss" @click="loadError = ''; failedCloudProject = null">✕</button>
       </div>
 
       <div class="hero-inner">
@@ -200,10 +201,21 @@
                 <span class="status-chip-label">{{ item.status === 'verified' ? 'Verified' : 'Review' }}</span>
               </span>
 
-              <span class="cloud-folder-pill" :title="`Dataset folder: ${item.folder || item.id}`">
-                <Folder :size="10" />
-                <span>{{ item.folder || item.id }}</span>
-              </span>
+              <div class="cloud-card-tail">
+                <span class="cloud-folder-pill" :title="`Dataset folder: ${item.folder || item.id}`">
+                  <Folder :size="10" />
+                  <span>{{ item.folder || item.id || 'dataset root' }}</span>
+                </span>
+                <div v-if="hfTokenPresent" class="card-actions-dock cloud-actions" @click.stop>
+                  <button
+                    class="btn-card-action btn-delete"
+                    @click="requestCloudDelete(item)"
+                    :title="`Delete ${item.project_name} from Hugging Face`"
+                  >
+                    <Trash2 :size="12" />
+                  </button>
+                </div>
+              </div>
             </div>
 
             <!-- Card Body: Clear, Prominent Project Name -->
@@ -227,11 +239,22 @@
               <span class="open-hint">
                 <RefreshCw v-if="openingProjectId === item.id" :size="11" class="spin" />
                 <span v-if="openingProjectId === item.id">{{ openingProjectProgress || 'Opening…' }}</span>
+                <button
+                  v-if="openingProjectId === item.id"
+                  class="import-cancel"
+                  @click.stop="cancelCloudImport"
+                >Cancel</button>
                 <template v-else>
                   <span>Open &amp; Edit</span>
                   <ArrowRight :size="11" />
                 </template>
               </span>
+            </div>
+            <div v-if="openingProjectId === item.id && importTotal > 0" class="import-progress-track">
+              <div
+                class="import-progress-fill"
+                :style="{ width: `${Math.min(100, Math.round((importLoaded / importTotal) * 100))}%` }"
+              ></div>
             </div>
           </div>
         </div>
@@ -459,6 +482,41 @@
       </div>
     </div>
 
+    <!-- Hugging Face Remote Delete Confirmation -->
+    <div v-if="cloudProjectToDelete" class="modal-backdrop" @click.self="cancelCloudDelete">
+      <div class="modal-card modal-confirm glass-float anim-scale" @click.stop>
+        <div class="confirm-content">
+          <div class="confirm-icon-orb">
+            <Trash2 :size="22" />
+          </div>
+          <div class="confirm-text">
+            <h3 class="confirm-title">Delete from Hugging Face?</h3>
+            <p class="confirm-desc">
+              Permanently delete <strong class="confirm-name">"{{ cloudProjectToDelete.project_name }}"</strong>
+              and its folder <code>{{ cloudProjectToDelete.folder || cloudProjectToDelete.id || 'dataset root' }}</code>?
+            </p>
+            <p class="confirm-sub">Timings, audio files, and the manifest entry are removed from the dataset.</p>
+            <p v-if="cloudDeleteError" class="confirm-error">{{ cloudDeleteError }}</p>
+          </div>
+        </div>
+
+        <div class="confirm-actions-row">
+          <button type="button" class="btn-secondary" @click="cancelCloudDelete" :disabled="isDeletingCloud">
+            Cancel
+          </button>
+          <button
+            type="button"
+            class="btn-confirm-delete"
+            @click="confirmCloudDelete"
+            :disabled="isDeletingCloud"
+          >
+            <span v-if="isDeletingCloud">Deleting…</span>
+            <span v-else>Delete from Hugging Face</span>
+          </button>
+        </div>
+      </div>
+    </div>
+
     <!-- Hugging Face Dataset Configuration Modal -->
     <div v-if="showHfSettingsModal" class="modal-backdrop" @click.self="showHfSettingsModal = false">
       <div class="modal-card glass-float anim-scale" @click.stop style="max-width: 460px;">
@@ -537,7 +595,20 @@
             <span>{{ hfConfigError }}</span>
           </div>
 
+          <div
+            v-if="hfTestMessage"
+            class="config-error-alert anim-rise"
+            :style="hfTestOk ? 'color:#10b981;border-color:rgba(16,185,129,.35);background:rgba(16,185,129,.12)' : ''"
+          >
+            <AlertTriangle v-if="!hfTestOk" :size="13" />
+            <Check v-else :size="13" />
+            <span>{{ hfTestMessage }}</span>
+          </div>
+
           <div class="modal-card-footer">
+            <button type="button" class="btn-secondary" :disabled="hfTesting" @click="testHfConnection">
+              <span>{{ hfTesting ? 'Testing…' : 'Test Connection' }}</span>
+            </button>
             <button type="button" class="btn-secondary" @click="showHfSettingsModal = false">Cancel</button>
             <button type="submit" class="btn-primary">
               <span>Save &amp; Connect</span>
@@ -683,11 +754,13 @@ import {
 import { 
   fetchCloudProjects as apiFetchCloudProjects, 
   openAndImportHfProject,
+  deleteHfProject,
   getHfRepo, 
   setHfRepo, 
   getHfToken, 
   setHfToken, 
-  normalizeHfRepoInput
+  normalizeHfRepoInput,
+  verifyHfConnection
 } from '../services/cloudDataset';
 import { getProjectFileName, normalizeProjectSummary } from '../services/projectSummary';
 
@@ -702,12 +775,23 @@ const cloudProjects = ref<CloudReciterProject[]>([]);
 const isFetchingCloud = ref(false);
 const openingProjectId = ref<string | null>(null);
 const openingProjectProgress = ref('');
+const importLoaded = ref(0);
+const importTotal = ref(0);
+const activeCloudImport = ref<AbortController | null>(null);
+const failedCloudProject = ref<CloudReciterProject | null>(null);
 const showHfSettingsModal = ref(false);
 const showGuideModal = ref(false);
 const currentHfRepo = ref(getHfRepo());
 const hfRepoInput = ref(getHfRepo());
 const hfTokenInput = ref(getHfToken());
 const hfConfigError = ref('');
+const hfTokenPresent = ref(getHfToken().trim().length > 0);
+const hfTesting = ref(false);
+const hfTestMessage = ref('');
+const hfTestOk = ref(false);
+const cloudProjectToDelete = ref<CloudReciterProject | null>(null);
+const isDeletingCloud = ref(false);
+const cloudDeleteError = ref('');
 const toastMessage = ref('');
 const copiedManifest = ref(false);
 const copiedSurahJson = ref(false);
@@ -760,8 +844,13 @@ async function confirmAndExecuteDelete() {
   }
 }
 
+function refreshHfTokenState() {
+  hfTokenPresent.value = getHfToken().trim().length > 0;
+}
+
 async function fetchCloudProjects() {
   currentHfRepo.value = getHfRepo();
+  refreshHfTokenState();
   if (!currentHfRepo.value) {
     cloudProjects.value = [];
     isFetchingCloud.value = false;
@@ -779,33 +868,127 @@ async function fetchCloudProjects() {
 }
 
 async function handleOpenHfProject(item: CloudReciterProject) {
+  if (openingProjectId.value) return;
+  const controller = new AbortController();
+  activeCloudImport.value = controller;
+  failedCloudProject.value = null;
   openingProjectId.value = item.id;
   openingProjectProgress.value = '';
+  importLoaded.value = 0;
+  importTotal.value = 0;
   try {
     const ok = await openAndImportHfProject(item, (loaded, total) => {
+      importLoaded.value = loaded;
+      importTotal.value = total;
       openingProjectProgress.value = `Loading ${loaded}/${total}…`;
-    });
+    }, controller.signal);
     if (ok) {
       showToast(`"${item.project_name}" imported from Hugging Face to Local Projects!`);
       await fetchProjects();
     } else {
+      failedCloudProject.value = item;
       loadError.value = `Failed to open "${item.project_name}" from Hugging Face.`;
       setTimeout(() => { loadError.value = ''; }, 3500);
     }
   } catch (err) {
-    loadError.value = `Failed to open "${item.project_name}": ${errorMessage(err)}`;
-    setTimeout(() => { loadError.value = ''; }, 5000);
+    if (err instanceof Error && err.name === 'AbortError') {
+      showToast('Import cancelled.');
+    } else {
+      failedCloudProject.value = item;
+      loadError.value = `Failed to open "${item.project_name}": ${errorMessage(err)}`;
+      setTimeout(() => { loadError.value = ''; }, 5000);
+    }
   } finally {
+    if (activeCloudImport.value === controller) activeCloudImport.value = null;
     openingProjectId.value = null;
     openingProjectProgress.value = '';
+    importLoaded.value = 0;
+    importTotal.value = 0;
+  }
+}
+
+function cancelCloudImport() {
+  if (!activeCloudImport.value) return;
+  openingProjectProgress.value = 'Cancelling…';
+  activeCloudImport.value.abort();
+}
+
+function retryCloudImport() {
+  const target = failedCloudProject.value;
+  if (!target) return;
+  failedCloudProject.value = null;
+  loadError.value = '';
+  void handleOpenHfProject(target);
+}
+
+function requestCloudDelete(item: CloudReciterProject) {
+  if (!hfTokenPresent.value) return;
+  cloudDeleteError.value = '';
+  cloudProjectToDelete.value = item;
+}
+
+function cancelCloudDelete() {
+  if (isDeletingCloud.value) return;
+  cloudProjectToDelete.value = null;
+  cloudDeleteError.value = '';
+}
+
+async function confirmCloudDelete() {
+  const target = cloudProjectToDelete.value;
+  if (!target || isDeletingCloud.value) return;
+  isDeletingCloud.value = true;
+  cloudDeleteError.value = '';
+  try {
+    const result = await deleteHfProject(target);
+    if (result.success) {
+      const matches = (item: CloudReciterProject) =>
+        item.folder === target.folder && item.id === target.id;
+      cloudProjects.value = cloudProjects.value.filter(item => !matches(item));
+      cloudProjectToDelete.value = null;
+      showToast(`Deleted "${target.project_name}" from Hugging Face.`);
+    } else {
+      cloudDeleteError.value = result.error || 'Could not delete this project.';
+    }
+  } catch (err) {
+    cloudDeleteError.value = errorMessage(err);
+  } finally {
+    isDeletingCloud.value = false;
   }
 }
 
 function openHfSettingsModal() {
   hfConfigError.value = '';
+  hfTestMessage.value = '';
   hfRepoInput.value = getHfRepo();
   hfTokenInput.value = getHfToken();
+  refreshHfTokenState();
   showHfSettingsModal.value = true;
+}
+
+async function testHfConnection() {
+  if (hfTesting.value) return;
+  hfConfigError.value = '';
+  hfTestMessage.value = '';
+  const raw = hfRepoInput.value.trim();
+  if (!raw) {
+    hfConfigError.value = 'Please provide a Hugging Face repository name.';
+    return;
+  }
+  hfTesting.value = true;
+  try {
+    const status = await verifyHfConnection(raw, hfTokenInput.value.trim());
+    hfTestOk.value = status.ok;
+    hfTestMessage.value = !status.ok
+      ? (status.error ?? 'Connection failed.')
+      : status.repoExists
+        ? `Connected as ${status.user || 'your account'} — dataset found.`
+        : `Connected as ${status.user || 'your account'} — dataset will be created on first publish.`;
+  } catch (err) {
+    hfTestOk.value = false;
+    hfTestMessage.value = errorMessage(err);
+  } finally {
+    hfTesting.value = false;
+  }
 }
 
 function saveHfSettings() {
@@ -952,6 +1135,8 @@ onMounted(() => {
     if (e.key === 'Escape') {
       if (projectToDelete.value) {
         projectToDelete.value = null;
+      } else if (cloudProjectToDelete.value) {
+        cancelCloudDelete();
       } else if (showGuideModal.value) {
         showGuideModal.value = false;
       } else if (showNewModal.value) {

@@ -1,6 +1,11 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi, afterEach } from 'vitest';
 import { exportCanonicalJson, exportAllCanonicalJson, cleanPhonemes, cleanWordItem } from '../exporters';
-import { normalizeHfRepoInput, normalizeRawAyahsToStudio } from '../cloudDataset';
+import {
+  normalizeHfRepoInput,
+  normalizeRawAyahsToStudio,
+  buildCloudProjectsFromFilePaths,
+  fetchCloudProjects,
+} from '../cloudDataset';
 import { parseCanonicalSurahs } from '../segmentIngest';
 import type { AlignerProject, SurahItem } from '../../types/aligner';
 
@@ -272,5 +277,71 @@ describe('Canonical JSON Exporter & Cloud Helpers', () => {
     expect(cleanedWord.start).toBe(0.125);
     expect(cleanedWord.end).toBe(0.85);
     expect(cleanedWord.phonemes).toHaveLength(3);
+  });
+});
+
+describe('Hugging Face dataset discovery without projects.json', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('builds projects from nested json/ and root json layouts, pairing audio formats', () => {
+    const projects = buildCloudProjectsFromFilePaths([
+      'reciters/Ahmed/json/001.json',
+      'reciters/Ahmed/json/002.json',
+      'reciters/Ahmed/audio/001.mp3',
+      'reciters/Ahmed/audio/002.mp3',
+      'other/root/036.json',
+      'other/root/audio/036.wav',
+      'projects.json',
+      'README.md',
+    ], 'owner/dataset');
+
+    expect(projects).toHaveLength(2);
+
+    const ahmed = projects.find(project => project.folder === 'reciters/Ahmed');
+    expect(ahmed).toBeTruthy();
+    expect(ahmed?.id).toBe('Ahmed');
+    expect(ahmed?.available_surahs).toEqual([1, 2]);
+    expect(ahmed?.total_surahs).toBe(2);
+    expect(ahmed?.audio_format).toBe('mp3');
+
+    const root = projects.find(project => project.folder === 'other/root');
+    expect(root?.available_surahs).toEqual([36]);
+    expect(root?.audio_format).toBe('wav');
+  });
+
+  it('ignores folders that have audio but no timing JSON', () => {
+    const projects = buildCloudProjectsFromFilePaths([
+      'audio-only/audio/001.mp3',
+      'audio-only/audio/002.mp3',
+    ], 'owner/dataset');
+    expect(projects).toEqual([]);
+  });
+
+  it('parses a lenient manifest and infers missing display fields', async () => {
+    const manifest = {
+      projects: [
+        {
+          id: 'reciters/Sheikh_Ahmed',
+          available_surahs: [1, '2', 999, '036'],
+          status: 'VERIFIED',
+          audio_format: 'MP3',
+        },
+      ],
+    };
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify(manifest), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    })));
+
+    const [project] = await fetchCloudProjects('owner/dataset');
+    expect(project.folder).toBe('reciters/Sheikh_Ahmed');
+    expect(project.project_name).toBe('Sheikh Ahmed');
+    expect(project.reciter).toBe('Sheikh Ahmed');
+    expect(project.riwayah).toBe('Hafs');
+    expect(project.status).toBe('verified');
+    expect(project.audio_format).toBe('mp3');
+    expect(project.available_surahs).toEqual([1, 2, 36]);
   });
 });

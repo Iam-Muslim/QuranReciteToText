@@ -36,6 +36,17 @@ describe('ProjectStore and AutosaveService verification', () => {
     expect(snapshot.surahs[1].audio_url).toBe('https://example.com/audio.mp3');
   });
 
+  it('persists verified issue ids in the project snapshot', () => {
+    projectStore.project.surahs = [];
+    projectStore.resolvedIssueIds.value = new Set();
+    projectStore.project.resolved_issue_ids = [];
+
+    projectStore.toggleIssueVerified('missing_word_1:1:1');
+
+    const snapshot = projectStore.buildPersistentSnapshot();
+    expect(snapshot.resolved_issue_ids).toEqual(['missing_word_1:1:1']);
+  });
+
   it('AutosaveService debounces saves cleanly and flushes immediately when requested', async () => {
     let saveCount = 0;
     const saveMock = vi.fn().mockImplementation(async () => {

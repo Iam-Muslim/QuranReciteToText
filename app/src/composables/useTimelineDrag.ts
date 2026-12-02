@@ -22,7 +22,9 @@ export function useTimelineDrag(
   scrollbarThumbWidth: Ref<number>,
   scrollbarTrack: Ref<HTMLElement | null>,
   syncTrackScroll: () => void,
-  adjustZoom: (delta: number, clientX?: number) => void
+  adjustZoom: (delta: number, clientX?: number) => void,
+  /** Called when the user scrolls/zooms by hand, so playback follow can step back. */
+  onManualScroll: () => void = () => {}
 ) {
   const isPanning = ref(false);
   const activeDraggingDividerId = ref<string | null>(null);
@@ -265,6 +267,7 @@ export function useTimelineDrag(
     if (e.button === 1 || (e.button === 0 && e.altKey)) {
       e.preventDefault();
       isPanning.value = true;
+      onManualScroll();
       const startX = e.clientX;
       const ws = getWaveSurfer();
       const initialScroll = ws ? ws.getScroll() : 0;
@@ -301,6 +304,7 @@ export function useTimelineDrag(
     const targetThumbLeft = Math.max(0, Math.min(maxThumbLeft, clickX - thumbW / 2));
     const progress = targetThumbLeft / maxThumbLeft;
     const maxScroll = Math.max(0, totalTimelineWidth.value - viewportClientWidth.value);
+    onManualScroll();
     ws.setScroll(progress * maxScroll);
     syncTrackScroll();
   }
@@ -321,6 +325,7 @@ export function useTimelineDrag(
         const deltaX = currentX - startX;
         const scrollDelta = (deltaX / maxThumbLeft) * maxScroll;
         const targetScroll = Math.max(0, Math.min(maxScroll, startScroll + scrollDelta));
+        onManualScroll();
         ws?.setScroll(targetScroll);
         syncTrackScroll();
       },
@@ -340,6 +345,7 @@ export function useTimelineDrag(
     }
 
     event.preventDefault();
+    onManualScroll();
     const delta = event.deltaX !== 0 ? event.deltaX : event.deltaY;
     const scrollMultiplier = event.shiftKey ? 2.5 : 1.2;
     const currentScroll = ws.getScroll();
@@ -361,6 +367,7 @@ export function useTimelineDrag(
     if (e.touches.length === 2) {
       initialPinchDistance = getDistance(e.touches[0], e.touches[1]);
       initialZoomOnPinch = zoomLevel.value;
+      onManualScroll();
     }
   }
 

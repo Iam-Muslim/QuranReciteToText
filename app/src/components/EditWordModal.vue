@@ -13,7 +13,7 @@
       <div class="word-preview-card" :class="{ 'preview-invalid': !isValid && !isLoading }">
         <div class="preview-arabic-container">
           <Loader2 v-if="isLoading" class="animate-spin loading-icon" :size="32" />
-          <span v-else class="preview-uthmani-text">{{ previewWord || '—' }}</span>
+          <span v-else class="preview-uthmani-text">{{ toDisplayArabic(previewWord) || '—' }}</span>
         </div>
 
 
@@ -30,7 +30,7 @@
 
         <!-- Full Ayah Context Snippet -->
         <div v-if="ayahTextSnippet" class="ayah-context-box">
-          <p class="ayah-snippet-content">{{ ayahTextSnippet }}</p>
+          <p class="ayah-snippet-content">{{ toDisplayArabic(ayahTextSnippet) }}</p>
         </div>
       </div>
 
@@ -104,6 +104,7 @@ import { ref, computed, onMounted, onUnmounted } from 'vue';
 import type { AlignedWord } from '../types/aligner';
 import { projectStore } from '../services/projectStore';
 import { getQuranWordByLocation, Quran } from '../services/Quran';
+import { toDisplayArabic } from '../services/arabicText';
 import { X, Loader2 } from 'lucide-vue-next';
 
 const visible = ref(false);
@@ -276,6 +277,10 @@ onMounted(() => {
 
 onUnmounted(() => {
   window.removeEventListener('keydown', handleKeydown);
+  if (debounceTimer) {
+    clearTimeout(debounceTimer);
+    debounceTimer = null;
+  }
 });
 
 defineExpose({

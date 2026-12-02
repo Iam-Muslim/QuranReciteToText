@@ -9,7 +9,7 @@
     >
       <div class="bottom-sheet-handle-bar" aria-hidden="true"></div>
       <div class="menu-header" v-if="targetWord">
-      <span class="menu-word">{{ targetWord.word }}</span>
+      <span class="menu-word">{{ toDisplayArabic(targetWord.word) }}</span>
       <span class="menu-loc">{{ targetWord.location }} • [{{ targetWord.start.toFixed(2) }}s - {{ targetWord.end.toFixed(2) }}s]</span>
     </div>
 
@@ -43,7 +43,7 @@
 
       <!-- Delete Word -->
       <div v-if="confirmingDelete" class="delete-confirm-box">
-        <span class="confirm-prompt">Delete "{{ targetWord?.word }}"?</span>
+        <span class="confirm-prompt">Delete "{{ toDisplayArabic(targetWord?.word ?? '') }}"?</span>
         <div class="confirm-actions">
           <button class="confirm-btn-danger" @click="confirmDelete">Delete</button>
           <button class="confirm-btn-cancel" @click="confirmingDelete = false">Cancel</button>
@@ -62,6 +62,7 @@
 import { ref, onMounted, onUnmounted } from 'vue';
 import type { AlignedWord } from '../types/aligner';
 import { projectStore } from '../services/projectStore';
+import { toDisplayArabic } from '../services/arabicText';
 import { 
   Scissors, 
   Edit3, 

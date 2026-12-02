@@ -124,6 +124,7 @@ export interface AlignerProject {
   updated_at: string;
   settings: ProjectSettings;
   surahs: SurahItem[];
+  resolved_issue_ids?: string[];
 }
 
 export interface ProjectSummary {
@@ -151,9 +152,9 @@ export interface ProjectSummary {
 export type IssueSeverity = 'critical' | 'warning' | 'info';
 export type IssueType =
   | 'missing_word'
-  | 'timing_drift'
-  | 'coverage_shortfall'
-  | 'reference_mismatch'
+  | 'word_too_long'
+  | 'phoneme_mismatch'
+  | 'phoneme_gap'
   | 'extra_segment';
 
 export interface ConfidenceIssue {
@@ -171,20 +172,26 @@ export interface ConfidenceIssue {
   expected_duration?: number;
   ms_per_phoneme?: number;
   ref?: string;
-  timing_drift?: {
-    duration_ratio: number;
-    last_phoneme_ms: number;
-    last_phoneme_ratio: number;
-  };
-  coverage_shortfall?: {
-    attached_phoneme_count: number;
-    reference_phoneme_count: number;
-    deficit: number;
-  };
-  reference_mismatch?: {
+  phoneme_mismatch?: {
     edit_distance: number;
+    match_ratio: number;
     reference: string;
     attached: string;
+  };
+  phoneme_gap?: {
+    index: number;
+    gap_seconds: number;
+    threshold: number;
+    previous_phoneme: string;
+    next_phoneme: string;
+  };
+  timing?: {
+    duration_seconds: number;
+    expected_duration_seconds: number;
+    duration_ratio: number;
+    ms_per_phoneme: number;
+    phoneme_weight: number;
+    max_ratio?: number;
   };
 }
 

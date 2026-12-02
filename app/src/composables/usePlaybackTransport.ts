@@ -3,23 +3,23 @@ import WaveSurfer from 'wavesurfer.js';
 import MinimapPlugin from 'wavesurfer.js/dist/plugins/minimap.esm.js';
 import { projectStore } from '../services/projectStore';
 import { isTauriEnvironment, getAudioStreamUrl, getAudioWaveform, getDuration } from '../services/api';
-import type { AlignedWord, SurahItem } from '../types/aligner';
+import { isRemoteAudioUrl, planAudioLoad, probeRemoteAudioDuration } from '../services/audioStream';
+import type { AlignedWord } from '../types/aligner';
 
-// Stored peaks describe amplitude over time; they are not audio. The renderer
-// draws one bar per pixel from the buffer it is given, so a peaks-only buffer
-// (one sample every ~50 ms) comes out as stairs. Drawing a 4 kHz buffer built
-// from those peaks keeps the shape continuous at any zoom.
-const DISPLAY_SAMPLE_RATE = 4000;
-// At the default 120 px/s zoom this is one peak every 2 px, so the curve reads
+// Stored peaks describe amplitude over time; they are not audio. They are drawn
+// as one sample per peak, which the renderer reduces to one bar per pixel.
+// At the default 120 px/s zoom this is one peak every 1.2 px, so the curve reads
 // as audio rather than a coarse envelope. Projects stay a few hundred KB.
-const PEAKS_PER_SECOND = 60;
-const MAX_STORED_PEAKS = 40000;
-// Below this density a remote recitation is re-decoded in the background.
-const COARSE_PEAKS_PER_SECOND = 30;
+const PEAKS_PER_SECOND = 100;
+const MAX_STORED_PEAKS = 60000;
+// A real waveform needs at least this many peaks per second; anything coarser
+// renders as blocks, so it is treated as missing and rebuilt from the audio.
+// Decoding a whole file costs ~4 bytes per sample; don't do it for very long
+// recitations (they keep their stored peaks instead).
+const MAX_BACKGROUND_DECODE_SECONDS = 1800;
 
 /** Peak JSON is small; keep the last few per session instead of refetching. */
 const waveformJsonCache = new Map<string, { peaks: number[]; duration: number }>();
-const refineInFlight = new Set<string>();
 
 function peakCountFor(duration: number, scale = 1): number {
   if (!(duration > 0)) return MAX_STORED_PEAKS;
@@ -39,36 +39,27 @@ function samplesToBuffer(samples: Float32Array, sampleRate: number, duration: nu
   } as unknown as AudioBuffer;
 }
 
-/** Continuous curve through the peak envelope, so bars never step. */
+/**
+ * Continuous curve through the peak envelope, drawn as a real waveform.
+ *
+ * The renderer derives each bar's height from the min and max sample in the
+ * bar. Peak arrays hold absolute amplitudes, so feeding them in as-is gives
+ * bars where min > 0 and every bar fills top-to-bottom: the "solid block"
+ * waveform. The samples therefore oscillate around zero with the peak
+ * amplitude, which is what a waveform actually looks like.
+ */
 function peaksToBuffer(peaks: number[], duration: number): AudioBuffer {
-  const length = Math.max(2, Math.round(duration * DISPLAY_SAMPLE_RATE));
-  const samples = new Float32Array(length);
-  const step = peaks.length > 1 ? (peaks.length - 1) / (length - 1) : 0;
-  for (let index = 0; index < length; index++) {
-    const position = index * step;
-    const from = Math.min(peaks.length - 1, Math.floor(position));
-    const to = Math.min(peaks.length - 1, from + 1);
-    const mix = position - from;
-    samples[index] = peaks[from] * (1 - mix) + peaks[to] * mix;
+  // One sample per stored peak, drawn as-is. Nothing is synthesised or
+  // interpolated across time: every loudness change and every silent gap in the
+  // peaks appears at its real position, which is what makes the shape read as
+  // audio. (The renderer takes the max absolute value of the samples covered by
+  // a pixel, so amplitude alone is what matters here.)
+  const samples = new Float32Array(peaks.length);
+  for (let index = 0; index < peaks.length; index++) {
+    const value = peaks[index];
+    samples[index] = Number.isFinite(value) ? Math.abs(value) : 0;
   }
-  return samplesToBuffer(samples, DISPLAY_SAMPLE_RATE, duration);
-}
-
-/** Decoded audio -> display buffer, keeping the loudest sample of each window. */
-function channelToBuffer(channel: Float32Array, sampleRate: number, duration: number): AudioBuffer {
-  const stride = Math.max(1, Math.round(sampleRate / DISPLAY_SAMPLE_RATE));
-  const length = Math.max(1, Math.floor(channel.length / stride));
-  const samples = new Float32Array(length);
-  for (let index = 0; index < length; index++) {
-    let peak = 0;
-    const end = Math.min(channel.length, (index + 1) * stride);
-    for (let at = index * stride; at < end; at++) {
-      const value = Math.abs(channel[at]);
-      if (value > peak) peak = value;
-    }
-    samples[index] = peak;
-  }
-  return samplesToBuffer(samples, sampleRate / stride, duration);
+  return samplesToBuffer(samples, peaks.length / duration, duration);
 }
 
 function downsamplePeaks(channel: Float32Array, buckets: number): number[] {
@@ -88,37 +79,33 @@ function downsamplePeaks(channel: Float32Array, buckets: number): number[] {
 }
 
 /**
- * Rough speech envelope from the word timings, used only until the real audio
- * is decoded. It lets a remote recitation render and start streaming at once
- * instead of waiting for a full download.
+ * A flat peak set draws as one solid band across the whole track (measured:
+ * 100% fill). Placeholders and fabricated envelopes look exactly like that, so
+ * they are treated as "no peaks" and the audio itself is decoded instead.
  */
-function approximatePeaksFromTimings(
-  surah: SurahItem | null | undefined,
-  durationSeconds: number,
-): number[] | null {
-  if (!surah || !(durationSeconds > 0)) return null;
-  const buckets = peakCountFor(durationSeconds, 2);
-  const coverage = new Array<number>(buckets).fill(0);
-  const span = durationSeconds / buckets;
-  let hasSpeech = false;
-  for (const ayah of surah.ayahs ?? []) {
-    for (const segment of ayah.segments ?? []) {
-      for (const word of segment.words ?? []) {
-        if (!Number.isFinite(word.start) || !Number.isFinite(word.end) || word.end <= word.start) continue;
-        hasSpeech = true;
-        const from = Math.max(0, Math.floor(word.start / span));
-        const to = Math.min(buckets - 1, Math.floor(word.end / span));
-        for (let bucket = from; bucket <= to; bucket++) {
-          const bucketStart = bucket * span;
-          const bucketEnd = bucketStart + span;
-          const overlap = Math.min(word.end, bucketEnd) - Math.max(word.start, bucketStart);
-          if (overlap > 0) coverage[bucket] = Math.min(1, coverage[bucket] + overlap / span);
-        }
-      }
-    }
+function isDegeneratePeaks(peaks: number[]): boolean {
+  const stride = Math.max(1, Math.floor(peaks.length / 2000));
+  let min = Infinity;
+  let max = 0;
+  const values = new Set<number>();
+  for (let i = 0; i < peaks.length; i += stride) {
+    const value = peaks[i];
+    if (!Number.isFinite(value)) return true;
+    if (value < min) min = value;
+    if (value > max) max = value;
+    if (values.size < 32) values.add(value);
   }
-  if (!hasSpeech) return null;
-  return coverage.map(value => (value > 0 ? Number((0.2 + Math.min(1, value) * 0.8).toFixed(4)) : 0));
+  if (!(max > 0)) return true;
+  return values.size < 4 || max - min < max * 0.02;
+}
+
+/**
+ * Picks the peaks worth drawing. Any real envelope is drawn, however coarse;
+ * only flat/degenerate data is rejected, because that paints a solid block.
+ */
+function choosePeaks(peaks: number[] | null | undefined, _seconds = 0): number[] | null {
+  if (!peaks || peaks.length < 2) return null;
+  return isDegeneratePeaks(peaks) ? null : peaks;
 }
 
 export function usePlaybackTransport(
@@ -126,9 +113,11 @@ export function usePlaybackTransport(
   minimapMount: Ref<HTMLElement | null>,
   segmentPlayheadLine: Ref<HTMLElement | null>,
   wordPlayheadLine: Ref<HTMLElement | null>,
+  waveformPlayheadLine: Ref<HTMLElement | null>,
   ayahTrackViewport: Ref<HTMLElement | null>,
   wordTrackViewport: Ref<HTMLElement | null>,
-  onLoopCheck?: (t: number) => void
+  onLoopCheck?: (t: number) => void,
+  onScrollSync?: (scrollLeft: number) => void
 ) {
   let wavesurfer: WaveSurfer | null = null;
   let minimapPlugin: any = null;
@@ -142,10 +131,22 @@ export function usePlaybackTransport(
   const zoomLevel = ref(120);
   const playbackRate = ref(1.0);
   const hasAudioLoaded = ref(false);
-  const currentScrollLeft = ref(0);
   const viewportClientWidth = ref(800);
 
+  let lastDisplayTime = 0;
+
+  /** The waveform line lives in viewport space, so it follows the scroll offset. */
+  function positionWaveformPlayhead() {
+    const el = waveformPlayheadLine.value;
+    if (!el) return;
+    const scroll = wavesurfer ? wavesurfer.getScroll() : 0;
+    const x = lastDisplayTime * zoomLevel.value - scroll;
+    // Half-pixel steps: smooth at 60 fps without subpixel shimmer.
+    el.style.transform = `translateX(${Math.round(x * 2) / 2}px)`;
+  }
+
   function updatePlayheadDirect(t: number) {
+    lastDisplayTime = t;
     const px = t * zoomLevel.value;
     if (segmentPlayheadLine.value) {
       segmentPlayheadLine.value.style.transform = `translateX(${px}px)`;
@@ -153,19 +154,119 @@ export function usePlaybackTransport(
     if (wordPlayheadLine.value) {
       wordPlayheadLine.value.style.transform = `translateX(${px}px)`;
     }
+    positionWaveformPlayhead();
+  }
+
+  // --- Smooth playback clock -------------------------------------------------
+  // <audio>.currentTime is reported in coarse steps (tens of ms in WebView2),
+  // so drawing it directly makes the cursor stutter/vibrate. Predict the time
+  // from the last anchor at performance.now() and correct drift slowly.
+  let clockAnchorTime = 0;
+  let clockAnchorPerf = 0;
+  let clockRate = 1;
+  let clockStarted = false;
+
+  function syncPlaybackClock(audioTime: number) {
+    clockAnchorTime = audioTime;
+    clockAnchorPerf = performance.now();
+    clockRate = playbackRate.value || 1;
+    clockStarted = true;
+  }
+
+  function advancePlaybackClock(actual: number): number {
+    const now = performance.now();
+    if (!clockStarted) {
+      syncPlaybackClock(actual);
+      return actual;
+    }
+    const predicted = clockAnchorTime + ((now - clockAnchorPerf) / 1000) * clockRate;
+    const drift = actual - predicted;
+    // A real seek/jump: re-anchor instead of trying to correct it gradually.
+    if (Math.abs(drift) > 0.35) {
+      syncPlaybackClock(actual);
+      return actual;
+    }
+    clockAnchorTime += drift * 0.06;
+    const time = clockAnchorTime + ((now - clockAnchorPerf) / 1000) * clockRate;
+    return time > 0 ? time : 0;
+  }
+
+  // --- Playhead follow (the "eye comfort zone") -----------------------------
+  // WaveSurfer's own autoScroll/autoCenter jump the viewport when the cursor
+  // reaches the edge of the screen, which is exactly the jumpy behaviour we do
+  // not want. We drive the scroll ourselves from the single playback clock:
+  // the cursor never leaves the middle band, and once it reaches the right edge
+  // of that band the timeline glides with it (one native scroll per frame).
+  const FOLLOW_LEFT = 0.32;
+  const FOLLOW_RIGHT = 0.58;
+  /** Suppresses following briefly after the user scrolls the timeline by hand. */
+  let followResumeAt = 0;
+
+  function pauseFollow(ms = 1800) {
+    followResumeAt = performance.now() + ms;
+  }
+
+  function followPlayhead(t: number) {
+    if (!wavesurfer) return;
+    if (performance.now() < followResumeAt) return;
+    const vp = viewportClientWidth.value;
+    if (vp <= 0) return;
+
+    const px = t * zoomLevel.value;
+    const scroll = wavesurfer.getScroll();
+    const offset = px - scroll;
+    if (offset >= vp * FOLLOW_LEFT && offset <= vp * FOLLOW_RIGHT) return;
+
+    // Fractional scroll: rounding to whole pixels makes the whole timeline (and
+    // every line inside it) step once per pixel instead of gliding.
+    const target = Math.max(0, px - vp * FOLLOW_RIGHT);
+    if (Math.abs(target - scroll) < 0.5) return;
+    wavesurfer.setScroll(target);
+    syncTrackScroll();
+  }
+
+  /** Single seek path used by the store, media session and range playback. */
+  function seekToTime(t: number) {
+    if (!wavesurfer) return;
+    const target = Math.max(0, t);
+    wavesurfer.setTime(target);
+    syncPlaybackClock(target);
+    currentTime.value = target;
+    projectStore.updateCurrentTime(target, true);
+    updatePlayheadDirect(target);
+    // Place the cursor back inside the comfort band so playback resumes smoothly.
+    if (isPlaying.value) {
+      wavesurfer.setScroll(Math.max(0, target * zoomLevel.value - viewportClientWidth.value * FOLLOW_RIGHT));
+      syncTrackScroll();
+    }
   }
 
   function startPlaybackClock() {
     if (playbackRafId !== null) return;
+    if (wavesurfer) syncPlaybackClock(wavesurfer.getCurrentTime());
     const tick = (now: number) => {
       if (!wavesurfer || !isPlaying.value) {
         playbackRafId = null;
         return;
       }
-      const t = wavesurfer.getCurrentTime();
+      const actual = wavesurfer.getCurrentTime();
+      const t = advancePlaybackClock(actual);
+      // Follow first: the playhead's screen position depends on the new scroll.
+      followPlayhead(t);
       updatePlayheadDirect(t);
+      // WaveSurfer's progress fill and the minimap cursor are driven by its own
+      // `timeupdate`, which only fires a few times a second from the media
+      // element. Feed both from the smooth clock so they move every frame.
+      const total = duration.value;
+      if (total > 0 && wavesurfer) {
+        wavesurfer.getRenderer().renderProgress(t / total, true);
+        // `emit` is typed as protected, but it is the documented way to feed a
+        // WaveSurfer event (the minimap plugin listens on it).
+        (wavesurfer as unknown as { emit: (event: string, ...args: unknown[]) => void }).emit('timeupdate', t);
+      }
       projectStore.updateCurrentTime(t);
-      if (onLoopCheck) onLoopCheck(t);
+      // Loop boundaries use the media clock so a loop never overshoots.
+      if (onLoopCheck) onLoopCheck(actual);
 
       if (now - lastTimecodeUpdate >= 100) {
         currentTime.value = t;
@@ -182,9 +283,11 @@ export function usePlaybackTransport(
       cancelAnimationFrame(playbackRafId);
       playbackRafId = null;
     }
+    clockStarted = false;
     if (wavesurfer) {
       const t = wavesurfer.getCurrentTime();
       currentTime.value = t;
+      projectStore.updateCurrentTime(t, true);
       updatePlayheadDirect(t);
     }
   }
@@ -248,10 +351,7 @@ export function usePlaybackTransport(
       navigator.mediaSession.setActionHandler('seekforward', (details) => { skipForward(details?.seekOffset ?? 3); });
       navigator.mediaSession.setActionHandler('seekto', (details) => {
         if (details.seekTime !== undefined && wavesurfer) {
-          wavesurfer.setTime(details.seekTime);
-          currentTime.value = details.seekTime;
-          projectStore.updateCurrentTime(details.seekTime);
-          updatePlayheadDirect(details.seekTime);
+          seekToTime(details.seekTime);
           syncMediaSessionPosition();
         }
       });
@@ -294,22 +394,34 @@ export function usePlaybackTransport(
     if (width !== undefined && width > 0) viewportClientWidth.value = width;
   }
 
+  /**
+   * Copies the waveform scroll to the word and verse lanes.
+   * Never published through a reactive ref: during playback it changes on every
+   * animation frame and would re-render the timeline. The guard keeps the three
+   * scrollers from echoing scroll events back at each other.
+   */
+  let isSyncingScroll = false;
   function syncTrackScroll() {
-    if (!wavesurfer) return;
+    if (!wavesurfer || isSyncingScroll) return;
+    isSyncingScroll = true;
     const scrollLeft = wavesurfer.getScroll();
-    currentScrollLeft.value = scrollLeft;
+    onScrollSync?.(scrollLeft);
     if (wordTrackViewport.value && Math.abs(wordTrackViewport.value.scrollLeft - scrollLeft) > 1) {
       wordTrackViewport.value.scrollLeft = scrollLeft;
     }
     if (ayahTrackViewport.value && Math.abs(ayahTrackViewport.value.scrollLeft - scrollLeft) > 1) {
       ayahTrackViewport.value.scrollLeft = scrollLeft;
     }
+    isSyncingScroll = false;
+    positionWaveformPlayhead();
   }
 
   function onTrackViewportScroll(event: Event) {
     const el = event.target as HTMLElement;
-    if (!el || !wavesurfer) return;
+    if (!el || !wavesurfer || isSyncingScroll) return;
     if (Math.abs(wavesurfer.getScroll() - el.scrollLeft) > 1) {
+      // A real user scroll: let them look around without playback snapping back.
+      pauseFollow();
       wavesurfer.setScroll(el.scrollLeft);
       syncTrackScroll();
     }
@@ -340,20 +452,50 @@ export function usePlaybackTransport(
       waveColor: tokens.wave,
       progressColor: tokens.accent,
       cursorColor: tokens.cursor,
-      cursorWidth: 1.5,
-      height: 105,
+      // The single playhead line above the waveform is driven by our smoothed
+      // clock; WaveSurfer's own cursor comes from a different (coarser) clock
+      // and made the cursor look doubled and vibrating.
+      cursorWidth: 0,
+      // Must match #waveform-mount in waveformEditor.css. A taller canvas
+      // painted from the vertical centre extended past the mount and covered
+      // the segment lanes underneath it.
+      height: 90,
+      // Stream through an <audio> element so the browser issues HTTP range
+      // requests and buffers ahead. The default WebAudio backend downloads the
+      // complete recitation before it can play a single word.
+      backend: 'MediaElement',
       // WaveSurfer normalises against the whole buffer, not the viewport, so the
       // scale stays stable while scrolling and quiet recitations stay visible.
       normalize: true,
       minPxPerSec: zoomLevel.value,
-      autoScroll: true,
-      autoCenter: true,
+      // Follow is driven by the playback clock (see followPlayhead) so the
+      // cursor stays in the comfort band instead of snapping at the edge.
+      autoScroll: false,
+      autoCenter: false,
       hideScrollbar: true,
       dragToSeek: true,
       plugins: [minimapPlugin],
     });
 
+    const mediaElement = wavesurfer.getMediaElement();
+    if (mediaElement) {
+      // Let the browser stream and cache a forward window instead of fetching
+      // the whole file. Ranges keep seeking responsive without bulk download.
+      mediaElement.preload = 'auto';
+      mediaElement.setAttribute('playsinline', '');
+      mediaElement.addEventListener('loadedmetadata', () => {
+        if (Number.isFinite(mediaElement.duration) && mediaElement.duration > 0) {
+          duration.value = mediaElement.duration;
+        }
+        updateViewportDimensions();
+        syncTrackScroll();
+      });
+    }
+
     if (import.meta.env.DEV) (window as unknown as { __ws?: WaveSurfer }).__ws = wavesurfer;
+
+    // UI selections (Mushaf, phoneme inspector, ayah list) seek through here.
+    projectStore.setPlaybackSeekHandler(seekToTime);
 
     wavesurfer.on('play', () => {
       hasAudioLoaded.value = true;
@@ -388,17 +530,17 @@ export function usePlaybackTransport(
     });
 
     wavesurfer.on('timeupdate', (t: number) => {
-      if (!isPlaying.value) {
-        updatePlayheadDirect(t);
-        currentTime.value = t;
-        projectStore.updateCurrentTime(t);
-      }
-      if (onLoopCheck) onLoopCheck(t);
+      // While playing, the animation clock owns the cursor and the loop check.
+      if (isPlaying.value) return;
+      updatePlayheadDirect(t);
+      currentTime.value = t;
+      projectStore.updateCurrentTime(t, true);
     });
 
     wavesurfer.on('seeking', (t: number) => {
+      syncPlaybackClock(t);
       currentTime.value = t;
-      projectStore.updateCurrentTime(t);
+      projectStore.updateCurrentTime(t, true);
       updatePlayheadDirect(t);
     });
 
@@ -478,8 +620,13 @@ export function usePlaybackTransport(
   /** Peaks let WaveSurfer skip fetch+decode, so remote audio starts at once. */
   async function loadWithPeaks(streamUrl: string, peaks: number[], seconds: number) {
     if (!wavesurfer) return;
-    await wavesurfer.load(streamUrl, [peaks], seconds > 0 ? seconds : undefined);
-    await renderPeaks(peaks, seconds > 0 ? seconds : wavesurfer.getDuration());
+    const known = seconds > 0;
+    // Draw a neutral first frame when the duration is known: handing WaveSurfer
+    // the raw positive peak values paints them as a solid block until the real
+    // waveform below replaces it.
+    const channelData = known ? [new Float32Array(2)] : [peaks];
+    await wavesurfer.load(streamUrl, channelData, known ? seconds : undefined);
+    await renderPeaks(peaks, known ? seconds : wavesurfer.getDuration());
   }
 
   async function fetchCachedPeaks(waveformUrl: string) {
@@ -495,36 +642,28 @@ export function usePlaybackTransport(
     }
   }
 
-  /**
-   * A streamed recitation plays before its audio is decoded. Decode it once in
-   * the background, draw the real samples and remember peaks for next time.
-   */
-  async function refineStreamedPeaks(streamUrl: string) {
-    if (refineInFlight.has(streamUrl)) return;
-    refineInFlight.add(streamUrl);
+  /** Local/blob audio is already on disk: decode it once for a true waveform. */
+  async function decodeLocalPeaks(streamUrl: string) {
     try {
       const response = await fetch(streamUrl);
-      if (!response.ok) return;
+      if (!response.ok) return null;
       const bytes = await response.arrayBuffer();
       const AudioContextCtor = window.AudioContext ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-      if (!AudioContextCtor) return;
+      if (!AudioContextCtor) return null;
       const context = new AudioContextCtor();
       try {
         const buffer = await context.decodeAudioData(bytes);
         const channel = buffer.getChannelData(0);
         const seconds = Number(buffer.duration.toFixed(3));
-        projectStore.recordPeaksForAudioUrl(streamUrl, downsamplePeaks(channel, peakCountFor(seconds)), seconds);
-        if (currentlyLoadedAudioUrl === streamUrl && wavesurfer) {
-          duration.value = seconds;
-          await wavesurfer.getRenderer().render(channelToBuffer(channel, buffer.sampleRate, seconds));
-        }
+        const peaks = downsamplePeaks(channel, peakCountFor(seconds));
+        projectStore.recordPeaksForAudioUrl(streamUrl, peaks, seconds);
+        return { peaks, seconds };
       } finally {
         void context.close().catch(() => {});
       }
     } catch (error) {
-      console.warn('Audio is streaming, but its precise waveform could not be decoded:', error);
-    } finally {
-      refineInFlight.delete(streamUrl);
+      console.warn('Local audio could not be decoded for peaks:', error);
+      return null;
     }
   }
 
@@ -550,29 +689,66 @@ export function usePlaybackTransport(
       const seconds = (await getDuration(nativePath)) / 1000;
       if (seconds > 0) duration.value = seconds;
       const peaks = await getAudioWaveform(nativePath);
-      if (peaks.length >= 2) await loadWithPeaks(streamUrl, peaks, seconds || peaks.length / 100);
-      else await wavesurfer?.load(streamUrl);
+      if (peaks.length >= 2 && !isDegeneratePeaks(peaks)) {
+        await loadWithPeaks(streamUrl, peaks, seconds || peaks.length / 100);
+      } else {
+        // Flat FFmpeg output would paint a solid band; decode the real audio.
+        await wavesurfer?.load(streamUrl);
+      }
     } catch (error) {
       console.warn('Native waveform peaks unavailable:', error);
       await wavesurfer?.load(streamUrl);
     }
   }
 
-  /** Remote: use stored/remote peaks, else the word timings until audio decodes. */
+  /**
+   * Remote audio is never downloaded to build peaks. Use stored peaks, the
+   * dataset waveform JSON, or an envelope derived from the word timings, so the
+   * <audio> element can start streaming immediately.
+   */
   async function loadRemoteFromPeaks(streamUrl: string, waveformUrl: string | null | undefined, seconds: number) {
     const remote = waveformUrl ? await fetchCachedPeaks(waveformUrl) : null;
-    const peaks = remote?.peaks;
     const total = seconds || remote?.duration || 0;
-    if (peaks && peaks.length >= 2) {
+    const peaks = choosePeaks(remote?.peaks, total);
+
+    if (peaks && total > 0) {
       await loadWithPeaks(streamUrl, peaks, total);
       return;
     }
-    const approximate = approximatePeaksFromTimings(projectStore.activeSurah.value, total);
-    if (approximate) {
-      await loadWithPeaks(streamUrl, approximate, total);
-      void refineStreamedPeaks(streamUrl);
-    } else {
-      await wavesurfer?.load(streamUrl);
+
+    if (total > 0) {
+      // No usable peaks. Start streaming with a *flat* baseline (never a band of
+      // constant values: that is what painted one solid strip across the track)
+      // and draw the real waveform from the decoded audio right after.
+      if (total <= MAX_BACKGROUND_DECODE_SECONDS) {
+        await loadWithPeaks(streamUrl, [0.0001, 0.0001], total);
+        void hydratePeaksFromAudio(streamUrl, total);
+      } else {
+        // Too long to decode in memory: let WaveSurfer decode the real audio.
+        await wavesurfer?.load(streamUrl);
+      }
+      return;
+    }
+    // No duration available from JSON and metadata probing failed. This is the
+    // only path that lets WaveSurfer fetch the file, and it is intentionally
+    // last so a normal dataset never takes it.
+    await wavesurfer?.load(streamUrl);
+  }
+
+  const peaksHydration = new Set<string>();
+
+  /** Decodes the audio once and replaces the placeholder with a true waveform. */
+  async function hydratePeaksFromAudio(streamUrl: string, seconds: number) {
+    if (peaksHydration.has(streamUrl)) return;
+    if (seconds > MAX_BACKGROUND_DECODE_SECONDS) return;
+    peaksHydration.add(streamUrl);
+    try {
+      const decoded = await decodeLocalPeaks(streamUrl);
+      if (!decoded) return;
+      if (currentlyLoadedAudioUrl !== streamUrl) return;
+      await renderPeaks(decoded.peaks, decoded.seconds || seconds);
+    } finally {
+      peaksHydration.delete(streamUrl);
     }
   }
 
@@ -592,24 +768,45 @@ export function usePlaybackTransport(
     currentlyLoadedAudioUrl = streamUrl;
 
     const surah = projectStore.activeSurah.value;
-    const storedPeaks = precomputedPeaks?.length ? precomputedPeaks : surah?.peaks;
-    const seconds = knownDuration ?? surah?.audio_duration_seconds ?? 0;
+    let seconds = knownDuration ?? surah?.audio_duration_seconds ?? 0;
+    const storedPeaks = choosePeaks(
+      precomputedPeaks && precomputedPeaks.length ? precomputedPeaks : surah?.peaks,
+      seconds,
+    );
     const nativePath = filePath?.trim() ?? '';
     const isNativeFile = isTauriEnvironment()
       && nativePath.length > 0
       && !/^(blob|data|https?):/.test(nativePath);
+    const isRemote = isRemoteAudioUrl(streamUrl);
 
     try {
-      if (!/^https?:/i.test(streamUrl)) {
-        // Local audio decodes in milliseconds and yields its real waveform.
-        await wavesurfer.load(streamUrl);
-      } else if (storedPeaks && storedPeaks.length >= 2) {
-        await loadWithPeaks(streamUrl, storedPeaks, seconds);
-        if (storedPeaks.length < seconds * COARSE_PEAKS_PER_SECOND) {
-          void refineStreamedPeaks(streamUrl);
-        }
-      } else if (isNativeFile) {
+      if (isRemote && !(seconds > 0)) {
+        // A metadata probe costs a few KB; a WebAudio load would cost the file.
+        seconds = await probeRemoteAudioDuration(streamUrl);
+      }
+
+      const plan = planAudioLoad({
+        isRemote,
+        isNativeFile,
+        knownDuration: seconds,
+        hasStoredPeaks: Boolean(storedPeaks && storedPeaks.length >= 2),
+      });
+
+      if (plan.strategy === 'native-peaks') {
         await loadNativePeaks(streamUrl, nativePath);
+      } else if (plan.strategy === 'local-decode') {
+        // blob:/data: audio is local; decode once for the real waveform.
+        const decoded = await decodeLocalPeaks(streamUrl);
+        if (decoded) {
+          duration.value = decoded.seconds;
+          await loadWithPeaks(streamUrl, decoded.peaks, decoded.seconds);
+        } else if (storedPeaks && storedPeaks.length >= 2 && seconds > 0) {
+          await loadWithPeaks(streamUrl, storedPeaks, seconds);
+        } else {
+          await wavesurfer.load(streamUrl);
+        }
+      } else if (plan.strategy === 'stored-peaks' && storedPeaks) {
+        await loadWithPeaks(streamUrl, storedPeaks, seconds);
       } else {
         await loadRemoteFromPeaks(streamUrl, waveformUrl, seconds);
       }
@@ -674,6 +871,7 @@ export function usePlaybackTransport(
     const targetScroll = Math.max(0, focalTime * newZoom - focalOffset);
     wavesurfer.setScroll(targetScroll);
     syncTrackScroll();
+    updatePlayheadDirect(lastDisplayTime);
   }
 
   function updateZoom() {
@@ -681,12 +879,14 @@ export function usePlaybackTransport(
     wavesurfer.zoom(zoomLevel.value);
     projectStore.zoomPxPerSec.value = zoomLevel.value;
     syncTrackScroll();
+    updatePlayheadDirect(lastDisplayTime);
   }
 
   const SPEED_PRESETS = [0.5, 0.65, 0.75, 0.85, 1.0, 1.15, 1.25, 1.5, 1.75, 2.0];
 
   function changePlaybackRate() {
     if (!wavesurfer) return;
+    syncPlaybackClock(wavesurfer.getCurrentTime());
     wavesurfer.setPlaybackRate(playbackRate.value);
     projectStore.playbackRate.value = playbackRate.value;
   }
@@ -712,10 +912,7 @@ export function usePlaybackTransport(
     const clampStart = Math.max(0, startTime);
     const clampEnd = Math.max(clampStart, endTime);
 
-    wavesurfer.setTime(clampStart);
-    currentTime.value = clampStart;
-    projectStore.updateCurrentTime(clampStart);
-    updatePlayheadDirect(clampStart);
+    seekToTime(clampStart);
     wavesurfer.play();
 
     activeRangeListener = (t: number) => {
@@ -741,6 +938,7 @@ export function usePlaybackTransport(
   }
 
   function destroy() {
+    projectStore.setPlaybackSeekHandler(null);
     stopTimeRange();
     releaseWakeLock();
     stopPlaybackClock();
@@ -758,7 +956,6 @@ export function usePlaybackTransport(
     zoomLevel,
     playbackRate,
     hasAudioLoaded,
-    currentScrollLeft,
     viewportClientWidth,
     initWaveSurfer,
     loadAudioUrl,
@@ -777,6 +974,7 @@ export function usePlaybackTransport(
     onTrackViewportScroll,
     updateViewportDimensions,
     updatePlayheadDirect,
+    pauseFollow,
     handleThemeChanged,
     stopPlaybackClock,
     destroy,

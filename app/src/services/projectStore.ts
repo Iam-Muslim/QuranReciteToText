@@ -37,6 +37,7 @@ import {
 } from './api';
 import { vaultSave, vaultLoad, vaultDelete, vaultDuplicate, persistProjectAudio, safeProjectFileName, uniqueVaultFileName, vaultList } from './projectVault';
 import { auditSurah } from './auditorEngine';
+import { auditProject, type ProjectAudit } from './projectAudit';
 import { AutosaveService, type SaveStatus } from './autosaveService';
 import { parseCanonicalSurahs } from './segmentIngest';
 import type { Ref } from 'vue';
@@ -56,6 +57,13 @@ class ProjectStore {
   public activeWordLocation = ref<string | null>(null);
   public currentTime = ref<number>(0);
   public currentKaraokeLocation = ref<string | null>(null);
+  /**
+   * Word under the playhead, cached so the animation loop never filters the
+   * whole surah on every frame. Cleared whenever the active surah changes.
+   */
+  private karaokeWord: AlignedWord | null = null;
+  /** Set by the playback transport so UI selections can seek the audio directly. */
+  private playbackSeekHandler: ((time: number) => void) | null = null;
   public isPlaying = ref<boolean>(false);
   public playbackRate = ref<number>(1.0);
   public zoomPxPerSec = ref<number>(120);
@@ -75,6 +83,8 @@ class ProjectStore {
   public sidebarCollapsed = ref<boolean>(false);
   public isAuditing = ref<boolean>(true);
   public resolvedIssueIds = ref<Set<string>>(new Set());
+  /** Opt-in cross-surah scan; `issues` stays per-surah so editing never lags. */
+  public projectAudit = ref<ProjectAudit | null>(null);
 
   // Typography Sizing
   public mushafFontSize = ref<number>(
@@ -215,6 +225,7 @@ class ProjectStore {
     return {
       ...raw,
       surahs,
+      resolved_issue_ids: Array.from(this.resolvedIssueIds.value).filter((id) => typeof id === 'string'),
     };
   }
 
@@ -330,9 +341,9 @@ class ProjectStore {
           const first = matchingIssues[0];
           switch (first.type) {
             case 'missing_word': issueBadgeLabel = 'كلمة ناقصة'; break;
-            case 'timing_drift': issueBadgeLabel = 'انحراف توقيت'; break;
-            case 'coverage_shortfall': issueBadgeLabel = 'فونيمات ناقصة'; break;
-            case 'reference_mismatch': issueBadgeLabel = 'مخالفة المرجع'; break;
+            case 'word_too_long': issueBadgeLabel = 'كلمة أطول'; break;
+            case 'phoneme_mismatch': issueBadgeLabel = 'مخالفة فونيمات'; break;
+            case 'phoneme_gap': issueBadgeLabel = 'فجوة فونيمات'; break;
             case 'extra_segment': issueBadgeLabel = 'جزء زائد'; break;
           }
           if (matchingIssues.length > 1) {
@@ -380,30 +391,46 @@ class ProjectStore {
   // Active Word based on current audio time (Optimized to avoid re-evaluating 60 times/sec)
   public currentWordAtPlayhead = computed<AlignedWord | undefined>(() => {
     if (!this.currentKaraokeLocation.value) return undefined;
+    // The frame loop keeps this object in sync with the location.
+    if (this.karaokeWord && this.karaokeWord.location === this.currentKaraokeLocation.value) {
+      return this.karaokeWord;
+    }
     return this.findWordByLocation(this.currentKaraokeLocation.value);
   });
 
-  // High performance playback updater (only changes reactive karaoke when crossing word boundaries)
-  public updateCurrentTime(t: number) {
-    this.currentTime.value = t;
-
-    // Fast path: still in current word?
-    if (this.currentKaraokeLocation.value) {
-      const cur = this.findWordByLocation(this.currentKaraokeLocation.value, t);
-      if (cur && t >= cur.start && t <= cur.end) {
-        return;
-      }
+  // High performance playback updater. The karaoke highlight only moves when the
+  // playhead crosses a word; the reactive clock is published at display rate so
+  // progress listeners never force a full re-render on every animation frame.
+  public updateCurrentTime(t: number, force: boolean = false) {
+    // Fast path: still inside the cached word (no array scan).
+    const cached = this.karaokeWord;
+    if (cached && t >= cached.start && t <= cached.end) {
+      this.publishCurrentTime(t, force);
+      return;
     }
 
-    // Slow path (runs only once per word, every ~0.8s):
+    // Slow path: runs once per word, not once per frame.
     const words = this.activeWords.value;
-    let foundLoc: string | null = null;
+    let found: AlignedWord | null = null;
     for (let i = 0; i < words.length; i++) {
       const w = words[i];
       if (t >= w.start && t <= w.end) {
-        foundLoc = w.location;
+        found = w;
         break;
       }
+    }
+    this.karaokeWord = found;
+    const foundLoc: string | null = found ? found.location : null;
+
+    // A manually clicked word is a seek target, not a second permanent
+    // highlight: once the playhead has moved on, the click selection is stale
+    // and must not stay lit next to the word actually being played.
+    if (
+      this.isPlaying.value &&
+      this.activeWordLocation.value !== null &&
+      this.activeWordLocation.value !== foundLoc
+    ) {
+      this.activeWordLocation.value = null;
     }
 
     if (this.currentKaraokeLocation.value !== foundLoc) {
@@ -418,6 +445,38 @@ class ProjectStore {
         }
       }
     }
+
+    this.publishCurrentTime(t, force);
+  }
+
+  /** Publish the reactive clock at ~10 Hz; the playhead itself is DOM-driven. */
+  private publishCurrentTime(t: number, force: boolean) {
+    if (force || Math.abs(t - this.currentTime.value) >= 0.1) {
+      this.currentTime.value = t;
+    }
+  }
+
+  /** Registered by the playback transport so any UI surface can seek audio. */
+  public setPlaybackSeekHandler(handler: ((time: number) => void) | null) {
+    this.playbackSeekHandler = handler;
+  }
+
+  /** Seek from selection UI without relying on a reactive-time watcher. */
+  public requestSeek(time: number) {
+    if (!Number.isFinite(time)) return;
+    const target = Math.max(0, time);
+    if (this.playbackSeekHandler) {
+      this.playbackSeekHandler(target);
+      return;
+    }
+    this.currentTime.value = target;
+    this.updateCurrentTime(target, true);
+  }
+
+  /** Forget the cached playhead word when the visible document changes. */
+  private resetKaraokeCursor() {
+    this.karaokeWord = null;
+    this.currentKaraokeLocation.value = null;
   }
 
   // Surah Health Stats
@@ -472,6 +531,7 @@ class ProjectStore {
       nextSet.delete(issueId);
     }
     this.resolvedIssueIds.value = nextSet;
+    this.project.resolved_issue_ids = Array.from(nextSet);
 
     // Persist on word object so verification survives in project JSON
     const issue = this.issues.value.find(i => i.id === issueId);
@@ -479,9 +539,9 @@ class ProjectStore {
       const word = this.findWordByLocation(issue.location, issue.timestamp);
       if (word) {
         word.is_verified = isNowResolved;
-        this.autosave.markDirty();
       }
     }
+    this.autosave.markDirty();
   }
 
   public markIssueResolved(issueId: string, resolved: boolean = true) {
@@ -492,15 +552,16 @@ class ProjectStore {
       nextSet.delete(issueId);
     }
     this.resolvedIssueIds.value = nextSet;
+    this.project.resolved_issue_ids = Array.from(nextSet);
 
     const issue = this.issues.value.find(i => i.id === issueId);
     if (issue) {
       const word = this.findWordByLocation(issue.location, issue.timestamp);
       if (word) {
         word.is_verified = resolved;
-        this.autosave.markDirty();
       }
     }
+    this.autosave.markDirty();
   }
 
   // Update State & History
@@ -558,6 +619,7 @@ class ProjectStore {
   // Navigation
   public selectSurah(surahNum: number) {
     this.activeSurahNumber.value = surahNum;
+    this.resetKaraokeCursor();
     const s = this.project.surahs.find(item => item.surah_number === surahNum);
     if (s) {
       const effectiveAudioUrl = resolveAudioSourceUrl(s);
@@ -568,20 +630,20 @@ class ProjectStore {
 
       if (s.ayahs && s.ayahs.length > 0) {
         this.activeAyahNumber.value = s.ayahs[0].ayah;
-        this.currentTime.value = s.ayahs[0].start;
+        this.requestSeek(s.ayahs[0].start);
       } else if (s.intro && s.intro.words && s.intro.words.length > 0) {
         this.activeAyahNumber.value = 0;
-        this.currentTime.value = s.intro.words[0].start;
+        this.requestSeek(s.intro.words[0].start);
       } else {
         this.activeAyahNumber.value = null;
-        this.currentTime.value = 0;
+        this.requestSeek(0);
         if (this.project.settings?.cloud_origin) {
           this.fetchCloudSurahTimingsOnDemand(s);
         }
       }
     } else {
       this.activeAyahNumber.value = null;
-      this.currentTime.value = 0;
+      this.requestSeek(0);
     }
     this.activeWordLocation.value = null;
   }
@@ -597,9 +659,15 @@ class ProjectStore {
       const headers: Record<string, string> = {};
       if (token) headers['Authorization'] = `Bearer ${token}`;
 
-      const baseUrl = `https://huggingface.co/datasets/${repo}/resolve/main`;
-      let res = await fetch(`${baseUrl}/${folder}/json/${padded}.json`, { headers });
-      if (!res.ok) res = await fetch(`${baseUrl}/${folder}/json/${s.surah_number}.json`, { headers });
+      const encodedFolder = folder
+        .replace(/^\/+|\/+$/g, '')
+        .split('/')
+        .filter(segment => segment.length > 0)
+        .map(segment => encodeURIComponent(segment))
+        .join('/');
+      const baseUrl = `https://huggingface.co/datasets/${repo}/resolve/main/${encodedFolder}`;
+      let res = await fetch(`${baseUrl}/json/${padded}.json`, { headers });
+      if (!res.ok) res = await fetch(`${baseUrl}/json/${s.surah_number}.json`, { headers });
       if (res.ok) {
         const raw = await res.json();
         const { normalizeRawAyahsToStudio } = await import('./cloudDataset');
@@ -613,7 +681,7 @@ class ProjectStore {
 
         if (this.activeSurahNumber.value === s.surah_number && s.ayahs.length > 0) {
           this.activeAyahNumber.value = s.ayahs[0].ayah;
-          this.currentTime.value = s.ayahs[0].start;
+          this.requestSeek(s.ayahs[0].start);
         }
         this.autosave.markDirty();
       }
@@ -660,7 +728,7 @@ class ProjectStore {
     this.activeAyahNumber.value = ayahNum;
     const a = this.activeAyah.value;
     if (a) {
-      this.currentTime.value = a.start;
+      this.requestSeek(a.start);
     }
   }
 
@@ -669,7 +737,7 @@ class ProjectStore {
     const word = this.findWordByLocation(location, targetTimestamp);
     if (word) {
       if (seekAudio) {
-        this.currentTime.value = targetTimestamp !== undefined ? targetTimestamp : word.start;
+        this.requestSeek(targetTimestamp !== undefined ? targetTimestamp : word.start);
       }
       // Also update active ayah if different
       const [, aStr] = location.split(':');
@@ -1471,7 +1539,8 @@ class ProjectStore {
     this.activeWordLocation.value = null;
     this.activeAudioUrl.value = null;
     this.activeAudioFilePath.value = null;
-    this.currentTime.value = 0;
+    this.resetKaraokeCursor();
+    this.requestSeek(0);
   }
 
   public deleteSurah(surahNum: number) {
@@ -1628,7 +1697,8 @@ class ProjectStore {
     this.activeWordLocation.value = null;
     this.activeAudioUrl.value = null;
     this.activeAudioFilePath.value = null;
-    this.currentTime.value = 0;
+    this.resetKaraokeCursor();
+    this.requestSeek(0);
     this.isPlaying.value = false;
     this.resolvedIssueIds.value = new Set();
     try {
@@ -1690,25 +1760,13 @@ class ProjectStore {
 
     this.autosave.markClean();
 
-    // Hydrate verified issue IDs from words marked verified
+    // Hydrate verified issue IDs saved on the project. Word-level verification
+    // remains on words for backward compatibility; auditor checks both.
     const verified = new Set<string>();
-    if (this.project.surahs) {
-      for (const s of this.project.surahs) {
-        for (const a of s.ayahs || []) {
-          for (const seg of a.segments || []) {
-            for (const w of seg.words || []) {
-              if (w.is_verified && w.location) {
-                // Match common issue ID prefixes
-                verified.add(`trunc_${w.location}`);
-                verified.add(`short_${w.location}`);
-                verified.add(`collapse_${w.location}`);
-                verified.add(`vad_cut_${w.location}`);
-                verified.add(`absorbed_${w.location}`);
-                verified.add(`low_conf_${w.location}`);
-              }
-            }
-          }
-        }
+    const persisted = this.project.resolved_issue_ids;
+    if (Array.isArray(persisted)) {
+      for (const id of persisted) {
+        if (typeof id === 'string' && id.length > 0) verified.add(id);
       }
     }
     this.resolvedIssueIds.value = verified;
@@ -1737,7 +1795,8 @@ class ProjectStore {
       this.activeWordLocation.value = null;
       this.activeAudioUrl.value = null;
       this.activeAudioFilePath.value = null;
-      this.currentTime.value = 0;
+      this.resetKaraokeCursor();
+      this.requestSeek(0);
     }
   }
 }

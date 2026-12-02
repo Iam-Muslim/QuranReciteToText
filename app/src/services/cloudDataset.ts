@@ -10,7 +10,7 @@ import type {
 import { projectStore } from './projectStore';
 import { isTauriEnvironment, createProject, resolveAudioSourceUrl } from './api';
 import { vaultSave, safeProjectFileName, uniqueVaultFileName } from './projectVault';
-import { uploadFiles } from '@huggingface/hub';
+import { uploadFiles, uploadFilesWithProgress, listFiles, deleteFiles, createRepo } from '@huggingface/hub';
 import { exportCanonicalJson, cleanPhonemes } from './exporters';
 import { getSurahMeta } from '../data/quranMetadata';
 
@@ -76,13 +76,13 @@ function optionalBoolean(value: unknown, field: string): boolean | undefined {
   return requireBoolean(value, field);
 }
 
-function parseStatus(value: unknown, field: string): SurahStatus | undefined {
-  if (value === undefined) return undefined;
+function parseStatus(value: unknown, _field: string): SurahStatus | undefined {
+  // Status is cosmetic metadata: an unknown or missing value must never stop a
+  // dataset from opening. Older manifests used free-form labels here.
+  if (typeof value !== 'string') return undefined;
   const valid: SurahStatus[] = ['verified', 'needs_review', 'aligned', 'unaligned'];
-  if (typeof value !== 'string' || !valid.includes(value as SurahStatus)) {
-    throw new Error(`Cloud field ${field} has an invalid status.`);
-  }
-  return value as SurahStatus;
+  const normalized = value.trim().toLowerCase();
+  return valid.includes(normalized as SurahStatus) ? normalized as SurahStatus : undefined;
 }
 
 function parseSurahNumber(value: unknown, field: string): number {
@@ -91,6 +91,29 @@ function parseSurahNumber(value: unknown, field: string): number {
     throw new Error(`Cloud field ${field} must be a surah number between 1 and 114.`);
   }
   return number;
+}
+
+/** Al-Baqarah alone has 286 ayahs, so this must not reuse the surah range. */
+function parseAyahNumber(value: unknown, field: string): number {
+  const number = requireNumber(value, field);
+  if (!Number.isInteger(number) || number < 1 || number > 286) {
+    throw new Error(`Cloud field ${field} must be an ayah number between 1 and 286.`);
+  }
+  return number;
+}
+
+/** Accepts [1, "2", 36] and skips junk instead of failing the whole manifest. */
+function parseSurahList(value: unknown, field: string): number[] | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (!Array.isArray(value)) throw new Error(`Cloud field ${field} must be an array.`);
+  const numbers: number[] = [];
+  for (const entry of value) {
+    const number = typeof entry === 'string' ? Number(entry.trim()) : entry;
+    if (typeof number === 'number' && Number.isInteger(number) && number >= 1 && number <= 114) {
+      numbers.push(number);
+    }
+  }
+  return [...new Set(numbers)];
 }
 
 /** Word positions are per-ayah and can exceed 114 (e.g. 2:282). */
@@ -121,6 +144,18 @@ function parsePeaks(value: unknown): number[] | undefined {
 function stripFolderSlashes(value: string): string {
   return value.replace(/^\/+|\/+$/g, '');
 }
+
+/** Folder names may contain spaces or Arabic; encode each path segment once. */
+function encodeRepoPath(path: string): string {
+  return stripFolderSlashes(path)
+    .split('/')
+    .filter(segment => segment.length > 0)
+    .map(segment => encodeURIComponent(segment))
+    .join('/');
+}
+
+const AUDIO_EXTENSIONS = ['mp3', 'wav', 'm4a', 'ogg', 'flac', 'aac', 'opus'];
+const AUDIO_EXTENSION_PATTERN = AUDIO_EXTENSIONS.join('|');
 
 function readSetting(key: string): string {
   try {
@@ -180,23 +215,32 @@ function getHfHeaders(): Record<string, string> {
   return token.length > 0 ? { Authorization: `Bearer ${token}` } : {};
 }
 
+/**
+ * Manifest entries are read leniently: `folder`/`id` can be inferred from one
+ * another and every human-readable field has a fallback. A dataset written by
+ * another tool must open without edits.
+ */
 function parseCloudProject(value: unknown, index: number): CloudReciterProject {
   if (!isRecord(value)) throw new Error(`Cloud manifest entry ${index + 1} is invalid.`);
 
-  const id = requireString(value.id, `manifest[${index}].id`);
-  const projectName = requireString(value.project_name, `manifest[${index}].project_name`);
-  const reciter = requireString(value.reciter, `manifest[${index}].reciter`);
-  const riwayah = requireString(value.riwayah, `manifest[${index}].riwayah`);
-  const folder = stripFolderSlashes(requireString(value.folder, `manifest[${index}].folder`));
-  const audioFormat = (optionalString(value.audio_format, `manifest[${index}].audio_format`) ?? '').toLowerCase();
-
-  if (value.available_surahs !== undefined && !Array.isArray(value.available_surahs)) {
-    throw new Error(`manifest[${index}].available_surahs must be an array.`);
+  const folder = stripFolderSlashes(
+    optionalString(value.folder, `manifest[${index}].folder`)
+    ?? optionalString(value.id, `manifest[${index}].id`)
+    ?? '',
+  );
+  if (folder.length === 0) {
+    throw new Error(`Cloud manifest entry ${index + 1} has no folder or id.`);
   }
-  const availableSurahs = value.available_surahs === undefined
-    ? undefined
-    : (value.available_surahs as unknown[]).map((entry, surahIndex) =>
-      parseSurahNumber(entry, `manifest[${index}].available_surahs[${surahIndex}]`));
+
+  const folderLabel = labelFromFolder(folder, folder);
+  const id = optionalString(value.id, `manifest[${index}].id`) ?? folder;
+  const projectName = optionalString(value.project_name, `manifest[${index}].project_name`) ?? folderLabel;
+  const reciter = optionalString(value.reciter, `manifest[${index}].reciter`)
+    ?? optionalString(value.reciter_english, `manifest[${index}].reciter_english`)
+    ?? projectName;
+  const riwayah = optionalString(value.riwayah, `manifest[${index}].riwayah`) ?? 'Hafs';
+  const audioFormat = (optionalString(value.audio_format, `manifest[${index}].audio_format`) ?? '').toLowerCase();
+  const availableSurahs = parseSurahList(value.available_surahs, `manifest[${index}].available_surahs`);
 
   return {
     id,
@@ -214,36 +258,218 @@ function parseCloudProject(value: unknown, index: number): CloudReciterProject {
   };
 }
 
+function extractManifestEntries(data: unknown): unknown[] {
+  if (Array.isArray(data)) return data;
+  if (isRecord(data)) {
+    for (const key of ['projects', 'reciters', 'entries']) {
+      if (Array.isArray(data[key])) return data[key] as unknown[];
+    }
+  }
+  throw new Error('projects.json must contain an array of projects.');
+}
+
+function authHint(status: number): string {
+  return status === 401 || status === 403
+    ? ' The dataset may be private — add a Hugging Face token in Dataset Settings.'
+    : '';
+}
+
+/**
+ * A dataset is valid without projects.json. When the manifest is absent (or
+ * empty), the folder tree is the only source of truth: every `<folder>/json/NNN.json`
+ * becomes a project, and matching `<folder>/audio/NNN.ext` supplies the format.
+ */
+export function buildCloudProjectsFromFilePaths(paths: string[], repo: string): CloudReciterProject[] {
+  interface Discovered {
+    surahs: Set<number>;
+    hasTimings: boolean;
+    audioExt: string;
+  }
+  const folders = new Map<string, Discovered>();
+  const folderFor = (folder: string): Discovered => {
+    const key = stripFolderSlashes(folder);
+    let entry = folders.get(key);
+    if (!entry) {
+      entry = { surahs: new Set(), hasTimings: false, audioExt: '' };
+      folders.set(key, entry);
+    }
+    return entry;
+  };
+  const addSurah = (folder: string, value: string, isTiming: boolean) => {
+    const number = Number(value);
+    if (!Number.isInteger(number) || number < 1 || number > 114) return;
+    const entry = folderFor(folder);
+    entry.surahs.add(number);
+    if (isTiming) entry.hasTimings = true;
+  };
+
+  for (const rawPath of paths) {
+    const path = rawPath.replace(/^\/+/, '');
+    const jsonMatch = path.match(/^(?:(.*)\/)?json\/(\d{1,3})\.json$/i)
+      ?? path.match(/^(?:(.*)\/)?(\d{1,3})\.json$/i);
+    if (jsonMatch) {
+      addSurah(jsonMatch[1] ?? '', jsonMatch[2], true);
+      continue;
+    }
+    // Try the `<folder>/audio/NNN.ext` layout first so the greedy folder group
+    // cannot swallow the `audio/` segment and orphan the audio format.
+    const audioMatch = new RegExp(
+      `^(?:(.*)\\/)?audio\\/(\\d{1,3})\\.(${AUDIO_EXTENSION_PATTERN})$`,
+      'i',
+    ).exec(path) ?? new RegExp(
+      `^(?:(.*)\\/)?(\\d{1,3})\\.(${AUDIO_EXTENSION_PATTERN})$`,
+      'i',
+    ).exec(path);
+    if (audioMatch) {
+      const entry = folderFor(audioMatch[1] ?? '');
+      if (!entry.audioExt) entry.audioExt = audioMatch[3].toLowerCase();
+    }
+  }
+
+  const repoLabel = repo.split('/').filter(Boolean).pop() ?? repo;
+  return [...folders.entries()]
+    .filter(([, entry]) => entry.hasTimings && entry.surahs.size > 0)
+    .map(([folder, entry]) => {
+      const label = folder.split('/').filter(Boolean).pop() ?? repoLabel;
+      const display = label.replace(/[_-]+/g, ' ').trim() || repoLabel;
+      return {
+        id: folder.length > 0 ? folder.replace(/^reciters\//, '') : repoLabel,
+        project_name: display,
+        reciter: display,
+        riwayah: 'Hafs',
+        status: 'needs_review' as SurahStatus,
+        folder,
+        audio_format: entry.audioExt,
+        available_surahs: [...entry.surahs].sort((a, b) => a - b),
+        total_surahs: entry.surahs.size,
+        description: 'Discovered from dataset files (no projects.json).',
+      };
+    })
+    .sort((a, b) => a.folder.localeCompare(b.folder));
+}
+
+/** Raw file listing; one paginated call to the Hugging Face tree API. */
+async function listRepoFiles(
+  repo: string,
+  token?: string,
+  path?: string,
+): Promise<Array<{ type: string; path: string }>> {
+  const accessToken = (token ?? getHfToken()).trim();
+  const params: {
+    repo: { type: 'dataset'; name: string };
+    recursive: true;
+    path?: string;
+    accessToken?: string;
+  } = { repo: { type: 'dataset', name: repo }, recursive: true };
+  if (path) params.path = stripFolderSlashes(path);
+  if (accessToken.length > 0) params.accessToken = accessToken;
+
+  const files: Array<{ type: string; path: string }> = [];
+  for await (const entry of listFiles(params)) {
+    files.push({ type: entry.type, path: entry.path });
+  }
+  return files;
+}
+
+async function discoverCloudProjects(repo: string): Promise<CloudReciterProject[]> {
+  try {
+    const files = await listRepoFiles(repo);
+    return buildCloudProjectsFromFilePaths(files.map(file => file.path), repo);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    throw new Error(
+      `Could not list the dataset "${repo}": ${message}. Check the repository name and token in Dataset Settings.`,
+    );
+  }
+}
+
 export async function fetchCloudProjects(repoOverride?: string): Promise<CloudReciterProject[]> {
   const repo = normalizeHfRepoInput(repoOverride ?? getHfRepo());
   const response = await fetch(
     `https://huggingface.co/datasets/${repo}/resolve/main/projects.json`,
     { cache: 'no-cache', headers: getHfHeaders() },
   );
+
+  if (response.status === 404) {
+    // No manifest: fall back to the folder tree instead of failing.
+    return discoverCloudProjects(repo);
+  }
   if (!response.ok) {
-    throw new Error(`Could not read projects.json from ${repo} (HTTP ${response.status}).`);
+    throw new Error(`Could not read projects.json from ${repo} (HTTP ${response.status}).${authHint(response.status)}`);
   }
 
-  const manifest = await response.json();
-  if (!Array.isArray(manifest)) {
-    throw new Error(`projects.json in ${repo} must contain an array.`);
+  let manifest: unknown;
+  try {
+    manifest = await response.json();
+  } catch {
+    throw new Error(`projects.json in ${repo} is not valid JSON.`);
   }
-  return manifest.map((entry, index) => parseCloudProject(entry, index));
+  const projects = extractManifestEntries(manifest).map((entry, index) => parseCloudProject(entry, index));
+  if (projects.length === 0) return discoverCloudProjects(repo);
+  return projects;
 }
 
 function cloudUrls(repo: string, folder: string, audioFormat: string, surahNumber: number) {
-  const base = `https://huggingface.co/datasets/${repo}/resolve/main/${folder}`;
+  const base = `https://huggingface.co/datasets/${repo}/resolve/main/${encodeRepoPath(folder)}`;
   const padded = String(surahNumber).padStart(3, '0');
   return {
     jsonUrl: `${base}/json/${padded}.json`,
-    audioUrl: `${base}/audio/${padded}.${audioFormat}`,
+    audioUrl: audioFormat ? `${base}/audio/${padded}.${audioFormat}` : '',
   };
 }
 
-async function fetchCloudDocument(url: string): Promise<unknown> {
-  const response = await fetch(url, { cache: 'no-cache', headers: getHfHeaders() });
+/** Manifest entries without available_surahs still open: inspect the folder. */
+async function discoverSurahNumbers(repo: string, folder: string): Promise<number[]> {
+  const files = await listRepoFiles(repo, undefined, folder);
+  const numbers = new Set<number>();
+  for (const file of files) {
+    if (file.type !== 'file') continue;
+    const match = file.path.match(/(?:^|\/)(\d{1,3})\.json$/i);
+    if (!match) continue;
+    const number = Number(match[1]);
+    if (Number.isInteger(number) && number >= 1 && number <= 114) numbers.add(number);
+  }
+  return [...numbers].sort((a, b) => a - b);
+}
+
+async function discoverAudioFormat(repo: string, folder: string): Promise<string> {
+  const files = await listRepoFiles(repo, undefined, folder);
+  for (const file of files) {
+    if (file.type !== 'file') continue;
+    const match = new RegExp(`(?:^|/)audio/\\d{1,3}\\.(${AUDIO_EXTENSION_PATTERN})$`, 'i').exec(file.path);
+    if (match) return match[1].toLowerCase();
+  }
+  return '';
+}
+
+async function fetchCloudDocument(url: string, signal?: AbortSignal): Promise<unknown> {
+  const response = await fetch(url, { cache: 'no-cache', headers: getHfHeaders(), signal });
   if (!response.ok) throw new Error(`Could not read ${url} (HTTP ${response.status}).`);
   return response.json();
+}
+
+/** A single transient network hiccup must not abort a whole project import. */
+async function fetchCloudDocumentWithRetry(url: string, signal?: AbortSignal): Promise<unknown> {
+  try {
+    return await fetchCloudDocument(url, signal);
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    await new Promise(resolve => setTimeout(resolve, 400));
+    return fetchCloudDocument(url, signal);
+  }
+}
+
+function abortError(): Error {
+  if (typeof DOMException !== 'undefined') {
+    return new DOMException('Import cancelled.', 'AbortError');
+  }
+  const error = new Error('Import cancelled.');
+  error.name = 'AbortError';
+  return error;
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) throw abortError();
 }
 
 function parseWord(value: unknown, surah: number, ayah: number, field: string): AlignedWord {
@@ -330,7 +556,7 @@ function parsePhrase(
 
 function parseAyah(value: unknown, index: number, surah: number): AyahItem {
   if (!isRecord(value)) throw new Error(`Cloud ayah ${index + 1} is invalid.`);
-  const ayah = parseSurahNumber(value.ayah, `ayahs[${index}].ayah`);
+  const ayah = parseAyahNumber(value.ayah, `ayahs[${index}].ayah`);
   const start = requireNumber(value.start, `ayahs[${index}].start`);
   const end = requireNumber(value.end, `ayahs[${index}].end`);
 
@@ -412,10 +638,14 @@ function parseCloudSurahDocument(raw: unknown, expectedSurah: number): ParsedSur
 }
 
 function availableSurahNumbers(project: CloudReciterProject): number[] {
-  if (!project.available_surahs || project.available_surahs.length === 0) {
-    throw new Error(`Cloud project "${project.project_name}" has no available surahs.`);
-  }
-  return [...new Set(project.available_surahs)].sort((a, b) => a - b);
+  return [...new Set(project.available_surahs ?? [])]
+    .filter(number => Number.isInteger(number) && number >= 1 && number <= 114)
+    .sort((a, b) => a - b);
+}
+
+function labelFromFolder(folder: string, fallback: string): string {
+  const label = folder.split('/').filter(Boolean).pop() ?? fallback;
+  return label.replace(/[_-]+/g, ' ').trim() || fallback;
 }
 
 /** Bounded parallelism: fetch many surah files at once without flooding the host. */
@@ -423,38 +653,62 @@ async function mapWithConcurrency<T, R>(
   items: T[],
   limit: number,
   worker: (item: T) => Promise<R>,
+  signal?: AbortSignal,
 ): Promise<R[]> {
   const results = new Array<R>(items.length);
   let cursor = 0;
   const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
     while (true) {
+      throwIfAborted(signal);
       const index = cursor++;
       if (index >= items.length) return;
       results[index] = await worker(items[index]);
     }
   });
   await Promise.all(runners);
+  throwIfAborted(signal);
   return results;
 }
 
 export async function openAndImportHfProject(
   project: CloudReciterProject,
   onProgress?: (loaded: number, total: number) => void,
+  signal?: AbortSignal,
 ): Promise<boolean> {
+  throwIfAborted(signal);
   const repo = getHfRepo();
-  const folder = stripFolderSlashes(project.folder);
-  const audioFormat = (project.audio_format ?? '').toLowerCase();
-  const surahNumbers = availableSurahNumbers(project);
-  const reciter = requireString(project.reciter, 'reciter');
-  const riwayah = requireString(project.riwayah, 'riwayah');
-  const displayName = requireString(project.project_name, 'project_name');
+  const folder = stripFolderSlashes(project.folder || project.id || '');
+  const displayName = project.project_name?.trim() || labelFromFolder(folder, repo.split('/').pop() || repo);
+  const reciter = project.reciter?.trim() || project.reciter_english?.trim() || displayName;
+  const riwayah = project.riwayah?.trim() || 'Hafs';
 
-  // Every surah JSON is independent: download them together, not one by one.
+  // Timings are the only files downloaded. Audio stays on Hugging Face and is
+  // streamed by the studio (HTTP range) instead of being fetched in bulk.
+  let surahNumbers = availableSurahNumbers(project);
+  if (surahNumbers.length === 0) surahNumbers = await discoverSurahNumbers(repo, folder);
+  throwIfAborted(signal);
+  if (surahNumbers.length === 0) {
+    throw new Error(`Cloud project "${displayName}" contains no json/<surah>.json timings.`);
+  }
+
+  let audioFormat = (project.audio_format ?? '').toLowerCase();
+  if (audioFormat.length === 0) audioFormat = await discoverAudioFormat(repo, folder);
+  throwIfAborted(signal);
+
   let loaded = 0;
   onProgress?.(0, surahNumbers.length);
   const surahs = await mapWithConcurrency(surahNumbers, 6, async surahNumber => {
     const urls = cloudUrls(repo, folder, audioFormat, surahNumber);
-    const document = parseCloudSurahDocument(await fetchCloudDocument(urls.jsonUrl), surahNumber);
+    let document: ParsedSurahDocument;
+    try {
+      document = parseCloudSurahDocument(
+        await fetchCloudDocumentWithRetry(urls.jsonUrl, signal),
+        surahNumber,
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      throw new Error(`Surah ${surahNumber} could not be imported: ${message}`);
+    }
     const meta = getSurahMeta(surahNumber);
     loaded += 1;
     onProgress?.(loaded, surahNumbers.length);
@@ -470,7 +724,9 @@ export async function openAndImportHfProject(
       ...(document.intro ? { intro: document.intro } : {}),
       ayahs: document.ayahs,
     } satisfies SurahItem;
-  });
+  }, signal);
+
+  throwIfAborted(signal);
 
   const projectData: AlignerProject = {
     project_name: displayName,
@@ -520,6 +776,14 @@ export interface UploadCloudResult {
   uploadedFiles?: string[];
 }
 
+export interface UploadProgress {
+  /** 0-100, weighted by file size. */
+  percent: number;
+  uploadedBytes: number;
+  totalBytes: number;
+  label: string;
+}
+
 export interface UploadHfProjectOptions {
   overwrite?: boolean;
   targetFolder?: string;
@@ -529,6 +793,60 @@ export interface UploadHfProjectOptions {
   uploadAudio?: boolean;
   audioFormat?: string;
   onProgress?: (status: string) => void;
+  onUploadProgress?: (progress: UploadProgress) => void;
+}
+
+export interface HfConnectionStatus {
+  ok: boolean;
+  /** Authenticated Hugging Face user, when the token is valid. */
+  user?: string;
+  repoExists: boolean;
+  error?: string;
+}
+
+/**
+ * Checks the token and the dataset before an upload, so a first export reports
+ * "token invalid" / "dataset missing" instead of failing inside the commit.
+ */
+export async function verifyHfConnection(
+  repoInput?: string,
+  tokenInput?: string,
+): Promise<HfConnectionStatus> {
+  const repo = normalizeHfRepoInput(repoInput ?? getHfRepo());
+  const token = (tokenInput ?? getHfToken()).trim();
+  if (token.length === 0) {
+    return { ok: false, repoExists: false, error: 'Add a Hugging Face write token first.' };
+  }
+
+  const headers = { Authorization: `Bearer ${token}` };
+  let user = '';
+  try {
+    const whoami = await fetch('https://huggingface.co/api/whoami-v2', { headers, cache: 'no-store' });
+    if (whoami.status === 401) {
+      return { ok: false, repoExists: false, error: 'Hugging Face rejected the token (401). Create a new token with write access.' };
+    }
+    if (!whoami.ok) {
+      return { ok: false, repoExists: false, error: `Could not verify the Hugging Face token (HTTP ${whoami.status}).` };
+    }
+    const identity: unknown = await whoami.json();
+    if (isRecord(identity) && typeof identity.name === 'string') user = identity.name;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return { ok: false, repoExists: false, error: `Could not reach Hugging Face: ${message}` };
+  }
+
+  try {
+    const repoInfo = await fetch(`https://huggingface.co/api/datasets/${repo}`, { headers, cache: 'no-store' });
+    if (repoInfo.status === 200) return { ok: true, user, repoExists: true };
+    if (repoInfo.status === 404) return { ok: true, user, repoExists: false };
+    if (repoInfo.status === 401 || repoInfo.status === 403) {
+      return { ok: false, repoExists: false, error: `The token has no access to ${repo} (HTTP ${repoInfo.status}).` };
+    }
+    // A private repo can hide behind unrelated codes; let the upload decide.
+    return { ok: true, user, repoExists: false };
+  } catch {
+    return { ok: true, user, repoExists: false };
+  }
 }
 
 export async function checkCloudProjectCollision(
@@ -627,23 +945,109 @@ function targetFolderFor(project: AlignerProject, options: UploadHfProjectOption
 async function readManifest(repo: string, token: string): Promise<CloudReciterProject[]> {
   const response = await fetch(`https://huggingface.co/datasets/${repo}/resolve/main/projects.json`, {
     headers: { Authorization: `Bearer ${token}` },
+    // Never merge into a stale cached manifest: that is how entries vanish.
+    cache: 'no-store',
   });
   if (response.status === 404) return [];
-  if (!response.ok) throw new Error(`Could not read projects.json (HTTP ${response.status}).`);
+  if (!response.ok) throw new Error(`Could not read projects.json (HTTP ${response.status}).${authHint(response.status)}`);
 
-  const data = await response.json();
-  if (!Array.isArray(data)) throw new Error('projects.json must contain an array.');
-  return data.map((entry, index) => parseCloudProject(entry, index));
+  const data: unknown = await response.json();
+  return extractManifestEntries(data).map((entry, index) => parseCloudProject(entry, index));
 }
 
 function inferAudioFormat(project: AlignerProject): string {
-  const known = ['mp3', 'wav', 'm4a', 'ogg', 'flac', 'aac', 'opus'];
   for (const surah of project.surahs ?? []) {
-    const file = surah.audio_embedded?.name ?? surah.audio_file ?? '';
-    const extension = file.split('.').pop()?.toLowerCase() ?? '';
-    if (known.includes(extension)) return extension;
+    const file = surah.audio_embedded?.name ?? surah.audio_file ?? surah.audio_url ?? '';
+    const extension = file.split('?')[0].split('.').pop()?.toLowerCase() ?? '';
+    if (AUDIO_EXTENSIONS.includes(extension)) return extension;
   }
   return '';
+}
+
+/**
+ * Audio already committed under this project's own folder must never be
+ * downloaded just to be uploaded again. Returns its extension when it matches.
+ */
+function hostedAudioExtension(
+  surah: SurahItem,
+  repo: string,
+  folder: string,
+): string | null {
+  const url = surah.audio_url?.trim() ?? '';
+  const prefix = `https://huggingface.co/datasets/${repo}/resolve/main/`;
+  if (!url.startsWith(prefix)) return null;
+  const relative = url.slice(prefix.length);
+  const audioPath = `${encodeRepoPath(folder)}/audio/`;
+  if (folder.length > 0 && !relative.startsWith(audioPath)) return null;
+  const match = new RegExp(`\\.(${AUDIO_EXTENSION_PATTERN})$`, 'i').exec(relative);
+  return match ? match[1].toLowerCase() : null;
+}
+
+/**
+ * One commit, streamed with per-file progress events so the modal can show a
+ * real bar instead of an indeterminate spinner.
+ */
+async function commitFilesWithProgress(
+  repo: string,
+  token: string,
+  files: Array<{ path: string; content: Blob }>,
+  commitTitle: string,
+  onUploadProgress?: (progress: UploadProgress) => void,
+  onStatus?: (status: string) => void,
+): Promise<void> {
+  const totalBytes = files.reduce((sum, file) => sum + (file.content.size || 0), 0);
+  const sizeByPath = new Map(files.map(file => [file.path, file.content.size || 0]));
+  const sent = new Map<string, number>();
+  let reportedPercent = -1;
+
+  const publish = (label: string, force = false) => {
+    if (!onUploadProgress) return;
+    let uploadedBytes = 0;
+    for (const [path, value] of sent) uploadedBytes += (sizeByPath.get(path) ?? 0) * value;
+    const percent = totalBytes > 0
+      ? Math.min(99, Math.round((uploadedBytes / totalBytes) * 100))
+      : 0;
+    if (!force && percent === reportedPercent) return;
+    reportedPercent = percent;
+    onUploadProgress({ percent, uploadedBytes: Math.round(uploadedBytes), totalBytes, label });
+  };
+
+  const iterator = uploadFilesWithProgress({
+    repo: { type: 'dataset', name: repo },
+    accessToken: token,
+    commitTitle,
+    files,
+    // The regular upload path works for datasets of any size without relying on
+    // the optional Xet WASM runtime, which is not available in every webview.
+    useXet: false,
+  });
+
+  while (true) {
+    const next = await iterator.next();
+    if (next.done) break;
+    const event = next.value;
+    if (event.event === 'phase') {
+      const label = event.phase === 'preuploading'
+        ? 'Checking files…'
+        : event.phase === 'uploadingLargeFiles'
+          ? 'Uploading files…'
+          : 'Finalizing commit…';
+      onStatus?.(label);
+      publish(label, true);
+      continue;
+    }
+    if (event.state === 'error') continue;
+    // Hashing happens before a single byte is sent; counting it would push the
+    // bar to 100% before the upload even starts. Only transfer progress counts.
+    if (event.state === 'hashing') {
+      publish('Hashing files…');
+      continue;
+    }
+    sent.set(event.path, Math.max(0, Math.min(1, event.progress)));
+    publish('Uploading files…');
+  }
+
+  onUploadProgress?.({ percent: 100, uploadedBytes: totalBytes, totalBytes, label: 'Committed' });
 }
 
 export async function uploadProjectToHfDataset(
@@ -664,7 +1068,35 @@ export async function uploadProjectToHfDataset(
   const isCloudOrigin = Boolean(project.settings?.cloud_origin && project.settings?.cloud_folder);
 
   try {
-    options.onProgress?.('Verifying destination repository…');
+    options.onProgress?.('Verifying Hugging Face access…');
+    const connection = await verifyHfConnection(repo, token);
+    if (!connection.ok) {
+      return { success: false, folder: '', error: connection.error ?? 'Hugging Face connection failed.' };
+    }
+    if (!connection.repoExists) {
+      options.onProgress?.(`Creating dataset ${repo}…`);
+      try {
+        await createRepo({
+          repo: { type: 'dataset', name: repo },
+          accessToken: token,
+          visibility: 'public',
+        });
+      } catch (createError) {
+        // Another client may have created it in the meantime: only fail when
+        // the dataset is still missing after the attempt.
+        const recheck = await verifyHfConnection(repo, token);
+        if (!recheck.repoExists) {
+          const message = createError instanceof Error ? createError.message : String(createError);
+          return {
+            success: false,
+            folder,
+            error: `Dataset "${repo}" does not exist and could not be created: ${message}`,
+          };
+        }
+      }
+    }
+
+    options.onProgress?.('Checking destination folder…');
     if (!options.overwrite && !isCloudOrigin) {
       const collision = await checkCloudProjectCollision(folder, repo);
       if (collision.collision) {
@@ -691,6 +1123,13 @@ export async function uploadProjectToHfDataset(
       });
 
       if (options.uploadAudio) {
+        // A cloud project's audio already lives in this folder. Re-uploading it
+        // would mean downloading the whole recitation first — skip it.
+        const hostedExt = hostedAudioExtension(surah, repo, folder);
+        if (hostedExt) {
+          uploadedExtensions.add(hostedExt);
+          continue;
+        }
         options.onProgress?.(`Extracting audio for Surah ${padded}…`);
         const audio = await getSurahAudioBlob(surah);
         files.push({ path: `${folder}/audio/${padded}.${audio.ext}`, content: audio.blob });
@@ -719,11 +1158,16 @@ export async function uploadProjectToHfDataset(
     }
 
     const surahNumbers = (project.surahs ?? []).map(surah => surah.surah_number).sort((a, b) => a - b);
-    const reciter = requireString(project.reciter ?? project.settings?.reciter_name, 'reciter');
-    const riwayah = requireString(project.settings?.riwayah, 'riwayah');
+    // Older projects predate these settings; metadata must never block an upload.
+    const projectName = project.project_name?.trim()
+      || labelFromFolder(folder, repo.split('/').filter(Boolean).pop() || 'Recitation');
+    const reciter = project.reciter?.trim()
+      || project.settings?.reciter_name?.trim()
+      || projectName;
+    const riwayah = project.settings?.riwayah?.trim() || 'Hafs';
     const entry: CloudReciterProject = {
       id: stripFolderSlashes(folder).replace(/^reciters\//, ''),
-      project_name: requireString(project.project_name, 'project_name'),
+      project_name: projectName,
       reciter,
       reciter_english: project.settings?.reciter_name,
       riwayah,
@@ -743,15 +1187,17 @@ export async function uploadProjectToHfDataset(
       content: new Blob([JSON.stringify(manifest, null, 2)], { type: 'application/json' }),
     });
 
-    options.onProgress?.(`Uploading ${files.length} files to Hugging Face…`);
     const commitMessage = options.commitMessage
       ?? `${isCloudOrigin ? 'Update' : 'Add'} ${project.project_name} [Quran Recite Studio]`;
-    await uploadFiles({
-      repo: { type: 'dataset', name: repo },
-      accessToken: token,
-      commitTitle: commitMessage,
+    options.onProgress?.(`Uploading ${files.length} files to Hugging Face…`);
+    await commitFilesWithProgress(
+      repo,
+      token,
       files,
-    });
+      commitMessage,
+      options.onUploadProgress,
+      options.onProgress,
+    );
 
     options.onProgress?.('Updating local sync metadata…');
     if (!project.settings) {
@@ -771,5 +1217,84 @@ export async function uploadProjectToHfDataset(
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     return { success: false, folder, error: message };
+  }
+}
+
+export interface DeleteCloudResult {
+  success: boolean;
+  deletedFiles: number;
+  error?: string;
+}
+
+/**
+ * Removes a whole project folder (timings + audio), its manifest entry, and the
+ * manifest itself when it was the last project. Deletions are one commit.
+ */
+export async function deleteHfProject(
+  project: CloudReciterProject,
+  repoOverride?: string,
+): Promise<DeleteCloudResult> {
+  const repo = normalizeHfRepoInput(repoOverride ?? getHfRepo());
+  const token = getHfToken().trim();
+  if (token.length === 0) {
+    return { success: false, deletedFiles: 0, error: 'A Hugging Face token with write permission is required.' };
+  }
+
+  const folder = stripFolderSlashes(project.folder || project.id || '');
+  try {
+    const files = await listRepoFiles(repo, token);
+    const hasManifest = files.some(file => file.type === 'file' && file.path === 'projects.json');
+    let manifest: CloudReciterProject[] | null = null;
+    if (hasManifest) {
+      try {
+        manifest = await readManifest(repo, token);
+      } catch (error) {
+        console.warn('Could not parse projects.json before deleting; leaving it untouched:', error);
+      }
+    }
+
+    const paths = files
+      .filter(file => file.type === 'file')
+      .map(file => file.path)
+      .filter(path => {
+        if (folder.length > 0) return path.startsWith(`${folder}/`);
+        // Root-level single-project dataset.
+        if (path === 'projects.json') return false;
+        return /^(?:json|audio)\//.test(path) || /^\d{1,3}\.(?:json|mp3|wav|m4a|ogg|flac|aac|opus)$/i.test(path);
+      });
+
+    if (manifest) {
+      const remaining = manifest.filter(entry =>
+        stripFolderSlashes(entry.folder || entry.id) !== folder && entry.id !== project.id);
+      if (remaining.length > 0) {
+        await uploadFiles({
+          repo: { type: 'dataset', name: repo },
+          accessToken: token,
+          commitTitle: `Remove ${project.project_name} from the dataset index`,
+          files: [{
+            path: 'projects.json',
+            content: new Blob([JSON.stringify(remaining, null, 2)], { type: 'application/json' }),
+          }],
+        });
+      } else if (hasManifest) {
+        paths.push('projects.json');
+      }
+    }
+
+    if (paths.length === 0) return { success: true, deletedFiles: 0 };
+
+    await deleteFiles({
+      repo: { type: 'dataset', name: repo },
+      accessToken: token,
+      paths,
+      commitTitle: `Delete ${project.project_name} [Quran Recite Studio]`,
+    });
+    return { success: true, deletedFiles: paths.length };
+  } catch (error) {
+    return {
+      success: false,
+      deletedFiles: 0,
+      error: error instanceof Error ? error.message : String(error),
+    };
   }
 }

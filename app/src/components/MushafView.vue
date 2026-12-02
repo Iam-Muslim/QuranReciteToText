@@ -1,5 +1,5 @@
 <template>
-  <div class="mushaf-container">
+  <div class="mushaf-container" ref="scroller">
 
 
     <!-- Empty State -->
@@ -27,15 +27,14 @@
               v-for="w in projectStore.activeSurah.value.intro.words"
               :key="w.location"
               class="quran-word-item"
-              :class="getWordClasses(w)"
               @click="handleWordClick(w)"
               @contextmenu.prevent="handleContextMenu($event, w)"
               @touchstart.passive="onWordTouchStart($event, w)"
               @touchmove.passive="onWordTouchMove"
               @touchend="onWordTouchEnd"
-              :id="`word_el_${w.location}`"
+              :id="`word_el_${wordDomKey(w)}`"
             >
-              {{ w.word }}
+              {{ arabic(w.word) }}
             </span>
           </span>
         </div>
@@ -45,7 +44,6 @@
           <template v-for="ayah in (projectStore.activeSurah.value?.ayahs || [])" :key="ayah.ayah">
             <span 
               class="ayah-inline-group" 
-              :class="{ 'ayah-focused': projectStore.activeAyahNumber.value === ayah.ayah }"
               :id="`ayah_block_${ayah.ayah}`"
             >
               <!-- Canonical Ayah Words -->
@@ -53,15 +51,14 @@
                 v-for="word in getCanonicalAyahWords(ayah)" 
                 :key="word.location"
                 class="quran-word-item"
-                :class="getWordClasses(word)"
                 @click="handleWordClick(word)"
                 @contextmenu.prevent="handleContextMenu($event, word)"
                 @touchstart.passive="onWordTouchStart($event, word)"
                 @touchmove.passive="onWordTouchMove"
                 @touchend="onWordTouchEnd"
-                :id="`word_el_${word.location}`"
+                :id="`word_el_${wordDomKey(word)}`"
               >
-                {{ word.word }}
+                {{ arabic(word.word) }}
               </span>
 
               <!--  Ayah End Marker -->
@@ -106,15 +103,14 @@
             v-for="word in getCanonicalAyahWords(ayah)" 
             :key="word.location"
             class="quran-word-item"
-            :class="getWordClasses(word)"
             @click="handleWordClick(word)"
             @contextmenu.prevent="handleContextMenu($event, word)"
             @touchstart.passive="onWordTouchStart($event, word)"
             @touchmove.passive="onWordTouchMove"
             @touchend="onWordTouchEnd"
-            :id="`verse_word_el_${word.location}`"
+            :id="`verse_word_el_${wordDomKey(word)}`"
           >
-            {{ word.word }}
+            {{ arabic(word.word) }}
           </span>
         </div>
       </div>
@@ -151,20 +147,21 @@
                 v-for="(word, wIdx) in seg.words" 
                 :key="`ph_w_${ayah.ayah}_${sIdx}_${wIdx}_${word.start}`"
                 class="ph-word-block"
-                :class="{ 'ph-active': isPhonemeBlockActive(word) }"
+                :data-ph-word="wordDomKey(word)"
                 @click="handleWordClick(word)"
                 :id="`ph_word_${word.location}_${sIdx}`"
               >
-                <span class="ph-word-text">{{ word.word }}</span>
+                <span class="ph-word-text">{{ arabic(word.word) }}</span>
                 <div class="ph-chain" v-if="word.phonemes && word.phonemes.length">
                   <span 
                     v-for="(p, i) in word.phonemes" 
                     :key="i"
+                    v-memo="[p.phoneme, p.start, p.end, isPhonemeActive(p)]"
                     class="ph-atom"
                     :class="{ 'atom-playing': isPhonemeActive(p) }"
                     @click.stop="seekTo(p.start)"
                   >
-                    {{ p.phoneme }}
+                    {{ formatPhonemeLabel(p.phoneme) }}
                   </span>
                 </div>
               </div>
@@ -177,8 +174,9 @@
 </template>
 
 <script setup lang="ts">
-import { watch, nextTick } from 'vue';
+import { ref, watch, nextTick, onUnmounted } from 'vue';
 import { projectStore } from '../services/projectStore';
+import { formatPhonemeLabel, toDisplayArabic } from '../services/arabicText';
 import { 
   RiwayahProvider, 
   isNonHafsRiwayah
@@ -192,6 +190,10 @@ import {
 const emit = defineEmits<{
   (e: 'word-context-menu', event: MouseEvent | TouchEvent, word: AlignedWord): void;
 }>();
+
+function arabic(text: string): string {
+  return toDisplayArabic(text);
+}
 
 function getCrossHafsAyahLabel(ayahNum: number): string | null {
   const currentR = projectStore.project?.settings?.riwayah;
@@ -212,17 +214,113 @@ watch(
   { immediate: true }
 );
 
-function getWordClasses(word: AlignedWord) {
-  const isPlaying = projectStore.isPlaying.value;
-  const isKaraokeActive = projectStore.currentKaraokeLocation.value === word.location;
-  
-  const isHighlighted = isPlaying
-    ? isKaraokeActive
-    : (isKaraokeActive || projectStore.activeWordLocation.value === word.location);
-  
-  return {
-    'active-karaoke': isHighlighted,
-  };
+// The Mushaf holds a whole surah of spans; binding the karaoke class on every
+// word forced Vue to re-render all of them once per word. The highlight is now
+// applied imperatively to the single active element instead.
+const scroller = ref<HTMLElement | null>(null);
+let highlightedEls: HTMLElement[] = [];
+let followFrame = 0;
+let pendingScrollWord: AlignedWord | null = null;
+
+/**
+ * A repeated verse/segment makes the aligner emit the same `location` for two
+ * different words (e.g. 78:25:1 twice). Location alone therefore cannot
+ * identify a word: the start time is appended so exactly one element lights up.
+ */
+function wordDomKey(word: { location: string; start: number }): string {
+  return `${word.location}#${word.start.toFixed(3)}`;
+}
+
+function wordElements(key: string | null): HTMLElement[] {
+  if (!key) return [];
+  const found: HTMLElement[] = [];
+  for (const id of [`word_el_${key}`, `verse_word_el_${key}`]) {
+    const el = document.getElementById(id);
+    if (el) found.push(el);
+  }
+  return found;
+}
+
+let highlightClass = 'active-karaoke';
+
+function applyHighlight() {
+  const mode = projectStore.viewMode.value;
+  const active = mode === 'mushaf_page' || mode === 'ayah_studio' || mode === 'phoneme_inspector';
+  // Only the word under the playhead is karaoke-lit, identified by object/key
+  // rather than by location alone, so a duplicated location cannot light two
+  // words at the same time (and a stale click selection never stays lit).
+  const word = active ? (projectStore.currentWordAtPlayhead.value ?? null) : null;
+  const key = word ? wordDomKey(word) : null;
+
+  const next = key
+    ? (mode === 'phoneme_inspector'
+      ? Array.from(document.querySelectorAll<HTMLElement>(`[data-ph-word="${key}"]`))
+      : wordElements(key))
+    : [];
+  const cls = mode === 'phoneme_inspector' ? 'ph-active' : 'active-karaoke';
+
+  if (cls === highlightClass && next.length === highlightedEls.length && next.every((el, i) => el === highlightedEls[i])) return;
+  for (const el of highlightedEls) {
+    el.classList.remove('active-karaoke');
+    el.classList.remove('ph-active');
+  }
+  highlightClass = cls;
+  highlightedEls = next;
+  for (const el of next) el.classList.add(cls);
+}
+
+let focusedAyahEl: HTMLElement | null = null;
+function applyAyahFocus() {
+  const ayahNum = projectStore.activeAyahNumber.value;
+  const next = ayahNum ? document.getElementById(`ayah_block_${ayahNum}`) : null;
+  if (next === focusedAyahEl) return;
+  focusedAyahEl?.classList.remove('ayah-focused');
+  focusedAyahEl = next;
+  focusedAyahEl?.classList.add('ayah-focused');
+}
+
+/** Scrolls on the next frame; the highlight itself is applied immediately. */
+function scheduleFollowScroll(word: AlignedWord) {
+  pendingScrollWord = word;
+  if (followFrame) return;
+  followFrame = requestAnimationFrame(() => {
+    followFrame = 0;
+    const target = pendingScrollWord;
+    pendingScrollWord = null;
+    if (!target) return;
+    if (!projectStore.autoScrollMushaf.value) return;
+    if (projectStore.viewMode.value !== 'mushaf_page') return;
+    const el = wordElement(target);
+    if (el) {
+      keepInComfortZone(el);
+      return;
+    }
+    const locParts = target.location.split(':');
+    if (locParts.length >= 2) keepInComfortZone(ayahElement(locParts[1]));
+  });
+}
+
+/** Scroll only when the word leaves the vertical comfort band (no smooth scroll). */
+function keepInComfortZone(el: HTMLElement | null) {
+  const root = scroller.value;
+  if (!root || !el) return;
+  const view = root.getBoundingClientRect();
+  const rect = el.getBoundingClientRect();
+  if (rect.height === 0) return;
+  const top = view.top + view.height * 0.22;
+  const bottom = view.top + view.height * 0.78;
+  if (rect.top >= top && rect.bottom <= bottom) return;
+  const delta = (rect.top + rect.height / 2) - (view.top + view.height / 2);
+  if (Math.abs(delta) < 2) return;
+  root.scrollTop = Math.max(0, root.scrollTop + delta);
+}
+
+function wordElement(word: AlignedWord): HTMLElement | null {
+  return document.getElementById(`word_el_${wordDomKey(word)}`);
+}
+
+function ayahElement(ayahNum: string | number): HTMLElement | null {
+  return document.getElementById(`ayah_card_${ayahNum}`) || document.getElementById(`ayah_block_${ayahNum}`);
 }
 
 function getCanonicalAyahWords(ayah: AyahItem): AlignedWord[] {
@@ -244,18 +342,6 @@ function getCanonicalAyahWords(ayah: AyahItem): AlignedWord[] {
   });
 }
 
-function isPhonemeWordActive(word: AlignedWord): boolean {
-  const t = projectStore.currentTime.value;
-  return t >= word.start && t <= word.end;
-}
-
-function isPhonemeBlockActive(word: AlignedWord): boolean {
-  if (projectStore.isPlaying.value) {
-    return isPhonemeWordActive(word);
-  }
-  return isPhonemeWordActive(word) || projectStore.activeWordLocation.value === word.location;
-}
-
 function isPhonemeActive(ph: PhonemeItem): boolean {
   const t = projectStore.currentTime.value;
   return t >= ph.start && t <= ph.end;
@@ -274,7 +360,7 @@ function playAyah(ayah: AyahItem) {
 }
 
 function seekTo(t: number) {
-  projectStore.currentTime.value = t;
+  projectStore.requestSeek(t);
 }
 
 let longPressTimer: ReturnType<typeof setTimeout> | null = null;
@@ -310,40 +396,45 @@ function onWordTouchEnd() {
   }
 }
 
+onUnmounted(() => {
+  if (longPressTimer) {
+    clearTimeout(longPressTimer);
+    longPressTimer = null;
+  }
+  if (followFrame) cancelAnimationFrame(followFrame);
+  for (const el of highlightedEls) {
+    el.classList.remove('active-karaoke');
+    el.classList.remove('ph-active');
+  }
+  highlightedEls = [];
+  focusedAyahEl?.classList.remove('ayah-focused');
+  focusedAyahEl = null;
+});
+
 function handleContextMenu(event: MouseEvent | TouchEvent, word: AlignedWord) {
   projectStore.selectWord(word.location, false);
   emit('word-context-menu', event, word);
 }
 
+// The highlight is applied synchronously in the same tick the playhead crosses
+// the word (flush: 'sync'), so it can never paint one frame behind the timeline.
 watch(() => projectStore.currentWordAtPlayhead.value, (word) => {
-  if (!word || !projectStore.autoScrollMushaf.value) return;
-
-  nextTick(() => {
-    const el = document.getElementById(`word_el_${word.location}`);
-    if (el) {
-      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    } else {
-      const locParts = word.location.split(':');
-      if (locParts.length >= 2) {
-        const ayahNum = locParts[1];
-        const card = document.getElementById(`ayah_card_${ayahNum}`) || document.getElementById(`ayah_block_${ayahNum}`);
-        if (card) {
-          card.scrollIntoView({ behavior: 'smooth', block: 'center' });
-        }
-      }
-    }
-  });
-});
+  applyHighlight();
+  if (word) scheduleFollowScroll(word);
+}, { flush: 'sync' });
 
 watch(() => projectStore.activeAyahNumber.value, (ayahNum) => {
-  if (!ayahNum || !projectStore.autoScrollMushaf.value) return;
-  nextTick(() => {
-    const card = document.getElementById(`ayah_card_${ayahNum}`) || document.getElementById(`ayah_block_${ayahNum}`);
-    if (card) {
-      card.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    }
-  });
+  // While playing, the word watcher drives the scroll.
+  if (!ayahNum || !projectStore.autoScrollMushaf.value || projectStore.isPlaying.value) return;
+  if (projectStore.currentWordAtPlayhead.value) return;
+  nextTick(() => keepInComfortZone(ayahElement(ayahNum)));
 });
+
+watch(() => projectStore.activeAyahNumber.value, () => applyAyahFocus(), { flush: 'sync' });
+watch(() => projectStore.activeWordLocation.value, () => applyHighlight(), { flush: 'sync' });
+watch(() => projectStore.isPlaying.value, () => applyHighlight(), { flush: 'sync' });
+watch(() => projectStore.activeSurah.value, () => nextTick(() => { applyHighlight(); applyAyahFocus(); }));
+watch(() => projectStore.viewMode.value, () => { highlightedEls = []; applyHighlight(); }, { flush: 'sync' });
 </script>
 
 <style scoped>

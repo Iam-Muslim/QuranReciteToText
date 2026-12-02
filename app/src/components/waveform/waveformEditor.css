@@ -288,6 +288,22 @@
 #waveform-mount {
   height: 90px;
   position: relative;
+  /* Never let the canvas bleed over the segment lanes below. */
+  overflow: hidden;
+}
+
+/* One playhead line across the waveform, moved by the smoothed playback clock. */
+.waveform-playhead {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 1px;
+  height: 90px;
+  background: var(--playhead-color, var(--ruby-primary));
+  pointer-events: none;
+  z-index: 40;
+  will-change: transform;
+  transform: translateX(-2px);
 }
 
 /* Base Track Viewport (Synced Horizontal Scrolling) */
@@ -296,6 +312,9 @@
   overflow-x: auto;
   overflow-y: hidden;
   scrollbar-width: none;
+  overflow-anchor: none;
+  overscroll-behavior-x: contain;
+  contain: layout paint style;
 }
 .track-viewport::-webkit-scrollbar {
   display: none;
@@ -304,7 +323,7 @@
 .track-canvas {
   height: 100%;
   position: relative;
-  contain: layout style;
+  contain: layout style paint;
 }
 
 /* Track Headers & DAW Timeline Viewports */
@@ -349,7 +368,8 @@
   border-radius: var(--radius-xs);
   cursor: pointer;
   overflow: hidden;
-  transition: all var(--dur-fast) var(--ease-out);
+  transition: background-color var(--dur-fast) var(--ease-out),
+              border-color var(--dur-fast) var(--ease-out);
   user-select: none;
 }
 
@@ -555,7 +575,11 @@ html[data-theme='light'] .badge-issue.critical {
   padding: 0 4px;
   cursor: pointer;
   overflow: hidden;
-  transition: all 0.08s ease;
+  /* Never transition left/width: those change on zoom and would animate the
+     whole lane. Paint-only transitions keep karaoke highlighting cheap. */
+  transition: background-color 0.08s ease,
+              border-color 0.08s ease,
+              box-shadow 0.08s ease;
   user-select: none;
 }
 
@@ -633,7 +657,8 @@ html[data-theme='light'] .word-selected .word-uthmani-text {
   bottom: 0;
   left: 0;
   right: 0;
-  height: 13px;
+  /* Compact, so it never covers the word text above it. */
+  height: 15px;
   background: var(--hover-overlay);
   border-top: 1px solid var(--border-subtle);
   pointer-events: none;
@@ -650,14 +675,22 @@ html[data-theme='light'] .word-selected .word-uthmani-text {
   border-right: 1px solid rgba(var(--accent-rgb), 0.45);
   background: rgba(var(--accent-rgb), 0.1);
   box-sizing: border-box;
+  /* The glyph may be wider than a short phoneme's cell; clipping it turned
+     letters into boxes. Let it show, centred on its own time span. */
+  overflow: visible;
 }
 
 .phoneme-tick-char {
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
   font-family: var(--font-arabic);
-  font-size: 9px;
+  font-size: 12px;
   color: var(--text-secondary);
   line-height: 1;
-  transform: scale(0.9);
+  white-space: nowrap;
+  /* Phoneme markers (۾ ؙ ۥ ۦ) are drawn above the baseline; keep them visible. */
+  padding-top: 2px;
 }
 
 /* Vertical Playhead Cursor across tracks (Pro DAW Laser Needle) */
@@ -762,6 +795,8 @@ html[data-theme='light'] .word-selected .word-uthmani-text {
   position: absolute;
   top: 2px;
   bottom: 2px;
+  left: 0;
+  will-change: transform;
   background: var(--scroll-thumb-hover);
   border-radius: var(--radius-pill);
   cursor: grab;

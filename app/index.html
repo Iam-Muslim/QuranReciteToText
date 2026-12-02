@@ -14,13 +14,7 @@
     <meta name="description" content="Offline Quran recitation studio — align recitations, import timings, export word-timed text. Runs in the browser." />
     <title>Quran Recite2Text</title>
     <!-- Fonts are self-hosted in /fonts (Cairo, JetBrains Mono, KFGQPC Hafs) - 100% offline -->
-    <script>
-      // Apply persisted theme before first paint (no flash)
-      try {
-        var t = localStorage.getItem('quran_theme') || 'dark';
-        document.documentElement.dataset.theme = t;
-      } catch (e) {}
-    </script>
+    <script src="/theme-init.js"></script>
   </head>
   <body>
     <div id="app"></div>

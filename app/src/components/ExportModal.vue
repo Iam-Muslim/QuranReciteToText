@@ -68,10 +68,42 @@
             </a>
             <div class="hf-folder">Folder: <code>{{ proposedFolder }}</code></div>
           </div>
-          <button v-if="!hasToken" class="token-btn" @click="openDatasetConfig">
-            <ShieldAlert :size="12" /><span>Set token</span>
-          </button>
-          <span v-else class="token-pill"><ShieldCheck :size="12" /><span>Token ready</span></span>
+          <div class="hf-card-actions">
+            <button
+              v-if="hasToken"
+              class="token-btn test-btn"
+              :disabled="isTesting"
+              title="Check the token and dataset"
+              @click="testConnection"
+            >
+              <Loader2 v-if="isTesting" :size="12" class="spin" />
+              <ShieldCheck v-else :size="12" />
+              <span>{{ isTesting ? 'Testing…' : 'Test' }}</span>
+            </button>
+            <button v-if="!hasToken" class="token-btn" @click="openDatasetConfig">
+              <ShieldAlert :size="12" /><span>Set token</span>
+            </button>
+            <span v-else class="token-pill"><ShieldCheck :size="12" /><span>Token ready</span></span>
+          </div>
+        </div>
+
+        <div v-if="connectionMessage" class="notice" :class="connectionOk ? 'notice-ok' : 'notice-error'">
+          <Check v-if="connectionOk" :size="14" />
+          <AlertTriangle v-else :size="14" />
+          <div><p class="notice-inline">{{ connectionMessage }}</p></div>
+        </div>
+
+        <!-- Live upload progress: percent is weighted by file size. -->
+        <div v-if="isUploading" class="upload-progress">
+          <div class="progress-head">
+            <span>{{ uploadLabel || progress || 'Preparing…' }}</span>
+            <span v-if="uploadTotalBytes > 0">
+              {{ uploadPercent }}% · {{ formatBytes(uploadedBytes) }} / {{ formatBytes(uploadTotalBytes) }}
+            </span>
+          </div>
+          <div class="progress-track">
+            <div class="progress-fill" :style="{ width: `${uploadPercent}%` }"></div>
+          </div>
         </div>
 
         <div class="hf-card">
@@ -116,7 +148,7 @@
           <button class="btn btn-secondary" :disabled="isUploading" @click="close">Close</button>
           <button class="btn btn-primary" :disabled="isUploading || !hasToken || surahCount === 0" @click="startUpload">
             <Loader2 v-if="isUploading" :size="14" class="spin" /><UploadCloud v-else :size="14" />
-            <span>{{ isUploading ? (progress || 'Publishing…') : 'Publish to Hugging Face' }}</span>
+            <span>{{ isUploading ? (uploadTotalBytes > 0 ? `Uploading ${uploadPercent}%` : 'Publishing…') : 'Publish to Hugging Face' }}</span>
           </button>
         </footer>
       </div>
@@ -142,6 +174,7 @@ import {
   uploadProjectToHfDataset,
   checkCloudProjectCollision,
   inspectProjectAudioReachability,
+  verifyHfConnection,
 } from '../services/cloudDataset';
 import {
   Download, UploadCloud, X, Copy, Check, FileText, Layers, Loader2,
@@ -162,6 +195,13 @@ const hasToken = computed(() => currentHfToken.value.startsWith('hf_'));
 
 const isUploading = ref(false);
 const progress = ref('');
+const uploadPercent = ref(0);
+const uploadLabel = ref('');
+const uploadedBytes = ref(0);
+const uploadTotalBytes = ref(0);
+const isTesting = ref(false);
+const connectionMessage = ref('');
+const connectionOk = ref(false);
 const uploadedFiles = ref<string[]>([]);
 const uploadedFolder = ref('');
 const success = ref(false);
@@ -289,8 +329,48 @@ function resetUpload() {
   collisionFolder.value = '';
   collisionSuggested.value = '';
   progress.value = '';
+  uploadPercent.value = 0;
+  uploadLabel.value = '';
+  uploadedBytes.value = 0;
+  uploadTotalBytes.value = 0;
+  connectionMessage.value = '';
+  connectionOk.value = false;
   uploadedFiles.value = [];
   uploadedFolder.value = '';
+}
+
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB'];
+  let value = bytes;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit++;
+  }
+  return `${value >= 10 || unit === 0 ? Math.round(value) : value.toFixed(1)} ${units[unit]}`;
+}
+
+async function testConnection() {
+  if (isTesting.value) return;
+  isTesting.value = true;
+  connectionMessage.value = '';
+  try {
+    const status = await verifyHfConnection(currentHfRepo.value, currentHfToken.value);
+    connectionOk.value = status.ok;
+    if (!status.ok) {
+      connectionMessage.value = status.error ?? 'Connection failed.';
+    } else if (status.repoExists) {
+      connectionMessage.value = `Connected as ${status.user || 'your account'} — dataset is reachable.`;
+    } else {
+      connectionMessage.value = `Connected as ${status.user || 'your account'} — the dataset will be created on first publish.`;
+    }
+  } catch (err) {
+    connectionOk.value = false;
+    connectionMessage.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    isTesting.value = false;
+  }
 }
 
 function openDatasetConfig() {
@@ -342,6 +422,12 @@ async function upload(overwrite: boolean, folder: string) {
       token: currentHfToken.value,
       uploadAudio: includeAudio.value,
       onProgress: status => { progress.value = status; },
+      onUploadProgress: p => {
+        uploadPercent.value = p.percent;
+        uploadLabel.value = p.label;
+        uploadedBytes.value = p.uploadedBytes;
+        uploadTotalBytes.value = p.totalBytes;
+      },
     });
 
     if (result.success) {
@@ -566,6 +652,43 @@ onUnmounted(() => window.removeEventListener('keydown', handleKeydown));
 .notice-ok { background: rgba(16, 185, 129, 0.12); border-color: rgba(16, 185, 129, 0.35); color: #10b981; }
 .notice-error { background: rgba(239, 68, 68, 0.12); border-color: rgba(239, 68, 68, 0.35); color: #ef4444; }
 .notice-actions { display: flex; gap: 8px; margin-top: 8px; }
+.notice-inline { margin: 0; color: inherit; font-size: 11.5px; }
+
+.hf-card-actions { display: flex; align-items: center; gap: 6px; }
+.test-btn { cursor: pointer; border-color: rgba(56, 189, 248, 0.3); background: rgba(56, 189, 248, 0.12); color: #38bdf8; }
+.test-btn:disabled { opacity: 0.6; cursor: wait; }
+
+.upload-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--accent-border);
+  border-radius: var(--radius-md);
+  background: var(--accent-subtle);
+}
+.progress-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-main);
+}
+.progress-head span:last-child { color: var(--text-muted); font-weight: 500; font-variant-numeric: tabular-nums; }
+.progress-track {
+  height: 6px;
+  border-radius: 999px;
+  background: var(--bg-input);
+  overflow: hidden;
+}
+.progress-fill {
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent-primary);
+  transition: width 120ms linear;
+}
 
 .modal-footer {
   display: flex;

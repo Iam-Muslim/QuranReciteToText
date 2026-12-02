@@ -1183,3 +1183,119 @@
   box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
 }
 
+
+/* Cloud card: folder pill + remote delete action */
+.cloud-card-tail {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.cloud-card-tail .cloud-folder-pill {
+  max-width: 170px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cloud-actions {
+  opacity: 0.9;
+}
+
+.confirm-error {
+  margin-top: 8px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: #ef4444;
+}
+
+/* Dataset import: cancellable progress + retryable errors */
+.open-hint:has(.import-cancel) {
+  opacity: 1;
+  transform: none;
+}
+
+.import-progress-track {
+  height: 4px;
+  border-radius: 999px;
+  background: var(--bg-input);
+  overflow: hidden;
+  margin-top: 6px;
+}
+
+.import-progress-fill {
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent-primary);
+  transition: width 140ms linear;
+}
+
+.import-cancel {
+  border: 1px solid var(--border-medium);
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+  padding: 3px 7px;
+  cursor: pointer;
+}
+
+.import-cancel:hover {
+  color: var(--ruby-primary);
+  border-color: var(--ruby-primary);
+  background: var(--ruby-bg, rgba(239, 68, 68, 0.08));
+}
+
+.error-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0 0 12px;
+  padding: 9px 12px;
+  border: 1px solid var(--ruby-border, rgba(239, 68, 68, 0.35));
+  border-radius: var(--radius-md);
+  background: var(--ruby-bg, rgba(239, 68, 68, 0.08));
+  color: var(--text-main);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.error-banner > span {
+  flex: 1;
+  min-width: 0;
+}
+
+.error-retry {
+  flex-shrink: 0;
+  border: 1px solid var(--border-medium);
+  border-radius: var(--radius-pill);
+  background: var(--bg-surface-elevated);
+  color: var(--text-main);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 3px 9px;
+  cursor: pointer;
+}
+
+.error-retry:hover {
+  border-color: var(--accent-primary);
+  color: var(--accent-primary);
+}
+
+.error-dismiss {
+  flex-shrink: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1;
+  padding: 4px;
+  cursor: pointer;
+}
+
+.error-dismiss:hover {
+  color: var(--text-main);
+}

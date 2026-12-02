@@ -54,6 +54,13 @@
       <!-- WaveSurfer Waveform Mount (Peaks Layer Only, Zero Memory Allocation) -->
       <div id="waveform-mount" ref="waveformMount" v-show="hasAudioLoaded || timelineSegments.length > 0"></div>
 
+      <!-- Single smooth playhead over the waveform (driven by the playback clock) -->
+      <div
+        ref="waveformPlayheadLine"
+        class="waveform-playhead"
+        v-show="hasAudioLoaded || timelineSegments.length > 0"
+      ></div>
+
       <!-- Track 1: Segments Lane (QuranCaption Multi-Segment Architecture) -->
       <div 
         class="track-viewport ayah-track-viewport" 
@@ -68,7 +75,7 @@
         >
           <!-- Contiguous Segment Blocks Across Entire Recitation -->
           <div
-            v-for="seg in timelineSegments"
+            v-for="seg in visibleSegments"
             :key="seg.id"
             class="timeline-ayah-block"
             :class="{
@@ -139,89 +146,79 @@
           class="track-canvas" 
           :style="{ width: `${totalTimelineWidth}px` }"
         >
-          <!-- Words grouped per Segment with O(1) Boundary Handles -->
+          <!-- One flat, windowed list of word blocks (O(visible) DOM, not O(surah)) -->
           <div
-            v-for="seg in timelineSegments"
-            :key="`words_${seg.id}`"
-            class="segment-words-group"
+            v-for="block in visibleWordBlocks"
+            :key="block.key"
+            class="timeline-word-block"
+            :class="{
+              'word-karaoke-active': isTimelineWordActive(block.word),
+              'word-selected': isTimelineWordSelected(block.word),
+              'word-edited': block.word.is_edited
+            }"
+            :style="{
+              left: `${block.word.start * zoomLevel}px`,
+              width: `${Math.max(22, (block.word.end - block.word.start) * zoomLevel)}px`,
+            }"
+            @click="handleWordClick(block.word)"
+            @contextmenu.prevent="handleContextMenu($event, block.word)"
+            @touchstart.passive="onWordTouchStart($event, block.word)"
+            @touchmove.passive="onWordTouchMove"
+            @touchend="onWordTouchEnd"
+            :title="`Word: ${block.word.word} | [${block.word.start.toFixed(2)}s - ${block.word.end.toFixed(2)}s]`"
           >
+            <!-- Left Outer Boundary Handle (First word of segment or facing silence) -->
             <div
-              v-for="(w, wIdx) in seg.words"
-              :key="`tl_${seg.id}_w_${wIdx}`"
-              class="timeline-word-block"
-              :class="{
-                'word-karaoke-active': isTimelineWordActive(w),
-                'word-selected': isTimelineWordSelected(w),
-                'word-edited': w.is_edited
-              }"
-              :style="{
-                left: `${w.start * zoomLevel}px`,
-                width: `${Math.max(22, (w.end - w.start) * zoomLevel)}px`,
-              }"
-              @click="handleWordClick(w)"
-              @contextmenu.prevent="handleContextMenu($event, w)"
-              @touchstart.passive="onWordTouchStart($event, w)"
-              @touchmove.passive="onWordTouchMove"
-              @touchend="onWordTouchEnd"
-              :title="`Word: ${w.word} | [${w.start.toFixed(2)}s - ${w.end.toFixed(2)}s]`"
+              v-if="block.startHandle"
+              class="word-boundary-handle handle-start"
+              :class="{ 'is-dragging': activeDraggingBoundary?.id === `${block.segment.id}_${block.index}` && activeDraggingBoundary?.edge === 'start' }"
+              @mousedown.stop.prevent="startDragWordBoundary(block.segment, block.word, block.index, 'start', $event)"
+              @touchstart.stop.prevent="startDragWordBoundary(block.segment, block.word, block.index, 'start', $event)"
+              title="Drag word start boundary into silence"
             >
-              <!-- Left Outer Boundary Handle (First word of segment or facing silence) -->
-              <div
-                v-if="isWordBoundaryStart(seg, w, wIdx)"
-                class="word-boundary-handle handle-start"
-                :class="{ 'is-dragging': activeDraggingBoundary?.id === `${seg.id}_${wIdx}` && activeDraggingBoundary?.edge === 'start' }"
-                @mousedown.stop.prevent="startDragWordBoundary(seg, w, wIdx, 'start', $event)"
-                @touchstart.stop.prevent="startDragWordBoundary(seg, w, wIdx, 'start', $event)"
-                title="Drag word start boundary into silence"
-              >
-                <div class="boundary-bracket">[</div>
-                <div class="boundary-line"></div>
-              </div>
+              <div class="boundary-bracket">[</div>
+              <div class="boundary-line"></div>
+            </div>
 
-              <span class="word-uthmani-text">{{ formatTimelineWord(w.word) }}</span>
+            <span class="word-uthmani-text">{{ formatTimelineWord(block.word.word) }}</span>
 
-              <!-- Phoneme Timing Layer (Every phoneme has its exact acoustic time directly from the Aligner) -->
-              <div v-if="w.phonemes && w.phonemes.length > 0 && zoomLevel >= 80" class="word-phonemes-layer">
-                <div
-                  v-for="(p, pIdx) in w.phonemes"
-                  :key="`ph_${pIdx}_${p.start}`"
-                  class="phoneme-tick-cell"
-                  :style="{
-                    left: `${Math.max(0, (p.start - w.start) * zoomLevel)}px`,
-                    width: `${Math.max(4, (p.end - p.start) * zoomLevel)}px`,
-                  }"
-                  :title="`Phoneme: ${p.phoneme} | [${p.start.toFixed(3)}s - ${p.end.toFixed(3)}s]`"
-                >
-                  <span class="phoneme-tick-char">{{ p.phoneme }}</span>
-                </div>
-              </div>
+            <!-- Phoneme row: the word's phoneme sequence as plain text. Per-phoneme
+                 timing is absolutely positioned, which at normal zoom made cells
+                 narrower than their glyph and they overlapped into a smear. The
+                 token sequence stays readable; the timings live in the tooltip. -->
+            <div
+              v-if="block.word.phonemes && block.word.phonemes.length > 0"
+              class="word-phonemes-layer"
+              :title="phonemeTooltip(block.word)"
+            >
+              <span class="phoneme-run">{{ formatPhonemeRun(block.word.phonemes) }}</span>
+            </div>
 
-              <!-- Right Outer Boundary Handle (Last word of segment or facing silence) -->
-              <div
-                v-if="isWordBoundaryEnd(seg, w, wIdx)"
-                class="word-boundary-handle handle-end"
-                :class="{ 'is-dragging': activeDraggingBoundary?.id === `${seg.id}_${wIdx}` && activeDraggingBoundary?.edge === 'end' }"
-                @mousedown.stop.prevent="startDragWordBoundary(seg, w, wIdx, 'end', $event)"
-                @touchstart.stop.prevent="startDragWordBoundary(seg, w, wIdx, 'end', $event)"
-                title="Drag word end boundary into silence"
-              >
-                <div class="boundary-line"></div>
-                <div class="boundary-bracket">]</div>
-              </div>
+            <!-- Right Outer Boundary Handle (Last word of segment or facing silence) -->
+            <div
+              v-if="block.endHandle"
+              class="word-boundary-handle handle-end"
+              :class="{ 'is-dragging': activeDraggingBoundary?.id === `${block.segment.id}_${block.index}` && activeDraggingBoundary?.edge === 'end' }"
+              @mousedown.stop.prevent="startDragWordBoundary(block.segment, block.word, block.index, 'end', $event)"
+              @touchstart.stop.prevent="startDragWordBoundary(block.segment, block.word, block.index, 'end', $event)"
+              title="Drag word end boundary into silence"
+            >
+              <div class="boundary-line"></div>
+              <div class="boundary-bracket">]</div>
+            </div>
 
-              <!-- Floating tooltip while dragging Word boundary edge -->
-              <div 
-                v-if="activeDraggingBoundary?.id === `${seg.id}_${wIdx}`" 
-                class="boundary-time-tooltip"
-              >
-                {{ activeDraggingBoundary.time.toFixed(2) }}s
-              </div>
+            <!-- Floating tooltip while dragging Word boundary edge -->
+            <div 
+              v-if="activeDraggingBoundary?.id === `${block.segment.id}_${block.index}`" 
+              class="boundary-time-tooltip"
+            >
+              {{ activeDraggingBoundary.time.toFixed(2) }}s
             </div>
           </div>
 
           <!-- Magnetic Shared-Vertex Vertical Dividers (Between Adjacent Words in SAME Segment) -->
           <div
-            v-for="divider in wordDividers"
+            v-for="divider in visibleDividers"
             :key="divider.id"
             class="shared-divider-handle"
             :class="{ 'is-dragging': activeDraggingDividerId === divider.id }"
@@ -256,11 +253,9 @@
         @mousedown="handleScrollbarTrackClick"
       >
         <div 
+          ref="scrollbarThumb"
           class="timeline-scrollbar-thumb"
-          :style="{
-            left: `${scrollbarThumbLeft}px`,
-            width: `${scrollbarThumbWidth}px`
-          }"
+          :style="{ width: `${scrollbarThumbWidth}px` }"
           @mousedown.stop.prevent="startDragScrollbarThumb"
           @touchstart.stop.prevent="startDragScrollbarThumb"
         ></div>
@@ -458,7 +453,10 @@ import {
   SlidersHorizontal
 } from 'lucide-vue-next';
 import { usePlaybackTransport } from '../composables/usePlaybackTransport';
-import { useTimelineDrag, type SharedDivider } from '../composables/useTimelineDrag';
+import { useTimelineDrag } from '../composables/useTimelineDrag';
+import { useTimelineWindow } from '../composables/useTimelineWindow';
+import { formatPhonemeLabel, toDisplayArabic } from '../services/arabicText';
+import type { PhonemeToken } from '../types/aligner';
 
 const isTauri = isTauriEnvironment();
 const viewMenuOpen = ref(false);
@@ -482,9 +480,11 @@ const minimapMount = ref<HTMLElement | null>(null);
 const ayahTrackViewport = ref<HTMLElement | null>(null);
 const wordTrackViewport = ref<HTMLElement | null>(null);
 const scrollbarTrack = ref<HTMLElement | null>(null);
+const scrollbarThumb = ref<HTMLElement | null>(null);
 const fileInput = ref<HTMLInputElement | null>(null);
 const segmentPlayheadLine = ref<HTMLElement | null>(null);
 const wordPlayheadLine = ref<HTMLElement | null>(null);
+const waveformPlayheadLine = ref<HTMLElement | null>(null);
 const isDraggingFile = ref(false);
 const isUploadingAudio = ref(false);
 const selectedWordStartTime = ref<number | null>(null);
@@ -517,9 +517,11 @@ const transport = usePlaybackTransport(
   minimapMount,
   segmentPlayheadLine,
   wordPlayheadLine,
+  waveformPlayheadLine,
   ayahTrackViewport,
   wordTrackViewport,
-  handleLoopCheck
+  handleLoopCheck,
+  handleScrollPosition
 );
 
 const {
@@ -529,7 +531,6 @@ const {
   zoomLevel,
   playbackRate,
   hasAudioLoaded,
-  currentScrollLeft,
   viewportClientWidth,
   initWaveSurfer,
   loadAudioUrl,
@@ -575,48 +576,48 @@ const scrollbarThumbWidth = computed(() => {
   return Math.max(32, Math.round(ratio * trackW));
 });
 
-const scrollbarThumbLeft = computed(() => {
-  if (totalTimelineWidth.value <= viewportClientWidth.value) return 0;
-  const maxScroll = totalTimelineWidth.value - viewportClientWidth.value;
-  const trackW = scrollbarTrack.value?.clientWidth || viewportClientWidth.value;
-  const maxThumbLeft = trackW - scrollbarThumbWidth.value;
-  const progress = Math.max(0, Math.min(1, currentScrollLeft.value / maxScroll));
-  return Math.round(progress * maxThumbLeft);
-});
+/** One scroll callback: move the thumb and window the word/verse lanes. */
+function handleScrollPosition(scrollLeft: number) {
+  positionScrollbarThumb(scrollLeft);
+  updateWindow(scrollLeft);
+}
 
-// Compute contiguous magnetic dividers between adjacent words ONLY within the SAME segment when actually contiguous
-const wordDividers = computed<SharedDivider[]>(() => {
-  const segments = timelineSegments.value;
-  const dividers: SharedDivider[] = [];
-  for (const seg of segments) {
-    const words = seg.words;
-    for (let i = 0; i < words.length - 1; i++) {
-      const left = words[i];
-      const right = words[i + 1];
-
-      if (Math.abs(right.start - left.end) <= 0.01) {
-        dividers.push({
-          id: `div_${seg.id}_${i}_${i + 1}`,
-          segmentId: seg.id,
-          leftIndex: i,
-          rightIndex: i + 1,
-          leftWord: left,
-          rightWord: right,
-          time: left.end,
-        });
-      }
-    }
+/**
+ * The thumb follows the waveform scroll through a direct transform. Publishing
+ * the scroll offset reactively would re-render every timeline word each frame.
+ */
+function positionScrollbarThumb(scrollLeft: number) {
+  const el = scrollbarThumb.value;
+  if (!el) return;
+  const total = totalTimelineWidth.value;
+  const vp = viewportClientWidth.value;
+  if (vp <= 0 || total <= vp) {
+    el.style.transform = 'translateX(0px)';
+    return;
   }
-  return dividers;
-});
+  const trackW = scrollbarTrack.value?.clientWidth || vp;
+  const maxThumbLeft = Math.max(0, trackW - scrollbarThumbWidth.value);
+  const maxScroll = total - vp;
+  const progress = maxScroll > 0 ? Math.max(0, Math.min(1, scrollLeft / maxScroll)) : 0;
+  el.style.transform = `translateX(${Math.round(progress * maxThumbLeft)}px)`;
+}
+
+// Only the words, dividers and verses inside the visible window are rendered.
+// A full surah is thousands of nodes; mounting all of them is what made the
+// timeline heavy and slower the longer a project stayed open.
+const {
+  visibleSegments,
+  visibleWordBlocks,
+  visibleDividers,
+  updateWindow,
+  resetWindow,
+} = useTimelineWindow(timelineSegments, zoomLevel, viewportClientWidth);
 
 const {
   isPanning,
   activeDraggingDividerId,
   activeDraggingBoundary,
   startDragDivider,
-  isWordBoundaryStart,
-  isWordBoundaryEnd,
   startDragWordBoundary,
   startDragSegmentBoundary,
   handleTimelineMouseDown,
@@ -635,12 +636,20 @@ const {
   scrollbarThumbWidth,
   scrollbarTrack,
   syncTrackScroll,
-  adjustZoom
+  adjustZoom,
+  transport.pauseFollow
 );
 
 function handleTimelineWheel(e: WheelEvent) {
   handleWheelRaw(e, hasAudioLoaded.value);
 }
+
+// Zoom, resize or a new surah changes what "visible" means: rebuild the window.
+watch([zoomLevel, viewportClientWidth, timelineSegments], () => {
+  resetWindow();
+  const ws = transport.getWaveSurfer();
+  updateWindow(ws ? ws.getScroll() : 0);
+});
 
 function formatAccurateTime(secs: number): string {
   if (isNaN(secs) || secs < 0) secs = 0;
@@ -674,7 +683,11 @@ function handleWordClick(w: AlignedWord) {
 }
 
 function isTimelineWordActive(w: AlignedWord): boolean {
-  return projectStore.currentKaraokeLocation.value === w.location;
+  if (projectStore.currentKaraokeLocation.value !== w.location) return false;
+  // A repeated segment can give two words the same location; the start time
+  // keeps the highlight on the one under the playhead only.
+  const active = projectStore.currentWordAtPlayhead.value;
+  return !active || Math.abs(active.start - w.start) < 0.001;
 }
 
 function isTimelineWordSelected(w: AlignedWord): boolean {
@@ -690,7 +703,19 @@ function isSegmentPlaying(seg: TimelineSegmentItem): boolean {
 
 const WBW_DISPLAY_STRIP_MARKERS = /[۟۠]/g;
 function formatTimelineWord(text: string): string {
-  return (text || '').replace(WBW_DISPLAY_STRIP_MARKERS, '');
+  return toDisplayArabic((text || '').replace(WBW_DISPLAY_STRIP_MARKERS, ''));
+}
+
+/** The word's phoneme sequence, one readable line, separated by thin spaces. */
+function formatPhonemeRun(phonemes: { phoneme: string }[]): string {
+  return phonemes.map(p => formatPhonemeLabel(p.phoneme)).filter(Boolean).join('\u2009');
+}
+
+/** Exact per-phoneme timings stay available on hover. */
+function phonemeTooltip(word: AlignedWord): string {
+  return (word.phonemes ?? [])
+    .map(p => `${formatPhonemeLabel(p.phoneme)} ${p.start.toFixed(3)}s – ${p.end.toFixed(3)}s`)
+    .join('\n');
 }
 
 let waveLongPressTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1005,6 +1030,10 @@ onMounted(() => {
 onUnmounted(() => {
   window.removeEventListener('keydown', handleKeydown);
   window.removeEventListener('quran-theme-changed', handleThemeChanged);
+  if (waveLongPressTimer) {
+    clearTimeout(waveLongPressTimer);
+    waveLongPressTimer = null;
+  }
   if (resizeObserver) {
     resizeObserver.disconnect();
   }
@@ -1012,6 +1041,9 @@ onUnmounted(() => {
 });
 
 watch(() => projectStore.currentTime.value, (newT) => {
+  // During playback the transport is the single clock owner. Seeking from this
+  // watcher would fight the audio element and cause audible stutter.
+  if (projectStore.isPlaying.value) return;
   const ws = transport.getWaveSurfer();
   if (ws && Math.abs(ws.getCurrentTime() - newT) > 0.15) {
     ws.setTime(newT);

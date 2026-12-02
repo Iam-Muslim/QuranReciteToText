@@ -85,7 +85,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed } from 'vue';
+import { ref, computed, onUnmounted } from 'vue';
 import { projectStore } from '../services/projectStore';
 import { isTauriEnvironment } from '../services/api';
 import { Plus, Trash2, UploadCloud, Search, CircleCheck, Circle, Download } from 'lucide-vue-next';
@@ -129,6 +129,13 @@ function requestRemove(surahNum: number) {
   if (deleteArmTimer) clearTimeout(deleteArmTimer);
   deleteArmTimer = setTimeout(() => { confirmDeleteNum.value = null; }, 3200);
 }
+
+onUnmounted(() => {
+  if (deleteArmTimer) {
+    clearTimeout(deleteArmTimer);
+    deleteArmTimer = null;
+  }
+});
 </script>
 
 <style scoped>

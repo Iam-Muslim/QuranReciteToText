@@ -149,7 +149,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted } from 'vue';
+import { ref, computed, onMounted, onUnmounted } from 'vue';
 import { projectStore } from '../services/projectStore';
 import { versionService } from '../services/VersionService';
 import { isTauriEnvironment } from '../services/api';
@@ -271,6 +271,13 @@ function requestClose() {
   if (closeArmTimer) clearTimeout(closeArmTimer);
   closeArmTimer = setTimeout(() => { closeArmed.value = false; }, 3200);
 }
+
+onUnmounted(() => {
+  if (closeArmTimer) {
+    clearTimeout(closeArmTimer);
+    closeArmTimer = null;
+  }
+});
 </script>
 
 <style scoped>

@@ -62,7 +62,7 @@
         @keydown.space.prevent="jumpToIssue(issue)"
       >
         <span class="mark" :class="markClass(issue)" aria-hidden="true"></span>
-        <span class="word" dir="rtl" lang="ar">{{ issue.word }}</span>
+        <span class="word" dir="rtl" lang="ar">{{ toDisplayArabic(issue.word) }}</span>
         <span class="meta" dir="ltr">{{ issue.ayah_number }} · {{ issue.timestamp.toFixed(1) }}s</span>
         <button
           class="check"
@@ -86,6 +86,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
 import { projectStore } from '../services/projectStore';
+import { toDisplayArabic } from '../services/arabicText';
 import type { ConfidenceIssue } from '../types/aligner';
 import { ChevronRight, Check, CheckCircle2, X } from 'lucide-vue-next';
 
