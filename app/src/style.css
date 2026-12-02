@@ -46,6 +46,17 @@
   font-display: swap;
 }
 
+/* Amiri Quran draws the Uthmani silent-letter zeros (U+06DF ۟, U+06E0 ۠) as the
+   small zeros they are; the KFGQPC Hafs/Extended builds paint them as a large
+   circle that reads as a stray glyph. */
+@font-face {
+  font-family: 'Amiri Quran';
+  src: url('/fonts/AmiriQuran.woff2') format('woff2');
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
 :root {
   /* ============================================================
      Design system — calm studio neutrals, one accent, flat surfaces
@@ -132,8 +143,10 @@
   --font-ui: 'Cairo', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
   /* Quranic text: the bundled Hafs face first, then installed Uthmani/naskh
      faces that carry the full mark inventory, then a generic serif. */
-  --font-quran: 'KFGQPC Hafs', 'KFGQPC HafsEx1 Uthmanic Script', 'Amiri Quran', 'Scheherazade New', 'Noto Naskh Arabic', 'Traditional Arabic', serif;
-  --font-arabic: 'KFGQPC Hafs', 'KFGQPC HafsEx1 Uthmanic Script', 'Amiri Quran', 'Scheherazade New', 'Noto Naskh Arabic', 'Traditional Arabic', serif;
+  /* Amiri Quran first: it renders the Uthmani marks (۟ ۠ ۥ ۦ) at the right size.
+     The KFGQPC fonts stay as fallback for anything Amiri does not cover. */
+  --font-quran: 'Amiri Quran', 'KFGQPC Hafs', 'KFGQPC HafsEx1 Uthmanic Script', 'Scheherazade New', 'Noto Naskh Arabic', 'Traditional Arabic', serif;
+  --font-arabic: 'Amiri Quran', 'KFGQPC Hafs', 'KFGQPC HafsEx1 Uthmanic Script', 'Scheherazade New', 'Noto Naskh Arabic', 'Traditional Arabic', serif;
   --font-mono: 'JetBrains Mono', 'SF Mono', Consolas, monospace;
 
   /* --- Type scale --- */

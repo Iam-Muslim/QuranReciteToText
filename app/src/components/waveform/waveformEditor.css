@@ -572,7 +572,8 @@ html[data-theme='light'] .badge-issue.critical {
   background: var(--bg-surface-elevated);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-xs);
-  padding: 0 4px;
+  /* Reserve the phoneme band at the bottom so it can never sit on the word. */
+  padding: 0 4px 20px;
   cursor: pointer;
   overflow: hidden;
   /* Never transition left/width: those change on zoom and would animate the
@@ -657,12 +658,14 @@ html[data-theme='light'] .word-selected .word-uthmani-text {
   bottom: 0;
   left: 0;
   right: 0;
-  /* Compact, so it never covers the word text above it. */
-  height: 15px;
+  /* Own band at the bottom of the block; the block reserves this height. */
+  height: 18px;
   background: var(--hover-overlay);
   border-top: 1px solid var(--border-subtle);
   pointer-events: none;
-  overflow: hidden;
+  /* No vertical clipping: Amiri's ink is taller than the band and cutting it
+     sliced the tails off the letters. */
+  overflow: visible;
 }
 
 .phoneme-tick-cell {
@@ -675,22 +678,22 @@ html[data-theme='light'] .word-selected .word-uthmani-text {
   border-right: 1px solid rgba(var(--accent-rgb), 0.45);
   background: rgba(var(--accent-rgb), 0.1);
   box-sizing: border-box;
-  /* The glyph may be wider than a short phoneme's cell; clipping it turned
-     letters into boxes. Let it show, centred on its own time span. */
+  /* A glyph can be wider than a short phoneme's cell; cutting it horizontally
+     turned letters into boxes, so let it spill sideways, centred on its span. */
   overflow: visible;
+  align-items: center;
+  padding-bottom: 1px;
 }
 
 .phoneme-tick-char {
-  position: absolute;
-  left: 50%;
-  transform: translateX(-50%);
   font-family: var(--font-arabic);
-  font-size: 12px;
+  /* Small enough that the tallest ink (letter + mark, ~12px at this size)
+     fits inside the 18px band with room above and below. */
+  font-size: 8px;
   color: var(--text-secondary);
   line-height: 1;
+  display: block;
   white-space: nowrap;
-  /* Phoneme markers (۾ ؙ ۥ ۦ) are drawn above the baseline; keep them visible. */
-  padding-top: 2px;
 }
 
 /* Vertical Playhead Cursor across tracks (Pro DAW Laser Needle) */

@@ -182,16 +182,24 @@
 
             <span class="word-uthmani-text">{{ formatTimelineWord(block.word.word) }}</span>
 
-            <!-- Phoneme row: the word's phoneme sequence as plain text. Per-phoneme
-                 timing is absolutely positioned, which at normal zoom made cells
-                 narrower than their glyph and they overlapped into a smear. The
-                 token sequence stays readable; the timings live in the tooltip. -->
+            <!-- Phoneme cells: one cell per phoneme, positioned on its own time
+                 span so the cursor moves letter by letter. -->
             <div
               v-if="block.word.phonemes && block.word.phonemes.length > 0"
               class="word-phonemes-layer"
-              :title="phonemeTooltip(block.word)"
             >
-              <span class="phoneme-run">{{ formatPhonemeRun(block.word.phonemes) }}</span>
+              <div
+                v-for="(p, pIdx) in block.word.phonemes"
+                :key="`ph_${pIdx}_${p.start}`"
+                class="phoneme-tick-cell"
+                :style="{
+                  left: `${Math.max(0, (p.start - block.word.start) * zoomLevel)}px`,
+                  width: `${Math.max(12, (p.end - p.start) * zoomLevel)}px`,
+                }"
+                :title="`Phoneme: ${p.phoneme} | [${p.start.toFixed(3)}s - ${p.end.toFixed(3)}s]`"
+              >
+                <span class="phoneme-tick-char">{{ formatPhonemeLabel(p.phoneme) }}</span>
+              </div>
             </div>
 
             <!-- Right Outer Boundary Handle (Last word of segment or facing silence) -->
@@ -456,7 +464,6 @@ import { usePlaybackTransport } from '../composables/usePlaybackTransport';
 import { useTimelineDrag } from '../composables/useTimelineDrag';
 import { useTimelineWindow } from '../composables/useTimelineWindow';
 import { formatPhonemeLabel, toDisplayArabic } from '../services/arabicText';
-import type { PhonemeToken } from '../types/aligner';
 
 const isTauri = isTauriEnvironment();
 const viewMenuOpen = ref(false);
@@ -701,22 +708,13 @@ function isSegmentPlaying(seg: TimelineSegmentItem): boolean {
   return projectStore.activeAyahNumber.value === seg.ayahNumber;
 }
 
-const WBW_DISPLAY_STRIP_MARKERS = /[۟۠]/g;
 function formatTimelineWord(text: string): string {
-  return toDisplayArabic((text || '').replace(WBW_DISPLAY_STRIP_MARKERS, ''));
+  // U+06DF ۟ and U+06E0 ۠ (the Uthmani silent-letter zeros) are part of the
+  // Quran text; this used to strip them, which is why the marks vanished.
+  return toDisplayArabic(text || '');
 }
 
-/** The word's phoneme sequence, one readable line, separated by thin spaces. */
-function formatPhonemeRun(phonemes: { phoneme: string }[]): string {
-  return phonemes.map(p => formatPhonemeLabel(p.phoneme)).filter(Boolean).join('\u2009');
-}
 
-/** Exact per-phoneme timings stay available on hover. */
-function phonemeTooltip(word: AlignedWord): string {
-  return (word.phonemes ?? [])
-    .map(p => `${formatPhonemeLabel(p.phoneme)} ${p.start.toFixed(3)}s – ${p.end.toFixed(3)}s`)
-    .join('\n');
-}
 
 let waveLongPressTimer: ReturnType<typeof setTimeout> | null = null;
 let waveTouchDidMove = false;
