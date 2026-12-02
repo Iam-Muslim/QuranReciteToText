@@ -803,7 +803,7 @@ const sortKey = ref<'updated' | 'review' | 'surahs' | 'name'>('updated');
 const showNewModal = ref(false);
 const newProjectName = ref('');
 const newReciterName = ref('');
-const newRiwayah = ref('');
+const newRiwayah = ref('Hafs');
 const isCreating = ref(false);
 const isFetching = ref(false);
 const projectsList = ref<ProjectSummary[]>([]);
@@ -1286,7 +1286,7 @@ async function handleCreateProject() {
       showNewModal.value = false;
       newProjectName.value = '';
       newReciterName.value = '';
-      newRiwayah.value = '';
+      newRiwayah.value = 'Hafs';
       await fetchProjects();
     } else {
       loadError.value = 'Could not create the project. Check the name and try again.';

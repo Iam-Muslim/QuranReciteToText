@@ -1,7 +1,7 @@
 <template>
   <div>
     <!-- Alignment Dialog -->
-    <div v-if="visible" class="align-overlay" @click.self="close">
+    <div v-show="visible && !isMinimized" class="align-overlay" @click.self="handleOverlayClick">
       <section
         class="align-dialog alignment-modal"
         :class="{ 'is-running': isRunning, 'is-complete': isComplete }"
@@ -52,6 +52,16 @@
                 <span v-if="timingPairs.length > 0" class="mode-count">{{ timingPairs.length }}</span>
               </button>
             </div>
+
+            <button
+              type="button"
+              class="icon-btn"
+              aria-label="Minimize to background"
+              title="Minimize to background"
+              @click="minimize"
+            >
+              <Minimize2 :size="15" />
+            </button>
 
             <button
               v-if="!isRunning"
@@ -652,69 +662,15 @@
         </footer>
       </section>
     </div>
-
-    <!-- Minimized dock -->
-    <div
-      v-if="isMinimized && (isRunning || isComplete)"
-      class="dock"
-      :class="{ complete: isComplete }"
-      role="status"
-      @click="restoreModal"
-    >
-      <div class="dock-ring" :style="{ '--progress': `${progressPercent}%` }">
-        <div class="dock-ring-inner">
-          <Check v-if="isComplete" :size="14" />
-          <span v-else class="dock-spinner"></span>
-        </div>
-      </div>
-
-      <div class="dock-copy">
-        <span class="dock-title">
-          {{ isComplete ? 'Alignment complete' : (currentProcessingFileName || (alignInput === 'dir' && activeMode === 'align' ? 'Folder batch' : 'Aligning recitation')) }}
-        </span>
-        <span class="dock-sub">
-          {{ isComplete ? `${projectStore.project.surahs.length} surah(s) ready` : `${currentStageLabel} · ${progressPercent.toFixed(0)}%` }}
-        </span>
-      </div>
-
-      <div class="dock-actions" @click.stop>
-        <button
-          v-if="isRunning"
-          type="button"
-          class="dock-icon danger"
-          title="Stop batch"
-          aria-label="Stop batch"
-          @click="stopBatch"
-        >
-          <Square :size="11" />
-        </button>
-
-        <button
-          v-if="isComplete"
-          type="button"
-          class="dock-open"
-          @click="handleContinueToStudio"
-        >
-          <span>Open</span>
-          <ArrowRight :size="12" />
-        </button>
-
-        <button
-          type="button"
-          class="dock-icon"
-          title="Expand"
-          aria-label="Expand alignment dialog"
-          @click="restoreModal"
-        >
-          <Maximize2 :size="13" />
-        </button>
-      </div>
-    </div>
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted, onUnmounted, watch } from 'vue';
+import { ref, computed, onMounted, onUnmounted, watch, watchEffect } from 'vue';
+import {
+  upsertBackgroundDialog,
+  removeBackgroundDialog,
+} from '../services/backgroundDialogs';
 import { projectStore } from '../services/projectStore';
 import { isEngineInstalled, isTauriEnvironment } from '../services/api';
 import { useAlignmentRunner, type QueueItem } from '../composables/useAlignmentRunner';
@@ -740,7 +696,6 @@ import {
   X,
   Square,
   Minimize2,
-  Maximize2,
   ArrowRight,
   ClipboardCopy,
   Save
@@ -763,8 +718,21 @@ const engineMissing = ref(false);
 
 const consoleBoxRef = ref<HTMLElement | null>(null);
 
+function handleOverlayClick() {
+  if (isRunning.value) {
+    minimize();
+    return;
+  }
+  close();
+}
+
 function handleEscape(e: KeyboardEvent) {
-  if (e.key === 'Escape' && visible.value && !isRunning.value) close();
+  if (e.key !== 'Escape' || !visible.value || isMinimized.value) return;
+  if (isRunning.value) {
+    minimize();
+  } else {
+    close();
+  }
 }
 
 function handleEngineReady() {
@@ -800,6 +768,7 @@ onUnmounted(() => {
     unlistenEngineStatus();
     unlistenEngineStatus = null;
   }
+  removeBackgroundDialog('alignment');
   alignment.cleanup();
 });
 
@@ -940,6 +909,10 @@ async function handleStartDirAlign() {
 }
 
 function open() {
+  if (isRunning.value || (isMinimized.value && isComplete.value)) {
+    restoreModal();
+    return;
+  }
   visible.value = true;
   isMinimized.value = false;
   isRunning.value = false;
@@ -985,16 +958,67 @@ function close() {
 }
 
 function minimize() {
-  if (isRunning.value || isComplete.value) {
-    visible.value = false;
-    isMinimized.value = true;
-  }
+  visible.value = false;
+  isMinimized.value = true;
 }
 
 function restoreModal() {
   isMinimized.value = false;
   visible.value = true;
 }
+
+watchEffect(() => {
+  if (!isMinimized.value) {
+    removeBackgroundDialog('alignment');
+    return;
+  }
+
+  const status = isRunning.value
+    ? 'running'
+    : isComplete.value
+      ? 'done'
+      : errorMessage.value
+        ? 'error'
+        : 'idle';
+
+  const title = isComplete.value
+    ? 'Alignment complete'
+    : isRunning.value
+      ? (currentProcessingFileName.value || (alignInput.value === 'dir' && activeMode.value === 'align' ? 'Folder batch' : 'Aligning recitation'))
+      : errorMessage.value
+        ? 'Alignment needs attention'
+        : (isTauri ? 'Add Recitation' : 'Import Recitation Timings');
+
+  const subtitle = isComplete.value
+    ? `${projectStore.project.surahs.length} surah(s) ready — click to open`
+    : isRunning.value
+      ? `${currentStageLabel.value} · ${progressPercent.value.toFixed(0)}%`
+      : errorMessage.value
+        ? 'Click to view details'
+        : 'Minimized — click to reopen';
+
+  const percent = isComplete.value
+    ? 100
+    : isRunning.value
+      ? (progressIndeterminate.value ? null : progressPercent.value)
+      : null;
+
+  upsertBackgroundDialog({
+    id: 'alignment',
+    title,
+    subtitle,
+    percent,
+    status,
+    canStop: isRunning.value,
+    onRestore: restoreModal,
+    onStop: stopBatch,
+    onDismiss: () => {
+      isMinimized.value = false;
+      visible.value = false;
+      filesQueue.value = [];
+    },
+  });
+});
 
 function handleContinueToStudio() {
   if (projectStore.isDirty.value) {

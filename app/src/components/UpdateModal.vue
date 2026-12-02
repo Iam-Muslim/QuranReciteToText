@@ -1,21 +1,33 @@
 <template>
-  <div v-if="visible" class="modal-backdrop" @click.self="handleBackdropClick">
+  <div v-show="visible && !isMinimized" class="modal-backdrop" @click.self="handleBackdropClick">
     <div class="update-modal glass-panel anim-scale" @click.stop>
-      <!-- Header — title + close only -->
+      <!-- Header — title + minimize/close -->
       <div class="modal-header">
         <span v-if="!isBusy || isDone" class="update-badge">
           <Layers :size="13" />
           {{ dialogMode === 'app_update' ? 'Update' : 'Setup' }}
         </span>
         <span v-else class="update-badge badge-busy">{{ modalTitle }}</span>
-        <button 
-          v-if="!isBusy || isDone" 
-          class="btn-icon close-btn" 
-          @click="close" 
-          title="Close"
-        >
-          <X :size="15" />
-        </button>
+        <div class="header-actions">
+          <button
+            type="button"
+            class="btn-icon close-btn"
+            @click="minimize"
+            title="Minimize to background"
+            aria-label="Minimize to background"
+          >
+            <Minimize2 :size="15" />
+          </button>
+          <button
+            v-if="!isBusy || isDone"
+            class="btn-icon close-btn"
+            @click="close"
+            title="Close"
+            aria-label="Close"
+          >
+            <X :size="15" />
+          </button>
+        </div>
       </div>
 
       <!-- Big title -->
@@ -129,13 +141,19 @@
 
       <!-- Modal Footer -->
       <div class="modal-footer">
-        <button 
-          v-if="!isDone" 
-          class="btn btn-secondary" 
-          @click="handleCancel" 
-          :disabled="isDone"
+        <button
+          v-if="isBusy && !isDone"
+          class="btn btn-secondary"
+          @click="minimize"
         >
-          {{ isBusy ? 'Hide' : 'Later' }}
+          Run in background
+        </button>
+        <button
+          v-else-if="!isDone"
+          class="btn btn-secondary"
+          @click="handleCancel"
+        >
+          Later
         </button>
 
         <button 
@@ -174,11 +192,16 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted, onUnmounted } from 'vue';
+import { ref, computed, watchEffect, onMounted, onUnmounted } from 'vue';
 import { versionService } from '../services/VersionService';
 import { revealInExplorer } from '../services/api';
+import {
+  upsertBackgroundDialog,
+  removeBackgroundDialog,
+} from '../services/backgroundDialogs';
 import { 
   X, 
+  Minimize2,
   ArrowRight, 
   DownloadCloud, 
   Loader2, 
@@ -214,6 +237,7 @@ interface EngineStatusPayload {
 }
 
 const visible = ref(false);
+const isMinimized = ref(false);
 const dialogMode = ref<DialogMode>('app_update');
 const setupProgress = ref(0);
 const setupStatusMessage = ref('');
@@ -304,14 +328,18 @@ const updateButtonText = computed(() => {
 });
 
 function handleBackdropClick() {
-  if (!isBusy.value || isDone.value) {
-    close();
+  if (isBusy.value && !isDone.value) {
+    minimize();
+    return;
   }
+  close();
 }
 
 function handleKeydown(e: KeyboardEvent) {
-  if (!visible.value) return;
-  if (e.key === 'Escape' && (!isBusy.value || isDone.value)) {
+  if (!visible.value || isMinimized.value || e.key !== 'Escape') return;
+  if (isBusy.value && !isDone.value) {
+    minimize();
+  } else {
     close();
   }
 }
@@ -335,6 +363,7 @@ onMounted(() => window.addEventListener('keydown', handleKeydown));
 onUnmounted(() => {
   window.removeEventListener('keydown', handleKeydown);
   clearTimersAndListeners();
+  removeBackgroundDialog('update-setup');
 });
 
 async function openTargetFolder(targetDir: string) {
@@ -379,16 +408,22 @@ function markSetupReady() {
   setupStatusMessage.value = 'Quran Recite Studio is ready!';
   window.dispatchEvent(new CustomEvent('quran-engine-ready'));
   if (autoCloseTimer !== null) clearTimeout(autoCloseTimer);
+  const closeDelayMs = isMinimized.value ? 2600 : 1200;
   autoCloseTimer = setTimeout(() => {
     autoCloseTimer = null;
     close();
     // Automatically check for app updates right after initial setup (QuranCaption pattern)
     versionService.checkForUpdates();
-  }, 1200);
+  }, closeDelayMs);
 }
 
 function open(mode: DialogMode = 'app_update', options?: { autoStart?: boolean }) {
+  if (isMinimized.value && isBusy.value) {
+    restoreModal();
+    return;
+  }
   clearTimersAndListeners();
+  isMinimized.value = false;
   dialogMode.value = mode;
   visible.value = true;
   errorMessage.value = '';
@@ -404,10 +439,70 @@ function open(mode: DialogMode = 'app_update', options?: { autoStart?: boolean }
   }
 }
 
+function minimize() {
+  visible.value = false;
+  isMinimized.value = true;
+}
+
+function restoreModal() {
+  isMinimized.value = false;
+  visible.value = true;
+}
+
 function close() {
   clearTimersAndListeners();
+  isMinimized.value = false;
   visible.value = false;
+  removeBackgroundDialog('update-setup');
 }
+
+watchEffect(() => {
+  if (!isMinimized.value) {
+    removeBackgroundDialog('update-setup');
+    return;
+  }
+
+  const updateState = versionService.updateState.value;
+  const appUpdateDone = dialogMode.value === 'app_update' && updateState === 'done';
+  const completed = isDone.value || appUpdateDone;
+  const hasErr = Boolean(errorMessage.value);
+  const status = hasErr
+    ? 'error'
+    : completed
+      ? 'done'
+      : isBusy.value
+        ? 'running'
+        : 'idle';
+
+  const title = dialogMode.value === 'app_update'
+    ? (completed ? 'Update ready' : 'Updating Quran Recite Studio')
+    : (completed ? 'Studio setup complete' : hasErr ? 'Setup needs attention' : 'Preparing Studio Engine');
+
+  const subtitle = hasErr
+    ? 'Click to review missing components'
+    : completed
+      ? (dialogMode.value === 'app_update' ? 'Relaunching application…' : 'Quran Recite Studio is ready!')
+      : isBusy.value
+        ? `${currentStatusText.value} · ${currentProgress.value}%`
+        : 'Minimized — click to reopen';
+
+  const percent = completed
+    ? 100
+    : isBusy.value
+      ? currentProgress.value
+      : null;
+
+  upsertBackgroundDialog({
+    id: 'update-setup',
+    title,
+    subtitle,
+    percent,
+    status,
+    canStop: false,
+    onRestore: restoreModal,
+    onDismiss: close,
+  });
+});
 
 async function startUpdate() {
   await versionService.downloadAndInstall();
@@ -567,6 +662,12 @@ defineExpose({
   align-items: center;
   justify-content: space-between;
   padding: 14px 18px 0;
+}
+
+.header-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
 }
 
 .update-badge {

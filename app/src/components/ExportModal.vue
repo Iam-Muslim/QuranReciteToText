@@ -1,5 +1,5 @@
 <template>
-  <div v-if="visible" class="modal-overlay" @click.self="close">
+  <div v-show="visible && !isMinimized" class="modal-overlay" @click.self="handleOverlayClick">
     <div class="export-modal">
       <header class="modal-header">
         <div class="header-left">
@@ -9,7 +9,14 @@
             <span class="modal-subtitle">{{ tab === 'download' ? 'Canonical word timings, exactly as they will be stored' : currentHfRepo }}</span>
           </div>
         </div>
-        <button class="btn-icon" title="Close" @click="close"><X :size="15" /></button>
+        <div class="header-actions">
+          <button type="button" class="btn-icon" title="Minimize to background" aria-label="Minimize to background" @click="minimize">
+            <Minimize2 :size="15" />
+          </button>
+          <button v-if="!isBusy && !isExporting" type="button" class="btn-icon" title="Close" aria-label="Close" @click="close">
+            <X :size="15" />
+          </button>
+        </div>
       </header>
 
       <div class="mode-tabs">
@@ -224,7 +231,11 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref, onMounted, onUnmounted } from 'vue';
+import { computed, ref, watchEffect, onMounted, onUnmounted } from 'vue';
+import {
+  upsertBackgroundDialog,
+  removeBackgroundDialog,
+} from '../services/backgroundDialogs';
 import { projectStore } from '../services/projectStore';
 import {
   exportCanonicalJson,
@@ -245,11 +256,12 @@ import {
   type CloudSyncStrategy,
 } from '../services/cloudDataset';
 import {
-  Download, UploadCloud, X, Copy, Check, FileText, Layers, Loader2,
+  Download, UploadCloud, X, Copy, Check, FileText, Layers, Loader2, Minimize2,
   ExternalLink, ShieldCheck, ShieldAlert, AlertTriangle, CloudCheck, RefreshCw,
 } from 'lucide-vue-next';
 
 const visible = ref(false);
+const isMinimized = ref(false);
 const tab = ref<'download' | 'upload'>('download');
 
 const scope = ref<'current' | 'all'>('current');
@@ -342,6 +354,11 @@ async function copyPreview() {
 }
 
 async function open() {
+  if (isBusy.value || isExporting.value || isMinimized.value) {
+    restoreModal();
+    return;
+  }
+  isMinimized.value = false;
   visible.value = true;
   tab.value = 'download';
   scope.value = activeSurah.value && surahCount.value === 1 ? 'current' : surahCount.value > 1 ? 'all' : 'current';
@@ -362,8 +379,106 @@ async function open() {
 }
 
 function close() {
+  if (isBusy.value || isExporting.value) {
+    minimize();
+    return;
+  }
+  isMinimized.value = false;
   visible.value = false;
+  removeBackgroundDialog('export');
 }
+
+function minimize() {
+  visible.value = false;
+  isMinimized.value = true;
+}
+
+function restoreModal() {
+  isMinimized.value = false;
+  visible.value = true;
+}
+
+function handleOverlayClick() {
+  if (isBusy.value || isExporting.value) {
+    minimize();
+    return;
+  }
+  close();
+}
+
+watchEffect(() => {
+  if (!isMinimized.value) {
+    removeBackgroundDialog('export');
+    return;
+  }
+
+  const running = isUploading.value || isSyncing.value || isExporting.value;
+  const status = running
+    ? 'running'
+    : (error.value && !conflict.value) || conflict.value || syncDecision.value
+      ? 'error'
+      : success.value || syncOk.value
+        ? 'done'
+        : 'idle';
+
+  const title = isUploading.value
+    ? (isCloudOrigin.value ? 'Syncing to Hugging Face' : 'Uploading to Hugging Face')
+    : isSyncing.value
+      ? 'Refetching from Hugging Face'
+      : isExporting.value
+        ? 'Packaging Export'
+        : success.value
+          ? 'Published to Hugging Face'
+          : syncOk.value
+            ? 'Dataset Synced'
+            : conflict.value || syncDecision.value
+              ? 'Sync conflict detected'
+              : error.value
+                ? 'Upload failed'
+                : 'Export & Hugging Face';
+
+  const subtitle = isUploading.value
+    ? (uploadTotalBytes.value > 0
+        ? `${uploadPercent.value}% · ${formatBytes(uploadedBytes.value)} / ${formatBytes(uploadTotalBytes.value)}`
+        : (uploadLabel.value || progress.value || 'Preparing upload…'))
+    : isSyncing.value
+      ? (progress.value || 'Checking Hugging Face dataset…')
+      : isExporting.value
+        ? 'Creating export file…'
+        : success.value
+          ? (uploadedFiles.value.length > 0
+              ? `${uploadedFiles.value.length} file(s) synced to ${uploadedFolder.value}`
+              : 'Already up to date')
+          : syncOk.value
+            ? (syncMessage.value || 'Synced with Hugging Face')
+            : conflict.value || syncDecision.value
+              ? 'Click to review and refetch'
+              : error.value
+                ? error.value
+                : 'Minimized — click to reopen';
+
+  const percent = isUploading.value
+    ? (uploadTotalBytes.value > 0 ? uploadPercent.value : null)
+    : (success.value || syncOk.value)
+      ? 100
+      : null;
+
+  upsertBackgroundDialog({
+    id: 'export',
+    title,
+    subtitle,
+    percent,
+    status,
+    canStop: isUploading.value,
+    onRestore: restoreModal,
+    onStop: cancelUpload,
+    onDismiss: () => {
+      isMinimized.value = false;
+      visible.value = false;
+      resetUpload();
+    },
+  });
+});
 
 /** Desktop: native save dialog. Web: normal browser download. */
 async function saveJson(content: string, filename: string): Promise<boolean> {
@@ -621,10 +736,18 @@ async function startSync(strategy?: CloudSyncStrategy) {
 defineExpose({ open, close });
 
 function handleKeydown(event: KeyboardEvent) {
-  if (visible.value && event.key === 'Escape') close();
+  if (!visible.value || isMinimized.value || event.key !== 'Escape') return;
+  if (isBusy.value || isExporting.value) {
+    minimize();
+  } else {
+    close();
+  }
 }
 onMounted(() => window.addEventListener('keydown', handleKeydown));
-onUnmounted(() => window.removeEventListener('keydown', handleKeydown));
+onUnmounted(() => {
+  window.removeEventListener('keydown', handleKeydown);
+  removeBackgroundDialog('export');
+});
 </script>
 
 <style scoped>
@@ -663,6 +786,7 @@ onUnmounted(() => window.removeEventListener('keydown', handleKeydown));
 }
 
 .header-left { display: flex; align-items: center; gap: 10px; }
+.header-actions { display: flex; align-items: center; gap: 4px; }
 
 .header-icon {
   width: 32px;

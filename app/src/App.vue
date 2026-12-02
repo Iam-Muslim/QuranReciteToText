@@ -53,6 +53,7 @@
     <ExportModal ref="exportModalRef" />
     <AlignmentModal ref="alignmentModalRef" />
     <AudioAttachPrompt />
+    <MinimizedDialogsDock />
     <!-- Desktop-only overlays (unmounted on mobile browser) -->
     <template v-if="isTauri">
       <UpdateModal ref="updateModalRef" />
@@ -94,6 +95,7 @@ import EditWordModal from './components/EditWordModal.vue';
 import ExportModal from './components/ExportModal.vue';
 import AlignmentModal from './components/AlignmentModal.vue';
 import AudioAttachPrompt from './components/AudioAttachPrompt.vue';
+import MinimizedDialogsDock from './components/MinimizedDialogsDock.vue';
 import UpdateModal from './components/UpdateModal.vue';
 import CommandPalette from './components/CommandPalette.vue';
 import HotkeyCheatSheet from './components/HotkeyCheatSheet.vue';
