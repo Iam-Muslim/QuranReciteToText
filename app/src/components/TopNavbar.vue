@@ -538,10 +538,18 @@ onUnmounted(() => {
 .nav-center-ayah {
   position: absolute;
   left: 50%;
-  transform: translateX(-50%);
+  /* Centred on the header instead of its own (now taller) box. */
+  top: 50%;
+  transform: translate(-50%, -50%);
   font-family: var(--font-quran);
   font-size: 14.5px;
-  line-height: 1;
+  /* Amiri Quran draws ascenders and descenders well outside one em, so
+     `line-height: 1` gave the glyphs less room than they need and
+     `overflow: hidden` (kept for the ellipsis) cut their bottoms off.
+     `normal` uses the font's own metrics, and the padding leaves a little
+     more room for the deepest descenders. */
+  line-height: normal;
+  padding: 2px 0;
   color: var(--text-muted);
   white-space: nowrap;
   overflow: hidden;

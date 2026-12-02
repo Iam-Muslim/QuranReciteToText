@@ -6,7 +6,7 @@ Ultra-fast forced alignment with Zipformer lookahead compensation and adaptive V
 from __future__ import annotations
 
 import math
-from typing import Any, Optional, List, Dict, Tuple
+from typing import Any, Optional, List, Dict, Set, Tuple
 import numpy as np
 
 import config
@@ -548,121 +548,207 @@ def _apply_acoustic_held_blank_refinement(
                     raw_ends[n - 1] = ext_end
 
 
-def _find_held_onset_split(
-    sub_logmel: np.ndarray,
-    sub_rms: np.ndarray,
-    speech_p85: float,
-) -> Optional[int]:
-    """Finds an early onset->plateau split inside an active inter-peak span.
+_MADD_VOWEL_SPECS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+    ("\u064e", ("ا", "اا", "اااا", "ااااا", "اااااا", "ااۜ")),
+    ("\u064f", ("ۥ", "ۥۥ", "ۥۥۥۥ", "ۥۥۥۥۥ", "ۥۥۥۥۥۥ")),
+    ("\u0650", ("ۦ", "ۦۦ", "ۦۦۦۦ", "ۦۦۦۦۦ", "ۦۦۦۦۦۦ")),
+)
+_GEMINATE_EXTRA_FAMILIES: Dict[str, Tuple[str, ...]] = {
+    "م": ("ممم", "۾۾۾"),
+    "ن": ("ننن", "ںںں"),
+    "و": ("و", "وو", "ووو", "ۥۥ"),
+    "ي": ("ي", "يي", "ييي", "ۦۦ"),
+}
 
-    When the CTC model suppresses a sustained letter (e.g. Madd, Ghunnah, Shaddah,
-    Madd Leen, or any held consonant/vowel) until its release peak, the preceding
-    token's peak marks a short onset (`sub_logmel[0]`), after which the audio
-    transitions early into a cohesive plateau matching the pre-release frames
-    (`sub_logmel[-2:]`). Returns the split offset in frames, or ``None`` if the
-    span instead belongs to the preceding token up to the next onset.
+
+def _build_held_family_tables(
+    token2id: Dict[str, int],
+) -> Tuple[Dict[int, List[int]], Set[int], Dict[int, str]]:
+    """Builds phonetic equivalence families and sustained/Madd metadata from `token2id`.
+
+    Zipformer often fires shorter or unvoweled variants (e.g. `ۦۦ` before `ۦۦۦۦ`,
+    `لل` before `للَ`, or `۾۾۾` before `ممممَ`) early during a sustained hold before
+    the full token spikes at release. Grouping those phonetic equivalents prevents
+    early hold frames from being attributed to the preceding phoneme.
     """
-    n_frames = len(sub_logmel)
-    if n_frames < 7:
-        return None
+    families: Dict[int, List[int]] = {}
+    sustained_ids: Set[int] = set()
+    long_madd_vowel: Dict[int, str] = {}
+
+    for vowel_mark, madd_tokens in _MADD_VOWEL_SPECS:
+        grp = [token2id[t] for t in madd_tokens if t in token2id]
+        for tid in grp:
+            families[tid] = grp
+            sustained_ids.add(tid)
+        for tok in madd_tokens:
+            if len(tok) >= 4 and tok in token2id:
+                long_madd_vowel[token2id[tok]] = vowel_mark
+
+    for tok, tid in token2id.items():
+        if tok.startswith("<"):
+            continue
+        is_gem = len(tok) >= 2 and tok[0] == tok[1]
+        if is_gem or ("ں" in tok) or ("۾" in tok):
+            sustained_ids.add(tid)
+        if tid in families or not is_gem:
+            continue
+
+        base = tok[0]
+        grp = [tid]
+        candidates = (base, base * 2, base * 3) + _GEMINATE_EXTRA_FAMILIES.get(base, ())
+        for extra in candidates:
+            extra_id = token2id.get(extra)
+            if extra_id is not None and extra_id not in grp:
+                grp.append(extra_id)
+        if len(grp) > 1:
+            families[tid] = grp
+
+    return families, sustained_ids, long_madd_vowel
+
+
+def _is_pause_gap_between(
+    rms_db: np.ndarray,
+    speech_p85: float,
+    split_f: int,
+    limit: int,
+    lookahead: float,
+    is_sustained: bool,
+) -> bool:
+    """Returns True if `[split_f, limit)` crosses an un-VADed breath/silence gap."""
+    n_rms = len(rms_db)
+    if n_rms == 0:
+        return False
+    a0 = max(0, min(n_rms - 1, int(round(split_f - lookahead))))
+    a1 = max(a0 + 1, min(n_rms, int(round(limit - lookahead))))
+    sub_rms = rms_db[a0:a1]
+    if len(sub_rms) < 5:
+        return False
 
     pause_thresh = speech_p85 - 14.0
-    if float(np.min(sub_rms)) < pause_thresh - 4.0 and float(np.mean(sub_rms < pause_thresh)) > 0.15:
+    if int(np.sum(sub_rms < pause_thresh)) >= 5 and float(np.min(sub_rms)) < pause_thresh - 4.0:
+        return True
+    if not is_sustained:
+        interior = sub_rms[1:-1] if len(sub_rms) >= 6 else sub_rms
+        if float(np.median(interior)) < speech_p85 - 9.0 or int(np.sum(interior < speech_p85 - 12.0)) >= 4:
+            return True
+    return False
+
+
+def _find_logprob_held_split(
+    lp_span: np.ndarray,
+    rs_k: int,
+    rs0: int,
+    id0: int,
+    id1: int,
+    tok0_str: str,
+    blank_id: int,
+    families: Dict[int, List[int]],
+    sustained_ids: Set[int],
+    long_madd_vowel: Dict[int, str],
+    min_sustained_held: int = 3,
+    min_other_held: int = 8,
+) -> Optional[int]:
+    """Finds optimal CTC family boundary offset in `[rs0, limit)` or `None` if no held split."""
+    span = lp_span.shape[0]
+    g0 = families.get(id0, [id0])
+    g1 = families.get(id1, [id1])
+    if set(g0) == set(g1):
+        g0, g1 = [id0], [id1]
+
+    lp0 = np.max(lp_span[:, g0], axis=1).astype(np.float64)
+    lp1 = np.max(lp_span[:, g1], axis=1).astype(np.float64)
+    pref = np.cumsum(lp1 - lp0)
+
+    # Keep >=2 frames (80ms) for token k's onset unless k already gained frames earlier.
+    min_k_frames = 1 if rs_k < rs0 else 2
+    if min_k_frames >= span:
         return None
 
-    left_proto = sub_logmel[0]
-    right_proto = np.mean(sub_logmel[-2:], axis=0)
-    if float(np.linalg.norm(left_proto - right_proto)) <= 2.5:
-        return None
+    best_off = min_k_frames + int(np.argmin(pref[min_k_frames - 1 :]))
+    held_len = span - best_off
+    # Sustained tokens (Madd, Ghunnah, Geminates) can safely claim >=120ms (3 frames);
+    # normal tokens require >305ms encoder right context (>=8 frames) to avoid lookahead lead.
+    req_held = min_sustained_held if (id1 in sustained_ids) else min_other_held
+    gain = float(pref[-1] - pref[best_off - 1])
+    if held_len >= req_held and gain > 0.0:
+        return rs0 + best_off
 
-    d_left = np.linalg.norm(sub_logmel - left_proto, axis=1)
-    d_right = np.linalg.norm(sub_logmel - right_proto, axis=1)
-    pref = np.cumsum(d_left - d_right, dtype=np.float64)
+    # When a short CV carries the same vowel into a long Madd (e.g. `بَ -> اااا`),
+    # Zipformer can keep `lp[t, id0]` marginally above `lp[t, id1]` inside a long `<blank>`
+    # plateau even after `id0` has finished firing (`lp[t, id0] < -4.0`).
+    req_vowel = long_madd_vowel.get(id1)
+    if req_vowel is not None and id0 not in sustained_ids and req_vowel in tok0_str and span >= 10:
+        sub_lp0 = lp_span[:, id0]
+        blank_lp = lp_span[:, blank_id]
+        off = 3
+        while off < span and (float(sub_lp0[off]) >= -4.0 or float(blank_lp[off]) < -0.5):
+            off += 1
+        if span - off >= 5:
+            return rs0 + off
 
-    min_split = 1 if n_frames >= 8 else 2
-    max_split = int(0.45 * n_frames)
-    hi_search = min(n_frames - 4, max_split - 1)
-    if hi_search < min_split - 1:
-        return None
-
-    # Maximize (diff[s:].sum() - diff[:s].sum()) == total_sum - 2 * pref[s - 1].
-    window = pref[min_split - 1 : hi_search + 1]
-    best_s = min_split + int(np.argmin(window))
-    if (n_frames - best_s) < 5:
-        return None
-
-    seg_right = sub_logmel[best_s : max(best_s + 1, n_frames - 1)]
-    med_d_right = float(np.median(np.linalg.norm(seg_right - right_proto, axis=1)))
-    med_d_left = float(np.median(np.linalg.norm(seg_right - left_proto, axis=1)))
-    med_self = float(np.median(np.linalg.norm(seg_right - np.median(seg_right, axis=0), axis=1)))
-    right_win_frac = float(np.mean(d_right[best_s:] < d_left[best_s:]))
-
-    if n_frames < 10:
-        max_med_right, min_ratio = 5.5, 1.85
-    elif n_frames < 14:
-        max_med_right, min_ratio = 5.5, 1.40
-    else:
-        max_med_right, min_ratio = 7.0, 1.20
-
-    ratio = med_d_left / max(med_d_right, 0.5)
-    if (
-        right_win_frac >= 0.70
-        and med_d_right <= max_med_right
-        and (med_d_left - med_d_right) > 1.0
-        and ratio >= min_ratio
-        and med_self <= 4.5
-    ):
-        return best_s
     return None
 
 
-def _apply_held_blank_attribution(
+def _apply_logprob_held_blank_attribution(
     raw_starts: np.ndarray,
     raw_ends: np.ndarray,
+    logprobs_matrix: np.ndarray,
+    token_ids: np.ndarray,
+    target_phonemes: List[PhonemeToken],
+    token2id: Dict[str, int],
+    blank_id: int,
     audio_pcm: Optional[np.ndarray],
     total_frames: int,
     lookahead: float,
     frame_step: float = FRAME_STEP,
 ) -> None:
-    """Reassigns sustained pre-release `<blank>` plateaus from token `k` to held token `k+1`."""
+    """Reassigns pre-release `<blank>` plateaus from token `k` to held token `k+1` via CTC logprobs."""
     n = len(raw_starts)
-    if n < 2 or audio_pcm is None or len(audio_pcm) == 0:
+    if n < 2 or logprobs_matrix is None or len(logprobs_matrix) == 0:
         return
 
-    logmel = _extract_40ms_logmel(audio_pcm, 0, total_frames, frame_step=frame_step, sample_rate=SAMPLE_RATE)
-    if logmel is None or len(logmel) < 7:
-        return
-    rms_db = _compute_frame_rms_db(audio_pcm, frame_step=frame_step, sample_rate=SAMPLE_RATE)
-    if len(rms_db) < 7:
-        return
+    families, sustained_ids, long_madd_vowel = _build_held_family_tables(token2id)
+    if audio_pcm is not None and len(audio_pcm) > 0:
+        rms_db = _compute_frame_rms_db(audio_pcm, frame_step=frame_step, sample_rate=SAMPLE_RATE)
+        speech_p85 = float(np.percentile(rms_db, 85)) if len(rms_db) > 0 else -20.0
+    else:
+        rms_db = np.zeros(0, dtype=np.float32)
+        speech_p85 = -20.0
 
-    n_ac = min(len(logmel), len(rms_db))
-    speech_p85 = float(np.percentile(rms_db[:n_ac], 85))
     orig_starts = raw_starts.copy()
-
     for k in range(n - 1):
         rs0 = int(orig_starts[k])
         rs1 = int(orig_starts[k + 1])
         if rs0 < 0 or raw_ends[k] < 0 or rs1 <= rs0:
             continue
         limit = int(min(rs1, total_frames))
-        if int(raw_ends[k]) != limit:
-            # Stopped at an acoustic pause/silence valley; keep the pause trim intact.
+        if int(raw_ends[k]) != limit or (limit - rs0) < 5:
+            # Either trimmed at an acoustic pause valley or too short to split.
             continue
 
-        a0 = max(0, min(n_ac - 1, int(round(rs0 - lookahead))))
-        a1 = max(a0 + 1, min(n_ac, int(round(rs1 - lookahead))))
-        if (a1 - a0) < 7:
+        id0, id1 = int(token_ids[k]), int(token_ids[k + 1])
+        if id0 == id1 or id0 == blank_id or id1 == blank_id:
             continue
 
-        split = _find_held_onset_split(logmel[a0:a1], rms_db[a0:a1], speech_p85)
-        if split is None:
+        split_f = _find_logprob_held_split(
+            lp_span=logprobs_matrix[rs0:limit],
+            rs_k=int(raw_starts[k]),
+            rs0=rs0,
+            id0=id0,
+            id1=id1,
+            tok0_str=target_phonemes[k].phoneme or "",
+            blank_id=blank_id,
+            families=families,
+            sustained_ids=sustained_ids,
+            long_madd_vowel=long_madd_vowel,
+        )
+        if split_f is None or not (rs0 < split_f < limit):
+            continue
+        if _is_pause_gap_between(rms_db, speech_p85, split_f, limit, lookahead, id1 in sustained_ids):
             continue
 
-        split_lpf = int(round(a0 + split + lookahead))
-        if (rs0 + 1) <= split_lpf <= (limit - 1):
-            raw_ends[k] = split_lpf
-            raw_starts[k + 1] = split_lpf
+        raw_ends[k] = split_f
+        raw_starts[k + 1] = split_f
 
 
 def _finalize_aligned_times(
@@ -942,10 +1028,16 @@ class CtcViterbiAligner:
             target_phonemes=target_phonemes,
         )
 
+        raw_starts_pre = raw_starts.copy()
         if held_attr and n > 0:
-            _apply_held_blank_attribution(
+            _apply_logprob_held_blank_attribution(
                 raw_starts=raw_starts,
                 raw_ends=raw_ends,
+                logprobs_matrix=lp,
+                token_ids=token_ids,
+                target_phonemes=target_phonemes,
+                token2id=token2id,
+                blank_id=b_id,
                 audio_pcm=audio_pcm,
                 total_frames=total_frames,
                 lookahead=lookahead,
@@ -961,6 +1053,15 @@ class CtcViterbiAligner:
             audio_pcm=audio_pcm,
             target_phonemes=target_phonemes,
         )
+        if held_attr and n > 0:
+            # Preserve baseline post-pause acoustic pullbacks for tokens whose
+            # start frame was not moved by held-blank attribution (shortening k's
+            # end earlier must not alter k's post-pause onset pullback).
+            for k in range(n):
+                if raw_starts[k] == raw_starts_pre[k] and abs(s_secs[k] - base_s_secs[k]) > 1e-4:
+                    prev_e = 0.0 if k == 0 else e_secs[k - 1]
+                    if prev_e - 1e-4 <= base_s_secs[k] <= e_secs[k] + 1e-4:
+                        s_secs[k] = min(e_secs[k], max(prev_e, base_s_secs[k]))
         pk_secs = np.maximum(0.0, (peak_frames.astype(np.float64) - lookahead) * actual_frame_step)
 
         # Output PhonemeToken construction

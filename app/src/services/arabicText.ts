@@ -1,10 +1,10 @@
 /**
  * Quran text reaches the studio from several sources (Uthmani exports, IndoPak
- * spelling, aligner output). Some of them use codepoints the bundled KFGQPC
+ * spelling, aligner output). Some of them use codepoints the bundled Amiri Quran
  * fonts do not contain:
  *
  *  - private-use marks (U+E000–U+F8FF) used by IndoPak/Quran-com texts,
- *  - Arabic Extended-A marks (U+08F1, U+08F2) the Hafs font has no glyph for,
+ *  - Arabic Extended-A marks (U+08F1, U+08F2) the Amiri Quran font has no glyph for,
  *  - Arabic presentation forms (U+FE8D/FE8E …) and zero-width spaces that
  *    break joining,
  *  - structural markers such as rub-el-hizb (U+06DE), which the font draws as a

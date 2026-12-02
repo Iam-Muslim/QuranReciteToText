@@ -1,0 +1,207 @@
+{
+  "audio_duration_seconds": 263.706,
+  "recovery_summary": {
+    "recovery_time_seconds": 10.427,
+    "scanned_gaps_count": 22,
+    "speech_holes_detected": 3,
+    "recovered_events_count": 3,
+    "recovered_phonemes_count": 22,
+    "energy_threshold_db": -55.0,
+    "min_hole_duration_s": 1.4
+  },
+  "recovery_events": [
+    {
+      "event_id": 1,
+      "gap_start": 123.2,
+      "gap_end": 126.32,
+      "gap_duration": 3.12,
+      "padded_start": 123.04,
+      "padded_end": 126.56,
+      "energy_db": -12.3,
+      "recovered_text": "ءِللَااحَمِۦۦمَ",
+      "phoneme_count": 7,
+      "recovered_phonemes": [
+        {
+          "phoneme": "ءِ",
+          "start": 124.12,
+          "end": 124.16,
+          "duration": 0.04,
+          "confidence": 1.0
+        },
+        {
+          "phoneme": "للَ",
+          "start": 124.48,
+          "end": 124.52,
+          "duration": 0.04,
+          "confidence": 1.0
+        },
+        {
+          "phoneme": "اا",
+          "start": 124.6,
+          "end": 124.64,
+          "duration": 0.04,
+          "confidence": 1.0
+        },
+        {
+          "phoneme": "حَ",
+          "start": 124.8,
+          "end": 124.84,
+          "duration": 0.04,
+          "confidence": 1.0
+        },
+        {
+          "phoneme": "مِ",
+          "start": 125.0,
+          "end": 125.08,
+          "duration": 0.08,
+          "confidence": 1.0
+        },
+        {
+          "phoneme": "ۦۦ",
+          "start": 125.2,
+          "end": 125.24,
+          "duration": 0.04,
+          "confidence": 1.0
+        },
+        {
+          "phoneme": "مَ",
+          "start": 125.44,
+          "end": 125.48,
+          "duration": 0.04,
+          "confidence": 1.0
+        }
+      ]
+    },
+    {
+      "event_id": 2,
+      "gap_start": 150.76,
+      "gap_end": 152.24,
+      "gap_duration": 1.48,
+      "padded_start": 150.6,
+      "padded_end": 152.48,
+      "energy_db": -14.1,
+      "recovered_text": "فَذُۥۥقُۥۥ",
+      "phoneme_count": 5,
+      "recovered_phonemes": [
+        {
+          "phoneme": "فَ",
+          "start": 151.2,
+          "end": 151.24,
+          "duration": 0.04,
+          "confidence": 1.0
+        },
+        {
+          "phoneme": "ذُ",
+          "start": 151.44,
+          "end": 151.48,
+          "duration": 0.04,
+          "confidence": 1.0
+        },
+        {
+          "phoneme": "ۥۥ",
+          "start": 151.64,
+          "end": 151.68,
+          "duration": 0.04,
+          "confidence": 1.0
+        },
+        {
+          "phoneme": "قُ",
+          "start": 151.84,
+          "end": 151.88,
+          "duration": 0.04,
+          "confidence": 1.0
+        },
+        {
+          "phoneme": "ۥۥ",
+          "start": 152.04,
+          "end": 152.08,
+          "duration": 0.04,
+          "confidence": 1.0
+        }
+      ]
+    },
+    {
+      "event_id": 3,
+      "gap_start": 172.08,
+      "gap_end": 175.52,
+      "gap_duration": 3.44,
+      "padded_start": 171.92,
+      "padded_end": 175.76,
+      "energy_db": -10.3,
+      "recovered_text": "كَوَااعِبَءَترَاابَ",
+      "phoneme_count": 10,
+      "recovered_phonemes": [
+        {
+          "phoneme": "كَ",
+          "start": 172.28,
+          "end": 172.32,
+          "duration": 0.04,
+          "confidence": 0.99
+        },
+        {
+          "phoneme": "وَ",
+          "start": 172.48,
+          "end": 172.52,
+          "duration": 0.04,
+          "confidence": 1.0
+        },
+        {
+          "phoneme": "اا",
+          "start": 172.68,
+          "end": 172.72,
+          "duration": 0.04,
+          "confidence": 1.0
+        },
+        {
+          "phoneme": "عِ",
+          "start": 172.84,
+          "end": 172.92,
+          "duration": 0.08,
+          "confidence": 1.0
+        },
+        {
+          "phoneme": "بَ",
+          "start": 173.04,
+          "end": 173.08,
+          "duration": 0.04,
+          "confidence": 1.0
+        },
+        {
+          "phoneme": "ءَ",
+          "start": 173.24,
+          "end": 173.28,
+          "duration": 0.04,
+          "confidence": 1.0
+        },
+        {
+          "phoneme": "ت",
+          "start": 173.4,
+          "end": 173.44,
+          "duration": 0.04,
+          "confidence": 1.0
+        },
+        {
+          "phoneme": "رَ",
+          "start": 173.56,
+          "end": 173.6,
+          "duration": 0.04,
+          "confidence": 1.0
+        },
+        {
+          "phoneme": "اا",
+          "start": 173.84,
+          "end": 173.88,
+          "duration": 0.04,
+          "confidence": 1.0
+        },
+        {
+          "phoneme": "بَ",
+          "start": 174.12,
+          "end": 174.16,
+          "duration": 0.04,
+          "confidence": 1.0
+        }
+      ]
+    }
+  ]
+}

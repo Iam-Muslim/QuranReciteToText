@@ -618,11 +618,6 @@ html[data-theme='light'] .badge-issue.critical {
   border-color: var(--accent-primary) !important;
 }
 
-.word-karaoke-active .word-uthmani-text {
-  color: var(--text-main) !important;
-  font-weight: 600;
-}
-
 .word-selected {
   border-color: var(--accent-primary) !important;
   background: var(--accent-subtle) !important;
@@ -634,19 +629,9 @@ html[data-theme='light'] .word-karaoke-active {
   border-color: #d97706 !important;
 }
 
-html[data-theme='light'] .word-karaoke-active .word-uthmani-text {
-  color: #78350f !important;
-  font-weight: 600;
-}
-
 html[data-theme='light'] .word-selected {
   border-color: var(--accent-primary) !important;
   background: rgba(37, 99, 235, 0.10) !important;
-}
-
-html[data-theme='light'] .word-selected .word-uthmani-text {
-  color: #1e3a8a !important;
-  font-weight: 600;
 }
 
 .word-edited {

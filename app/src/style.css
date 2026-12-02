@@ -1,7 +1,7 @@
 /* ============================================================
    Self-hosted fonts — 100% offline (no Google Fonts requests)
    UI: Cairo (variable) · Numbers/timecodes: JetBrains Mono ·
-   Quran text: KFGQPC Hafs
+   Quran text: Amiri Quran (the only Quran font)
    ============================================================ */
 @font-face {
   font-family: 'Cairo';
@@ -40,15 +40,8 @@
   font-style: normal;
   font-display: swap;
 }
-@font-face {
-  font-family: 'KFGQPC Hafs';
-  src: url('/fonts/Hafs.ttf') format('truetype');
-  font-display: swap;
-}
-
-/* Amiri Quran draws the Uthmani silent-letter zeros (U+06DF ۟, U+06E0 ۠) as the
-   small zeros they are; the KFGQPC Hafs/Extended builds paint them as a large
-   circle that reads as a stray glyph. */
+/* Amiri Quran is the only Quran font: it draws the Uthmani silent-letter zeros
+   (U+06DF ۟, U+06E0 ۠) as the small zeros they are. */
 @font-face {
   font-family: 'Amiri Quran';
   src: url('/fonts/AmiriQuran.woff2') format('woff2');
@@ -141,12 +134,9 @@
 
   /* --- Fonts --- */
   --font-ui: 'Cairo', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-  /* Quranic text: the bundled Hafs face first, then installed Uthmani/naskh
-     faces that carry the full mark inventory, then a generic serif. */
-  /* Amiri Quran first: it renders the Uthmani marks (۟ ۠ ۥ ۦ) at the right size.
-     The KFGQPC fonts stay as fallback for anything Amiri does not cover. */
-  --font-quran: 'Amiri Quran', 'KFGQPC Hafs', 'KFGQPC HafsEx1 Uthmanic Script', 'Scheherazade New', 'Noto Naskh Arabic', 'Traditional Arabic', serif;
-  --font-arabic: 'Amiri Quran', 'KFGQPC Hafs', 'KFGQPC HafsEx1 Uthmanic Script', 'Scheherazade New', 'Noto Naskh Arabic', 'Traditional Arabic', serif;
+  /* Quranic text: the bundled Amiri Quran face only. */
+  --font-quran: 'Amiri Quran', serif;
+  --font-arabic: 'Amiri Quran', serif;
   --font-mono: 'JetBrains Mono', 'SF Mono', Consolas, monospace;
 
   /* --- Type scale --- */
@@ -553,8 +543,17 @@ html[data-theme='light'] .arabic-quran-text::selection {
   border-color: var(--border-subtle);
 }
 
-/* Subtle karaoke highlight */
-.quran-word-item.active-karaoke,
+/* Karaoke highlight — the same green the phoneme inspector uses for the
+   word being recited, so the mushaf, the verse list and the phoneme view all
+   light the word the same way. */
+.quran-word-item.active-karaoke {
+  background: rgba(16, 185, 129, 0.15) !important;
+  border-color: var(--emerald-primary) !important;
+  color: var(--text-main) !important;
+  border-radius: var(--radius-xs);
+}
+
+/* Clicked word: a seek target, not the word being recited */
 .quran-word-item.is-selected {
   background: var(--accent-subtle) !important;
   border-color: transparent !important;
@@ -562,8 +561,14 @@ html[data-theme='light'] .arabic-quran-text::selection {
   border-radius: var(--radius-xs);
 }
 
-/* Light mode word highlight — soft warm amber illumination */
-html[data-theme='light'] .quran-word-item.active-karaoke,
+/* Light mode: same emerald highlight as the phoneme view's active word */
+html[data-theme='light'] .quran-word-item.active-karaoke {
+  background: #d1fae5 !important;
+  color: #064e3b !important;
+  border-color: var(--emerald-primary) !important;
+  font-weight: 600;
+}
+
 html[data-theme='light'] .quran-word-item.is-selected {
   background: rgba(217, 119, 6, 0.14) !important;
   color: #78350f !important;

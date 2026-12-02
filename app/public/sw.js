@@ -18,7 +18,7 @@ const STATIC_ASSETS = [
   '/fonts/JetBrainsMono-400.woff2',
   '/fonts/JetBrainsMono-500.woff2',
   '/fonts/JetBrainsMono-600.woff2',
-  '/fonts/Hafs.ttf'
+  '/fonts/AmiriQuran.woff2'
 ];
 
 const QURAN_MUSHAF_ASSETS = [

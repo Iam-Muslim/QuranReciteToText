@@ -272,7 +272,7 @@ function applyHighlight() {
 let focusedAyahEl: HTMLElement | null = null;
 function applyAyahFocus() {
   const ayahNum = projectStore.activeAyahNumber.value;
-  const next = ayahNum ? document.getElementById(`ayah_block_${ayahNum}`) : null;
+  const next = ayahNum ? ayahElement(ayahNum) : null;
   if (next === focusedAyahEl) return;
   focusedAyahEl?.classList.remove('ayah-focused');
   focusedAyahEl = next;
@@ -289,8 +289,7 @@ function scheduleFollowScroll(word: AlignedWord) {
     pendingScrollWord = null;
     if (!target) return;
     if (!projectStore.autoScrollMushaf.value) return;
-    if (projectStore.viewMode.value !== 'mushaf_page') return;
-    const el = wordElement(target);
+    const el = activeWordElement(target);
     if (el) {
       keepInComfortZone(el);
       return;
@@ -315,8 +314,19 @@ function keepInComfortZone(el: HTMLElement | null) {
   root.scrollTop = Math.max(0, root.scrollTop + delta);
 }
 
-function wordElement(word: AlignedWord): HTMLElement | null {
-  return document.getElementById(`word_el_${wordDomKey(word)}`);
+/**
+ * The element that shows a word in the view that is currently open: the mushaf
+ * spans, the Ayah Studio rows, or the phoneme inspector word blocks. Following
+ * the playhead has to resolve through here, because each view gives the same
+ * word a different element.
+ */
+function activeWordElement(word: AlignedWord): HTMLElement | null {
+  const key = wordDomKey(word);
+  if (projectStore.viewMode.value === 'phoneme_inspector') {
+    return document.querySelector<HTMLElement>(`[data-ph-word="${key}"]`);
+  }
+  return document.getElementById(`word_el_${key}`)
+    || document.getElementById(`verse_word_el_${key}`);
 }
 
 function ayahElement(ayahNum: string | number): HTMLElement | null {

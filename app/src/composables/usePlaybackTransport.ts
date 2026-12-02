@@ -2,6 +2,7 @@ import { ref, type Ref } from 'vue';
 import WaveSurfer from 'wavesurfer.js';
 import MinimapPlugin from 'wavesurfer.js/dist/plugins/minimap.esm.js';
 import { projectStore } from '../services/projectStore';
+import { drawPeakEnvelope, type WaveformChannelData } from '../components/waveform/peakEnvelope';
 import { isTauriEnvironment, getAudioStreamUrl, getAudioWaveform, getDuration } from '../services/api';
 import { isRemoteAudioUrl, planAudioLoad, probeRemoteAudioDuration } from '../services/audioStream';
 import type { AlignedWord } from '../types/aligner';
@@ -197,7 +198,6 @@ export function usePlaybackTransport(
   // not want. We drive the scroll ourselves from the single playback clock:
   // the cursor never leaves the middle band, and once it reaches the right edge
   // of that band the timeline glides with it (one native scroll per frame).
-  const FOLLOW_LEFT = 0.32;
   const FOLLOW_RIGHT = 0.58;
   /** Suppresses following briefly after the user scrolls the timeline by hand. */
   let followResumeAt = 0;
@@ -215,7 +215,10 @@ export function usePlaybackTransport(
     const px = t * zoomLevel.value;
     const scroll = wavesurfer.getScroll();
     const offset = px - scroll;
-    if (offset >= vp * FOLLOW_LEFT && offset <= vp * FOLLOW_RIGHT) return;
+    // Pan only once the cursor reaches the right edge of the band. Panning back
+    // for a cursor left of it dragged a manual click away from the spot that
+    // was clicked, so the cursor always ended up parked mid-screen.
+    if (offset <= vp * FOLLOW_RIGHT) return;
 
     // Fractional scroll: rounding to whole pixels makes the whole timeline (and
     // every line inside it) step once per pixel instead of gliding.
@@ -234,11 +237,9 @@ export function usePlaybackTransport(
     currentTime.value = target;
     projectStore.updateCurrentTime(target, true);
     updatePlayheadDirect(target);
-    // Place the cursor back inside the comfort band so playback resumes smoothly.
-    if (isPlaying.value) {
-      wavesurfer.setScroll(Math.max(0, target * zoomLevel.value - viewportClientWidth.value * FOLLOW_RIGHT));
-      syncTrackScroll();
-    }
+    // Leave the view where it is. Re-centring the scroll here pulled the cursor
+    // away from the clicked spot; playback pans it only when it reaches the
+    // right edge of the comfort band (see followPlayhead).
   }
 
   function startPlaybackClock() {
@@ -427,6 +428,36 @@ export function usePlaybackTransport(
     }
   }
 
+  // --- Peak-envelope waveform ----------------------------------------------
+  // The drawn buffer is tracked explicitly: a peaks-only load has no decoded
+  // audio to measure, so normalisation has to come from the buffer being drawn
+  // (one global peak, never per canvas slice, or amplitude would jump at seams).
+  let renderSourceBuffer: AudioBuffer | null = null;
+  let peakScaleBuffer: AudioBuffer | null = null;
+  let peakScale = 1;
+
+  /** 1 / loudest sample, the scale WaveSurfer's `normalize` applies. */
+  function peakScaleFor(buffer: AudioBuffer | null | undefined): number {
+    if (!buffer) return 1;
+    if (buffer === peakScaleBuffer) return peakScale;
+    let loudest = 0;
+    for (let channel = 0; channel < buffer.numberOfChannels; channel++) {
+      const samples = buffer.getChannelData(channel);
+      for (let index = 0; index < samples.length; index++) {
+        const value = Math.abs(samples[index]);
+        if (value > loudest) loudest = value;
+      }
+    }
+    peakScaleBuffer = buffer;
+    peakScale = loudest > 0 ? 1 / loudest : 1;
+    return peakScale;
+  }
+
+  function renderPeakEnvelope(data: WaveformChannelData, ctx: CanvasRenderingContext2D) {
+    const buffer = renderSourceBuffer ?? wavesurfer?.getDecodedData() ?? null;
+    drawPeakEnvelope(data, ctx, peakScaleFor(buffer));
+  }
+
   function initWaveSurfer() {
     if (!waveformMount.value) return;
 
@@ -467,6 +498,18 @@ export function usePlaybackTransport(
       // WaveSurfer normalises against the whole buffer, not the viewport, so the
       // scale stays stable while scrolling and quiet recitations stay visible.
       normalize: true,
+      // Audacity/Audition-style rendering: the min/max peak envelope filled and
+      // mirrored around zero, with the RMS core inside it, instead of
+      // WaveSurfer's one-point-per-sample line.
+      renderFunction: renderPeakEnvelope,
+      // Never stretch a short surah to the window. WaveSurfer's default
+      // (fillParent) widens the timeline to the viewport whenever
+      // duration * minPxPerSec is narrower than it, so the real scale became
+      // viewportWidth / duration while the word lanes and the playhead still
+      // used zoomLevel. A click then landed on the wrong time (and the cursor
+      // sat at the middle of the screen), which is the bug being fixed: with
+      // fillParent off, one second is zoomLevel pixels everywhere.
+      fillParent: false,
       minPxPerSec: zoomLevel.value,
       // Follow is driven by the playback clock (see followPlayhead) so the
       // cursor stays in the comfort band instead of snapping at the edge.
@@ -544,6 +587,33 @@ export function usePlaybackTransport(
       updatePlayheadDirect(t);
     });
 
+    // A click or a drag maps the pointer to a time. Show that time at once:
+    // WaveSurfer debounces its own seek by 200 ms while paused, so the visible
+    // cursor only moved in steps instead of sticking to the mouse.
+    const showPointerTime = (t: number) => {
+      if (!Number.isFinite(t)) return;
+      const total = duration.value;
+      const clamped = total > 0 ? Math.min(Math.max(0, t), total) : Math.max(0, t);
+      updatePlayheadDirect(clamped);
+    };
+
+    wavesurfer.on('dragstart', () => {
+      // Scrubbing by hand: do not let the follow band fight the mouse.
+      pauseFollow(4000);
+    });
+
+    // A plain click only moves the cursor: the view stays, and following keeps
+    // working, so it must not be paused here.
+    wavesurfer.on('interaction', (t: number) => {
+      showPointerTime(t);
+    });
+
+    wavesurfer.on('drag', (relativeX: number) => {
+      pauseFollow(4000);
+      const total = duration.value;
+      if (total > 0) showPointerTime(relativeX * total);
+    });
+
     wavesurfer.on('ready', () => {
       hasAudioLoaded.value = true;
       persistDecodedPeaks();
@@ -611,7 +681,11 @@ export function usePlaybackTransport(
   async function renderPeaks(peaks: number[], seconds: number) {
     if (!wavesurfer || !(seconds > 0)) return;
     try {
-      await wavesurfer.getRenderer().render(peaksToBuffer(peaks, seconds));
+      const buffer = peaksToBuffer(peaks, seconds);
+      // A peaks-only load never decodes audio, so the renderer normalises
+      // against this synthetic buffer instead of the audio element.
+      renderSourceBuffer = buffer;
+      await wavesurfer.getRenderer().render(buffer);
     } catch (error) {
       console.warn('Could not draw the waveform from peaks:', error);
     }
@@ -766,6 +840,8 @@ export function usePlaybackTransport(
     if (inFlightLoadUrl === streamUrl) return;
     inFlightLoadUrl = streamUrl;
     currentlyLoadedAudioUrl = streamUrl;
+    // A real audio load must normalise against its own decoded buffer.
+    renderSourceBuffer = null;
 
     const surah = projectStore.activeSurah.value;
     let seconds = knownDuration ?? surah?.audio_duration_seconds ?? 0;
