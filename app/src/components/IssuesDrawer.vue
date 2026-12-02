@@ -63,6 +63,7 @@
       >
         <span class="mark" :class="markClass(issue)" aria-hidden="true"></span>
         <span class="word" dir="rtl" lang="ar">{{ toDisplayArabic(issue.word) }}</span>
+        <span class="reason" :title="issue.message">{{ reasonLabel(issue.type) }}</span>
         <span class="meta" dir="ltr">{{ issue.ayah_number }} · {{ issue.timestamp.toFixed(1) }}s</span>
         <button
           class="check"
@@ -125,6 +126,17 @@ const visibleIssues = computed(() => {
 function markClass(issue: ConfidenceIssue): string {
   if (issue.resolved) return 'done';
   return issue.severity === 'critical' ? 'critical' : 'warning';
+}
+
+function reasonLabel(type: ConfidenceIssue['type']): string {
+  switch (type) {
+    case 'missing_word': return 'missing';
+    case 'word_too_long': return 'too long';
+    case 'phoneme_mismatch': return 'phoneme mismatch';
+    case 'phoneme_gap': return 'gap';
+    case 'extra_segment': return 'extra';
+    default: return type;
+  }
 }
 
 function jumpToIssue(issue: ConfidenceIssue) {
@@ -395,6 +407,19 @@ function toggleVerify(issue: ConfidenceIssue) {
   color: var(--text-muted);
   white-space: nowrap;
   flex-shrink: 0;
+}
+
+.reason {
+  font-size: 0.62rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-pill);
+  padding: 1px 6px;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: help;
 }
 
 .check {

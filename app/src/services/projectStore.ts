@@ -618,6 +618,8 @@ class ProjectStore {
 
   // Navigation
   public selectSurah(surahNum: number) {
+    // Switching recitations must never carry over playback from the previous one.
+    this.isPlaying.value = false;
     this.activeSurahNumber.value = surahNum;
     this.resetKaraokeCursor();
     const s = this.project.surahs.find(item => item.surah_number === surahNum);
@@ -1534,6 +1536,7 @@ class ProjectStore {
 
   // Delete a single surah from project (works even if it's the only one!)
   private clearActiveSelection() {
+    this.isPlaying.value = false;
     this.activeSurahNumber.value = null;
     this.activeAyahNumber.value = null;
     this.activeWordLocation.value = null;

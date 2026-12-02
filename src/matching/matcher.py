@@ -11,7 +11,7 @@ import json
 import logging
 import math
 from dataclasses import dataclass
-from typing import Optional, List, Dict, Any, Tuple
+from typing import Optional, List, Dict, Any, Set, Tuple
 from collections import defaultdict
 import numpy as np
 
@@ -1341,6 +1341,56 @@ def _restore_held_cross_word_boundaries(
                 seg_c.start_time = b_start
 
 
+def _apply_baseline_intra_word_starts(
+    linear: List[Tuple[QuranSegment, Optional[AyahSubSegment], QuranWord]],
+    held_baseline_starts: Optional[Dict[Tuple[Optional[int], str], float]],
+) -> List[Tuple[QuranWord, int, float]]:
+    """Temporarily sets baseline starts on internal held phonemes during word-boundary refinement."""
+    saved: List[Tuple[QuranWord, int, float]] = []
+    if not held_baseline_starts or not linear:
+        return saved
+    seen_words: Set[int] = set()
+    for _, _, w in linear:
+        if id(w) in seen_words:
+            continue
+        seen_words.add(id(w))
+        phs = w.phonemes or []
+        if len(phs) < 2:
+            continue
+        ws, we = float(w.start), float(w.end)
+        for j in range(1, len(phs)):
+            tok = phs[j]
+            b_start = held_baseline_starts.get((tok.get("peak_frame"), tok.get("phoneme")))
+            if b_start is None:
+                continue
+            cur_s = float(tok.get("start", ws))
+            prev_s = float(phs[j - 1].get("start", ws))
+            hi = we if j + 1 >= len(phs) else float(phs[j + 1].get("end", we))
+            b_clamped = round(min(we, min(hi, max(ws, max(prev_s, float(b_start))))), 3)
+            if abs(b_clamped - cur_s) > 1e-4:
+                saved.append((w, j, cur_s))
+                tok["start"] = b_clamped
+                phs[j - 1]["end"] = b_clamped
+    return saved
+
+
+def _restore_saved_intra_word_splits(
+    saved_intra: List[Tuple[QuranWord, int, float]],
+) -> None:
+    """Restores held intra-word phoneme splits cleanly clamped inside refined word bounds."""
+    for w, j, new_split in saved_intra:
+        phs = w.phonemes or []
+        if j <= 0 or j >= len(phs):
+            continue
+        lo = max(float(w.start), float(phs[j - 1].get("start", w.start)))
+        hi = min(float(w.end), float(phs[j].get("end", w.end)))
+        if lo > hi:
+            continue
+        split_t = round(min(hi, max(lo, new_split)), 3)
+        phs[j - 1]["end"] = split_t
+        phs[j]["start"] = split_t
+
+
 def _refine_wasl_geminate_boundaries(
     segments: List[QuranSegment],
     audio_pcm: Optional[np.ndarray],
@@ -1364,6 +1414,11 @@ def _refine_wasl_geminate_boundaries(
 
     if audio_pcm is None or len(audio_pcm) == 0:
         return
+
+    # Run cross-word and pause-tail boundary refiners using baseline intra-word
+    # phoneme boundaries so intra-word held-letter splits never shift or degrade
+    # any word start/end timing against ground truth.
+    saved_intra = _apply_baseline_intra_word_starts(linear, held_baseline_starts)
 
     rms_db: Optional[np.ndarray] = None
     global_p01: float = -55.0
@@ -1540,6 +1595,7 @@ def _refine_wasl_geminate_boundaries(
                         _set_contiguous_word_boundary(seg_p, sub_p, pw, seg_c, sub_c, cw, new_t)
 
     _refine_pause_word_tails(linear, _ensure_rms10())
+    _restore_saved_intra_word_splits(saved_intra)
 
 
 class QuranMatcher:

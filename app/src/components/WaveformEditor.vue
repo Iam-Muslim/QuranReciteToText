@@ -68,7 +68,6 @@
         v-show="hasAudioLoaded || timelineSegments.length > 0"
         @scroll.passive="onTrackViewportScroll"
       >
-        <span class="lane-header-pill">VERSES</span>
         <div 
           class="track-canvas" 
           :style="{ width: `${totalTimelineWidth}px` }"
@@ -141,7 +140,6 @@
         v-show="hasAudioLoaded || timelineSegments.length > 0"
         @scroll.passive="onTrackViewportScroll"
       >
-        <span class="lane-header-pill">WORDS</span>
         <div 
           class="track-canvas" 
           :style="{ width: `${totalTimelineWidth}px` }"
@@ -986,13 +984,46 @@ onMounted(() => {
 
   watch(
     () => projectStore.activeSurah.value,
-    (s) => {
-      if (s) {
-        const url = resolveSurahAudioUrl(s);
-        if (url) {
-          loadAudioUrl(url, s.audio_file, s.waveform_url, s.audio_duration_seconds, s.peaks);
-        }
+    async (s) => {
+      if (!s) {
+        // No active surah (e.g. last recitation deleted): drop the loaded
+        // audio so the waveform/timeline hide instead of showing stale data.
+        hasAudioLoaded.value = false;
+        return;
       }
+      // A new surah must never keep playing the previous one: pause first,
+      // then rewind the clock and the playhead to the beginning.
+      const ws = transport.getWaveSurfer();
+      if (ws && (transport.isPlaying.value || projectStore.isPlaying.value)) {
+        try { ws.pause(); } catch (e) { /* ignore */ }
+      }
+      transport.isPlaying.value = false;
+      projectStore.isPlaying.value = false;
+      try { transport.stopPlaybackClock(); } catch (e) { /* ignore */ }
+
+      // A new surah starts at its beginning: rewind the clock and the
+      // playhead, then scroll every lane (waveform, words, ayahs) back to 0.
+      currentTime.value = 0;
+      projectStore.updateCurrentTime(0);
+      updatePlayheadDirect(0);
+
+      const url = resolveSurahAudioUrl(s);
+      if (url) {
+        await loadAudioUrl(url, s.audio_file, s.waveform_url, s.audio_duration_seconds, s.peaks);
+      }
+
+      nextTick(() => {
+        const ws2 = transport.getWaveSurfer();
+        if (ws2) {
+          try { ws2.setScroll(0); } catch (error) {
+            console.warn('Could not reset waveform scroll:', error);
+          }
+        }
+        if (wordTrackViewport.value) wordTrackViewport.value.scrollLeft = 0;
+        if (ayahTrackViewport.value) ayahTrackViewport.value.scrollLeft = 0;
+        resetWindow();
+        syncTrackScroll();
+      });
     },
     { immediate: true }
   );

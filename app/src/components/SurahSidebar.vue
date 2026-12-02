@@ -66,9 +66,8 @@
         <!-- Remove Action -->
         <button
           class="btn-remove"
-          :class="{ 'armed': confirmDeleteNum === s.surah_number }"
           @click.stop="requestRemove(s.surah_number)"
-          :title="confirmDeleteNum === s.surah_number ? 'Confirm remove' : 'Remove recitation'"
+          title="Remove recitation"
         >
           <Trash2 :size="11" />
         </button>
@@ -81,11 +80,34 @@
         <span class="empty-sub">{{ isTauri ? 'Automatic alignment & word timestamps' : 'Import JSON timings and audio files' }}</span>
       </div>
     </div>
+
+    <!-- Delete Confirmation Dialog -->
+    <div v-if="surahToDelete !== null" class="modal-backdrop" @click.self="cancelDelete">
+      <div class="modal-card modal-confirm glass-float anim-scale" @click.stop>
+        <div class="confirm-content">
+          <div class="confirm-icon-orb">
+            <Trash2 :size="22" />
+          </div>
+          <div class="confirm-text">
+            <h3 class="confirm-title">Delete Recitation?</h3>
+            <p class="confirm-desc">
+              Are you sure you want to delete <strong class="confirm-name">"{{ surahToDeleteName }}"</strong>?
+            </p>
+            <p class="confirm-sub">This action cannot be undone.</p>
+          </div>
+        </div>
+
+        <div class="confirm-actions-row">
+          <button type="button" class="btn-secondary" @click="cancelDelete">Cancel</button>
+          <button type="button" class="btn-confirm-delete" @click="confirmDelete">Delete</button>
+        </div>
+      </div>
+    </div>
   </aside>
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onUnmounted } from 'vue';
+import { ref, computed } from 'vue';
 import { projectStore } from '../services/projectStore';
 import { isTauriEnvironment } from '../services/api';
 import { Plus, Trash2, UploadCloud, Search, CircleCheck, Circle, Download } from 'lucide-vue-next';
@@ -97,9 +119,13 @@ defineEmits<{
   (e: 'export'): void;
 }>();
 
-const confirmDeleteNum = ref<number | null>(null);
+const surahToDelete = ref<number | null>(null);
 const sidebarFilter = ref<string>('');
-let deleteArmTimer: ReturnType<typeof setTimeout> | null = null;
+
+const surahToDeleteName = computed(() => {
+  const s = (projectStore.project.surahs || []).find(x => x.surah_number === surahToDelete.value);
+  return s ? (s.surah_name_arabic || `Surah ${s.surah_number}`) : '';
+});
 
 const filteredSurahs = computed(() => {
   const q = sidebarFilter.value.trim().toLowerCase();
@@ -120,22 +146,19 @@ function formatDuration(secs: number): string {
 }
 
 function requestRemove(surahNum: number) {
-  if (confirmDeleteNum.value === surahNum) {
-    confirmDeleteNum.value = null;
-    projectStore.deleteSurah(surahNum);
-    return;
-  }
-  confirmDeleteNum.value = surahNum;
-  if (deleteArmTimer) clearTimeout(deleteArmTimer);
-  deleteArmTimer = setTimeout(() => { confirmDeleteNum.value = null; }, 3200);
+  surahToDelete.value = surahNum;
 }
 
-onUnmounted(() => {
-  if (deleteArmTimer) {
-    clearTimeout(deleteArmTimer);
-    deleteArmTimer = null;
+function cancelDelete() {
+  surahToDelete.value = null;
+}
+
+function confirmDelete() {
+  if (surahToDelete.value !== null) {
+    projectStore.deleteSurah(surahToDelete.value);
   }
-});
+  surahToDelete.value = null;
+}
 </script>
 
 <style scoped>
@@ -410,5 +433,85 @@ onUnmounted(() => {
   font-size: 10px;
   color: var(--text-muted);
   line-height: 1.4;
+}
+
+/* Delete Confirmation Dialog */
+.modal-confirm {
+  width: min(390px, calc(100vw - 32px));
+  padding: 22px 24px;
+}
+.confirm-content {
+  display: flex;
+  align-items: flex-start;
+  gap: 16px;
+  margin-bottom: 22px;
+}
+.confirm-icon-orb {
+  width: 44px;
+  height: 44px;
+  border-radius: 12px;
+  background: var(--ruby-bg);
+  border: 1px solid var(--ruby-border);
+  color: var(--ruby-primary);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.confirm-text {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.confirm-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--text-main);
+  line-height: 1.25;
+}
+.confirm-desc {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  line-height: 1.45;
+}
+.confirm-name {
+  color: var(--text-main);
+  font-weight: 600;
+  word-break: break-word;
+}
+.confirm-sub {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--ruby-primary);
+  font-weight: 500;
+}
+.confirm-actions-row {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+}
+.btn-confirm-delete {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  background: var(--ruby-primary);
+  color: #ffffff;
+  border: none;
+  border-radius: var(--radius-sm);
+  padding: 8px 16px;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all var(--dur-fast) var(--ease-out);
+  box-shadow: 0 2px 8px rgba(225, 29, 72, 0.25);
+}
+.btn-confirm-delete:hover:not(:disabled) {
+  filter: brightness(1.1);
+  transform: translateY(-1px);
 }
 </style>

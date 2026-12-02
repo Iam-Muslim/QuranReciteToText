@@ -2,6 +2,7 @@ import { createApp } from 'vue'
 import './style.css'
 import App from './App.vue'
 import { ensurePersistentStorage } from './services/projectVault'
+import { projectStore } from './services/projectStore'
 
 /**
  * Application Bootstrap
@@ -25,6 +26,8 @@ function bootstrap() {
 
   // Mount root application
   app.mount('#app')
+
+  if (import.meta.env.DEV) (window as any).__projectStore = projectStore
 
   // Register offline Service Worker for browser PWA
   if (typeof window !== 'undefined' && 'serviceWorker' in navigator && !((window as any).__TAURI__ || (window as any).__TAURI_INTERNALS__)) {
