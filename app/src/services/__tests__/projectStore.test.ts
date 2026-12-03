@@ -81,4 +81,103 @@ describe('ProjectStore and AutosaveService verification', () => {
 
     autosave.destroy();
   });
+
+  it('keeps phonemes only on the first word when splitting a word', () => {
+    projectStore.project.surahs = [
+      {
+        surah_number: 1,
+        surah_name_arabic: 'الفاتحة',
+        surah_name_english: 'Al-Faatiha',
+        status: 'aligned',
+        ayahs: [
+          {
+            ayah: 1,
+            start: 0,
+            end: 2,
+            segments: [
+              {
+                segment: 1,
+                start: 0,
+                end: 2,
+                words: [
+                  {
+                    word: 'بِسْمِ',
+                    location: '1:1:1',
+                    start: 0,
+                    end: 2,
+                    phonemes: [
+                      { phoneme: 'ب', start: 0, end: 0.7 },
+                      { phoneme: 'س', start: 0.7, end: 1.4 },
+                      { phoneme: 'م', start: 1.4, end: 2.0 },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    ];
+    projectStore.activeSurahNumber.value = 1;
+
+    projectStore.splitWord('1:1:1');
+
+    const words = projectStore.project.surahs[0].ayahs[0].segments[0].words;
+    expect(words).toHaveLength(2);
+    expect(words[0].start).toBe(0);
+    expect(words[0].end).toBe(1);
+    expect(words[0].phonemes).toHaveLength(3);
+    expect(words[1].start).toBe(1);
+    expect(words[1].end).toBe(2);
+    expect(words[1].phonemes).toBeUndefined();
+  });
+
+  it('seeks to gap timestamp for missing words and preserves word selection during word loop', () => {
+    projectStore.project.surahs = [
+      {
+        surah_number: 1,
+        surah_name_arabic: 'الفاتحة',
+        surah_name_english: 'Al-Faatiha',
+        status: 'aligned',
+        ayahs: [
+          {
+            ayah: 2,
+            start: 1,
+            end: 5,
+            segments: [
+              {
+                segment: 1,
+                start: 1,
+                end: 5,
+                words: [
+                  { word: 'الْحَمْدُ', location: '1:2:1', start: 1, end: 2 },
+                  { word: 'رَبِّ', location: '1:2:3', start: 3.5, end: 5 },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    ];
+    projectStore.activeSurahNumber.value = 1;
+    projectStore.activeAyahNumber.value = 1;
+
+    const seekCalls: number[] = [];
+    projectStore.setPlaybackSeekHandler((t) => seekCalls.push(t));
+    projectStore.selectWord('1:2:2', true, 2.75);
+
+    expect(projectStore.activeWordLocation.value).toBe('1:2:2');
+    expect(projectStore.activeAyahNumber.value).toBe(2);
+    expect(seekCalls).toEqual([2.75]);
+
+    projectStore.selectWord('1:2:1', false);
+    projectStore.isPlaying.value = true;
+    projectStore.loopMode.value = 'word';
+    projectStore.updateCurrentTime(3.6);
+    expect(projectStore.activeWordLocation.value).toBe('1:2:1');
+
+    projectStore.isPlaying.value = false;
+    projectStore.loopMode.value = 'none';
+    projectStore.setPlaybackSeekHandler(null);
+  });
 });

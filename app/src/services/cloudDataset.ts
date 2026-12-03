@@ -439,12 +439,31 @@ async function discoverCloudProjects(repo: string): Promise<CloudReciterProject[
   }
 }
 
+async function fetchManifestWithRetry(url: string): Promise<Response> {
+  let lastError: unknown;
+  const delays = [0, 400, 900];
+  for (let i = 0; i < delays.length; i++) {
+    if (delays[i] > 0) {
+      await new Promise(resolve => setTimeout(resolve, delays[i]));
+    }
+    try {
+      const response = await fetch(url, { cache: 'no-store', headers: getHfHeaders() });
+      // Do not retry deterministic 4xx client errors (except 429 rate-limit)
+      if (response.ok || (response.status >= 400 && response.status < 500 && response.status !== 429)) {
+        return response;
+      }
+      lastError = new Error(`HTTP ${response.status}`);
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error(String(lastError));
+}
+
 export async function fetchCloudProjects(repoOverride?: string): Promise<CloudReciterProject[]> {
   const repo = normalizeHfRepoInput(repoOverride ?? getHfRepo());
-  const response = await fetch(
-    `https://huggingface.co/datasets/${repo}/resolve/main/projects.json`,
-    { cache: 'no-store', headers: getHfHeaders() },
-  );
+  const url = `https://huggingface.co/datasets/${repo}/resolve/main/projects.json`;
+  const response = await fetchManifestWithRetry(url);
 
   if (response.status === 404) {
     // No manifest: fall back to the folder tree instead of failing.
@@ -458,6 +477,13 @@ export async function fetchCloudProjects(repoOverride?: string): Promise<CloudRe
   try {
     manifest = await response.json();
   } catch {
+    // If projects.json was corrupted or returned non-JSON HTML, try discovering folder tree before failing.
+    try {
+      const discovered = await discoverCloudProjects(repo);
+      if (discovered.length > 0) return discovered;
+    } catch {
+      // fall through to clear invalid JSON error
+    }
     throw new Error(`projects.json in ${repo} is not valid JSON.`);
   }
   const projects = extractManifestEntries(manifest).map((entry, index) => parseCloudProject(entry, index));

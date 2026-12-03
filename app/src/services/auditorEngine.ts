@@ -1,68 +1,105 @@
 /**
- * Deterministic, read-only Revise auditor.
+ * Deterministic, read-only Revise auditor grounded in `src/matching/phonetics.py`
+ * and `data/ordered_quran_phonemes.json`.
  *
- * No external reference artifacts, GT diffs, cause tags, confidence inference,
- * silence inference, or automatic aligner/timing edits are used. All output is
- * based on the loaded project and the canonical `tokens.txt` phoneme inventory.
- *
- * The check set was calibrated offline from saved alignment outputs; no
- * reference artifacts, ground-truth labels, or cause tags are embedded.
- * Checks that proved mostly false on saved outputs (short duration, raw score,
- * generic 80% coverage) are intentionally not emitted.
+ * Emits only:
+ * - `missing_word`
+ * - `phoneme_mismatch` (exact weighted phonetic edit distance against word `ref`
+ *   or canonical `ordered_quran_phonemes.json`)
+ * - `phoneme_gap` (internal silence gap between phonemes of a word)
+ * - `extra_segment` (spurious segment ending before surah intro)
  */
 
-import type { AlignedWord, AyahItem, AyahSegment, ConfidenceIssue, IssueType, PhonemeItem, SurahItem } from '../types/aligner';
-import { phonemeHoldWeight, tokenBaseRun, weightedPhonemeCount } from './holdDetection';
+import type { AlignedWord, AyahItem, AyahSegment, ConfidenceIssue, IssueType, SurahItem } from '../types/aligner';
+import { Quran } from './Quran';
+import { weightedPhonemeCount } from './holdDetection';
 import { round } from './jsonGuards';
 
 /** Revise issue codes. Missing words are always first. */
 export type ReviseIssueType = IssueType;
 
-/** Threshold for plain words (no Tajweed madd/shadda/ghunna) exceeding expected duration. */
-export const WORD_TOO_LONG_RATIO = 1.8;
+/** Minimum weighted phonetic distance before flagging a word mismatch. */
+export const PHONEME_MISMATCH_MIN_COST = 2.0;
 
-/** Plain single-phoneme multiplier above derived surah tempo before flagging overrun. */
-export const PLAIN_PHONEME_MAX_RATIO = 3.0;
-
-/** Minimum ceiling (seconds) for an individual non-hold phoneme before flagging overrun. */
-export const PLAIN_PHONEME_MIN_CEILING_SECONDS = 0.85;
-
-/** Maximum allowed duration (seconds) for a Madd phoneme (up to 6 harakat / expressive pause). */
-export const MAX_MADD_SECONDS = 6.0;
-
-/** Maximum allowed duration (seconds) for Ghunna / nasal hold phonemes. */
-export const MAX_GHUNNA_SECONDS = 5.0;
-
-/** Maximum allowed duration (seconds) for Shadda consonant holds. */
-export const MAX_SHADDA_SECONDS = 4.0;
-
-/** A segment-final mismatch above this duration ratio (beyond holds) is a terminal drift. */
-export const TERMINAL_MISMATCH_MIN_RATIO = 1.6;
-
-/** Any word with at least this many edit distances is always a mismatch. */
-export const PHONEME_MISMATCH_STRONG_EDITS = 3;
+/** Minimum normalized phonetic error ratio (`distance / effectiveRefLength`). */
+export const PHONEME_MISMATCH_MIN_RATIO = 0.35;
 
 /** A silence gap between two phonemes inside one word is an aligner fault. */
 export const PHONEME_GAP_SECONDS = 0.35;
 
-/** Float guard so a ratio exactly at a threshold is not flagged. */
-const RATIO_EPSILON = 1e-6;
-
-/** Revise order. No type is automatically applied. */
+/** Revise priority order. No type is automatically applied. */
 export const ISSUE_PRIORITY: Readonly<Record<IssueType, number>> = {
   missing_word: 0,
-  word_too_long: 1,
-  phoneme_mismatch: 2,
-  phoneme_gap: 3,
-  extra_segment: 4,
+  phoneme_mismatch: 1,
+  phoneme_gap: 2,
+  extra_segment: 3,
 };
+
+/** Canonical phonetic reference map: `"surah:ayah"` -> list of word phoneme strings. */
+export type CanonicalPhonemeMap = Readonly<Record<string, readonly string[]>>;
+
+let canonicalPhonemeMap: CanonicalPhonemeMap | null = null;
+let canonicalPhonemePromise: Promise<CanonicalPhonemeMap | null> | null = null;
+
+export function setCanonicalPhonemeMap(map: CanonicalPhonemeMap | null): void {
+  canonicalPhonemeMap = map;
+}
+
+export function hasCanonicalPhonemeMap(): boolean {
+  return canonicalPhonemeMap !== null;
+}
+
+export function getCanonicalWordPhoneme(surahNumber: number, ayahNumber: number, wordIndex1Based: number): string | null {
+  if (!canonicalPhonemeMap || wordIndex1Based < 1) return null;
+  const list = canonicalPhonemeMap[`${surahNumber}:${ayahNumber}`];
+  if (!list || wordIndex1Based > list.length) return null;
+  const entry = list[wordIndex1Based - 1];
+  return typeof entry === 'string' && entry.length > 0 ? entry : null;
+}
+
+export async function loadCanonicalPhonemes(baseUrl = '/quran/ordered_quran_phonemes.json'): Promise<CanonicalPhonemeMap | null> {
+  if (canonicalPhonemeMap) return canonicalPhonemeMap;
+  if (canonicalPhonemePromise) return canonicalPhonemePromise;
+  if (typeof fetch !== 'function') return null;
+
+  canonicalPhonemePromise = (async () => {
+    try {
+      const resp = await fetch(baseUrl);
+      if (!resp.ok) return null;
+      const parsed = (await resp.json()) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        canonicalPhonemeMap = parsed as CanonicalPhonemeMap;
+        return canonicalPhonemeMap;
+      }
+      return null;
+    } catch {
+      return null;
+    } finally {
+      canonicalPhonemePromise = null;
+    }
+  })();
+
+  return canonicalPhonemePromise;
+}
+
+/** Zero-cost Tajweed pause/stop marks and elongation fillers (ڇ, ۜ, ؙ, ۪, ـ). */
+const ZERO_COST_MARKERS = new Set([0x0686, 0x06DC, 0x0619, 0x06EA, 0x0640]);
+
+/** Hamza orthographic variants (ء, آ, أ, إ, ٲ). */
+const HAMZA_VARIANTS = new Set([0x0621, 0x0622, 0x0623, 0x0625, 0x0672]);
+
+/** Madd vowels and nasal ghunna holds where extra consecutive repeats are natural lengthening. */
+const HELD_REPEAT_CODES = new Set([
+  0x0627, 0x0648, 0x064A, 0x06E5, 0x06E6, // ا, و, ي, ۥ, ۦ
+  0x0645, 0x0646, 0x06BA,                 // م, ن, ں
+]);
 
 /** Base phoneme characters used by the pipeline reference encoding. */
 const CORE_PHONEMES = new Set(
   'ءآأإٲٱبتثجحخدذرزسشصضطظعغفقكلمنهوياىةۥۦ۾ں'
 );
 
-/** Zero-cost glyph equivalences defined by the phonetic cost table. */
+/** Zero-cost glyph equivalences defined by `src/matching/phonetics.py`. */
 const CANONICAL_BASE: Readonly<Record<string, string>> = {
   'آ': 'ء',
   'أ': 'ء',
@@ -78,13 +115,11 @@ const CANONICAL_BASE: Readonly<Record<string, string>> = {
 
 const MATCHED_REF_RANGE = /^(\d+):(\d+):(\d+)-(\d+):(\d+):(\d+)$/;
 
-/** Returns canonical base phoneme of a character, or null for marks. */
 function canonicalBase(char: string): string | null {
   if (!CORE_PHONEMES.has(char)) return null;
   return CANONICAL_BASE[char] ?? char;
 }
 
-/** Base phoneme letter of an attached phoneme token. */
 export function phonemeBase(token: string): string | null {
   for (const char of token) {
     const base = canonicalBase(char);
@@ -117,14 +152,12 @@ export function referencePhonemeTokens(ref: string): string[] {
   return tokens;
 }
 
-/** Canonical base-letter sequence of a reference string. */
 export function referenceBaseSequence(ref: string): string[] {
   return referencePhonemeTokens(ref)
     .map((token) => phonemeBase(token))
     .filter((base): base is string => base !== null);
 }
 
-/** Canonical base-letter sequence of attached phoneme tokens. */
 export function attachedBaseSequence(phonemes: ReadonlyArray<{ phoneme: string }>): string[] {
   const bases: string[] = [];
   for (const token of phonemes) {
@@ -136,10 +169,146 @@ export function attachedBaseSequence(phonemes: ReadonlyArray<{ phoneme: string }
   return bases;
 }
 
-/** Levenshtein edit distance over canonical base letters. */
+function isHaraka(c: number): boolean {
+  return c === 0x064E || c === 0x064F || c === 0x0650;
+}
+
+function isSukoon(c: number): boolean {
+  return c === 0x0652 || c === 0x06E1;
+}
+
+function isTanween(c: number): boolean {
+  return c === 0x064B || c === 0x064C || c === 0x064D;
+}
+
+/**
+ * Exact substitution cost from `src/matching/phonetics.py:_sub_cost_fast`,
+ * plus transitive `ت <-> ه` waqf/wasl ta-marbuta equivalence.
+ */
+export function phoneticSubstitutionCost(a: number, b: number, confusionCost = 0.25): number {
+  if (a === b) return 0.0;
+  const mn = a < b ? a : b;
+  const mx = a < b ? b : a;
+
+  if (HAMZA_VARIANTS.has(a) && HAMZA_VARIANTS.has(b)) return 0.0;
+
+  // Interchangeable Quranic glyphs (0.0)
+  if (
+    (mn === 0x0645 && mx === 0x06FE) || // م / ۾
+    (mn === 0x0646 && mx === 0x06BA) || // ن / ں
+    (mn === 0x0648 && mx === 0x06E5) || // و / ۥ
+    (mn === 0x064A && mx === 0x06E6) || // ي / ۦ
+    (mn === 0x0629 && mx === 0x0647) || // ة / ه
+    (mn === 0x0629 && mx === 0x062A) || // ة / ت
+    (mn === 0x062A && mx === 0x0647)    // ت / ه (ta marbuta wasl vs waqf)
+  ) {
+    return 0.0;
+  }
+
+  // Harakat vs Sukoon (0.0)
+  if ((isSukoon(a) && isHaraka(b)) || (isSukoon(b) && isHaraka(a))) {
+    return 0.0;
+  }
+
+  // Tanween vs Noon/Ghunna (0.0)
+  if ((isTanween(a) && (b === 0x0646 || b === 0x06BA)) || (isTanween(b) && (a === 0x0646 || a === 0x06BA))) {
+    return 0.0;
+  }
+
+  // Acoustic confusion pairs (0.25)
+  if (
+    (mn === 0x0627 && mx === 0x064E) || // ا / َ
+    (mn === 0x0648 && mx === 0x064F) || // و / ُ
+    (mn === 0x064F && mx === 0x06E5) || // ُ / ۥ
+    (mn === 0x064A && mx === 0x0650) || // ي / ِ
+    (mn === 0x0650 && mx === 0x06E6) || // ِ / ۦ
+    (mn === 0x062A && mx === 0x0637) || // ت / ط
+    (mn === 0x062C && mx === 0x0632) || // ج / ز
+    (mn === 0x062E && mx === 0x063A) || // خ / غ
+    (mn === 0x062F && mx === 0x0636) || // د / ض
+    (mn === 0x0630 && (mx === 0x0632 || mx === 0x0638)) || // ذ / ز, ظ
+    (mn === 0x0633 && mx === 0x0635) || // س / ص
+    (mn === 0x0642 && mx === 0x0643) || // ق / ك
+    (mn === 0x0621 && mx === 0x0644)    // ء / ل
+  ) {
+    return confusionCost;
+  }
+
+  return 1.0;
+}
+
+function deletionCost(refCodes: readonly number[], index: number): number {
+  const code = refCodes[index];
+  if (ZERO_COST_MARKERS.has(code)) return 0.0;
+  if (index > 0 && code === refCodes[index - 1]) {
+    return HELD_REPEAT_CODES.has(code) ? 0.0 : 0.25;
+  }
+  if (HAMZA_VARIANTS.has(code)) return 0.25;
+  return 1.0;
+}
+
+function insertionCost(hypCodes: readonly number[], index: number): number {
+  const code = hypCodes[index];
+  if (ZERO_COST_MARKERS.has(code)) return 0.0;
+  if (index > 0 && code === hypCodes[index - 1]) {
+    return HELD_REPEAT_CODES.has(code) ? 0.0 : 0.25;
+  }
+  return 1.0;
+}
+
+/** Weighted phonetic Levenshtein distance aligned with `src/matching/phonetics.py`. */
+export function weightedPhonemeDistance(attachedStr: string, referenceStr: string): number {
+  const refCodes = Array.from(referenceStr, (c) => c.codePointAt(0) ?? 0);
+  const hypCodes = Array.from(attachedStr, (c) => c.codePointAt(0) ?? 0);
+  const n = refCodes.length;
+  const m = hypCodes.length;
+
+  let prev = new Array<number>(m + 1);
+  prev[0] = 0;
+  for (let j = 1; j <= m; j++) {
+    prev[j] = prev[j - 1] + insertionCost(hypCodes, j - 1);
+  }
+
+  for (let i = 1; i <= n; i++) {
+    const dc = deletionCost(refCodes, i - 1);
+    const curr = new Array<number>(m + 1);
+    curr[0] = prev[0] + dc;
+    const rc = refCodes[i - 1];
+    for (let j = 1; j <= m; j++) {
+      const hc = hypCodes[j - 1];
+      const ic = insertionCost(hypCodes, j - 1);
+      const sc = phoneticSubstitutionCost(rc, hc);
+      const sub = prev[j - 1] + sc;
+      const del = prev[j] + dc;
+      const ins = curr[j - 1] + ic;
+      curr[j] = sub < del ? (sub < ins ? sub : ins) : (del < ins ? del : ins);
+    }
+    prev = curr;
+  }
+
+  return prev[m];
+}
+
+function effectiveReferenceLength(referenceStr: string): number {
+  let count = 0;
+  for (const ch of referenceStr) {
+    const code = ch.codePointAt(0) ?? 0;
+    if (!ZERO_COST_MARKERS.has(code)) count++;
+  }
+  return Math.max(count, 1);
+}
+
+/** Clamped canonical matching ratio: 1 - (weightedDistance / effectiveRefLength). */
+export function phonemeMatchRatio(attachedStr: string, referenceStr: string): number {
+  if (!referenceStr) return 1;
+  const dist = weightedPhonemeDistance(attachedStr, referenceStr);
+  const ratio = 1 - dist / effectiveReferenceLength(referenceStr);
+  return Math.max(0, Math.min(1, ratio));
+}
+
+/** Legacy sequence edit distance helper preserved for diagnostics/tests. */
 export function editDistance(left: readonly string[], right: readonly string[]): number {
   let previous = Array.from({ length: right.length + 1 }, (_, index) => index);
-
   for (let i = 1; i <= left.length; i++) {
     const current = [i];
     for (let j = 1; j <= right.length; j++) {
@@ -151,25 +320,12 @@ export function editDistance(left: readonly string[], right: readonly string[]):
     }
     previous = current;
   }
-
   return previous[right.length];
-}
-
-/** Clamped canonical matching ratio: matched reference phonemes / reference count. */
-export function phonemeMatchRatio(attached: readonly string[], reference: readonly string[]): number {
-  if (reference.length === 0) return 1;
-  const distance = editDistance(attached, reference);
-  const matched = Math.max(0, reference.length - distance);
-  return Math.max(0, Math.min(1, matched / reference.length));
 }
 
 /**
  * Derives surah tempo from the surah itself:
- * median `(word.end - word.start) / hold-weighted attached phoneme count`,
- * in ms per weighted phoneme.
- *
- * Hold weighting comes from `tokens.txt` repeated-base tokens, so a legitimate
- * madd raises its own expected duration instead of being exempted wholesale.
+ * median `(word.end - word.start) / hold-weighted attached phoneme count` (ms/phoneme).
  */
 export function deriveMillisecondsPerPhoneme(surah: SurahItem): number | null {
   const samples: number[] = [];
@@ -184,8 +340,6 @@ export function deriveMillisecondsPerPhoneme(surah: SurahItem): number | null {
     const attached = word.phonemes ?? [];
     const weight = weightedPhonemeCount(attached);
     if (weight <= 0) continue;
-    // Cloud/exported JSON strips `word.ref`; fall back to `word.word` so tempo
-    // derivation still works across every project source.
     if (referenceBaseSequence(word.ref ?? word.word ?? '').length === 0) continue;
 
     const wordDuration = word.end - word.start;
@@ -227,6 +381,85 @@ export function canonicalWordIndices(
   return indices;
 }
 
+export function getCachedQuranWord(
+  surahNumber: number,
+  ayahNumber: number,
+  wordIndex1Based: number
+): string | null {
+  if (!Number.isInteger(wordIndex1Based) || wordIndex1Based < 1) return null;
+  const surah = Quran.surahs.find((item) => item.id === surahNumber);
+  const verse = surah?.verses.find((item) => item.id === ayahNumber);
+  const arabic = verse?.words[wordIndex1Based - 1]?.arabic;
+  return typeof arabic === 'string' && arabic.length > 0 ? arabic : null;
+}
+
+export function computeMissingWordTimestamp(
+  ayah: AyahItem,
+  surahNumber: number,
+  missingIndex: number,
+  minCanonicalIndex?: number,
+  maxCanonicalIndex?: number
+): number {
+  const ayahStart = Number.isFinite(ayah.start) ? ayah.start : 0;
+  const nonRepeat = (ayah.segments ?? []).filter((segment) => !segment.is_repetition);
+  const sourceSegments = nonRepeat.length > 0 ? nonRepeat : (ayah.segments ?? []);
+
+  const located: Array<{ index: number; word: AlignedWord }> = [];
+  for (const segment of sourceSegments) {
+    for (const word of segment.words ?? []) {
+      const parts = word.location.split(':').map(Number);
+      if (parts.length !== 3 || parts.some((part) => !Number.isInteger(part))) continue;
+      if (parts[0] !== surahNumber || parts[1] !== ayah.ayah) continue;
+      located.push({ index: parts[2], word });
+    }
+  }
+  located.sort((a, b) => a.index - b.index || a.word.start - b.word.start);
+
+  let prev: { index: number; word: AlignedWord } | null = null;
+  let next: { index: number; word: AlignedWord } | null = null;
+  for (const entry of located) {
+    if (entry.index < missingIndex) {
+      prev = entry;
+    } else if (entry.index > missingIndex) {
+      next = entry;
+      break;
+    }
+  }
+
+  if (prev && next) {
+    const gap = next.word.start - prev.word.end;
+    if (gap > 0 && Number.isFinite(gap)) {
+      const fraction = (missingIndex - prev.index) / (next.index - prev.index);
+      return round(prev.word.end + gap * fraction, 3);
+    }
+    return round(Math.max(0, prev.word.end), 3);
+  }
+
+  if (prev) {
+    if (Number.isFinite(ayah.end) && ayah.end > prev.word.end) {
+      const span = ayah.end - prev.word.end;
+      const tailEnd = maxCanonicalIndex && maxCanonicalIndex > prev.index ? maxCanonicalIndex : missingIndex;
+      const slots = Math.max(2, tailEnd - prev.index + 1);
+      const fraction = Math.min(1, (missingIndex - prev.index) / slots);
+      return round(prev.word.end + span * fraction, 3);
+    }
+    return round(Math.max(0, prev.word.end), 3);
+  }
+
+  if (next) {
+    if (next.word.start > ayahStart) {
+      const span = next.word.start - ayahStart;
+      const leadStart = minCanonicalIndex && minCanonicalIndex < next.index ? minCanonicalIndex : 1;
+      const slots = Math.max(2, next.index - leadStart + 1);
+      const fraction = Math.max(0, Math.min(1, (missingIndex - leadStart + 1) / slots));
+      return round(ayahStart + span * fraction, 3);
+    }
+    return round(Math.max(0, next.word.start), 3);
+  }
+
+  return ayahStart;
+}
+
 function presentWordIndices(ayah: AyahItem, surahNumber: number): Set<number> {
   const present = new Set<number>();
   for (const segment of ayah.segments ?? []) {
@@ -240,14 +473,6 @@ function presentWordIndices(ayah: AyahItem, surahNumber: number): Set<number> {
   return present;
 }
 
-/**
- * True when every segment of an ayah finishes before the surah intro begins.
- *
- * Such an ayah is a spurious pre-intro fragment; the real ayah is repeated
- * later, after the intro. Its `matched_ref` range is meaningless for the body,
- * so it is reported once as `extra_segment` instead of as several
- * `missing_word` issues taken from a truncated fragment.
- */
 function isPreIntroSegment(segment: AyahSegment, introStart: number | undefined): boolean {
   if (introStart === undefined || !Number.isFinite(introStart) || introStart <= 0) return false;
   return Number.isFinite(segment.end) && segment.end < introStart;
@@ -255,10 +480,8 @@ function isPreIntroSegment(segment: AyahSegment, introStart: number | undefined)
 
 function isPreIntroAyah(ayah: AyahItem, introStart: number | undefined): boolean {
   if (introStart === undefined || !Number.isFinite(introStart) || introStart <= 0) return false;
-
   const segments = ayah.segments ?? [];
   if (segments.length === 0) return false;
-
   return segments.every((segment) => isPreIntroSegment(segment, introStart));
 }
 
@@ -281,214 +504,14 @@ function isWordReviewed(word: AlignedWord, id: string, resolvedIds: Set<string>)
   return resolvedIds.has(id) || word.is_verified === true;
 }
 
-interface WordTiming {
-  duration: number;
-  expectedDuration: number;
-  durationRatio: number;
-  phonemeWeight: number;
-}
-
-type PhonemeHoldRole = 'madd' | 'ghunna' | 'shadda' | 'plain';
-
-interface PhonemeTimingViolation {
-  phoneme: string;
-  role: PhonemeHoldRole;
-  duration: number;
-  expected: number;
-  maxAllowed: number;
-  overrunRatio: number;
-}
-
-const MADD_BASES = new Set(['ا', 'و', 'ي', 'ى']);
-const NASAL_BASES = new Set(['ن', 'م', 'ں', '۾']);
-const EXPLICIT_GHUNNA_CHARS = /[\u0619\u06DC\u06EAں۾]/;
-const EXPLICIT_MADD_MARKS = /[\u0653\u0670\u06E1\u06ED]/;
-const ARABIC_SHADDA = '\u0651';
-
-function wordHasShaddaOnBase(word: AlignedWord, targetBase: string): boolean {
-  const texts = [word.word ?? '', word.ref ?? ''];
-  for (const text of texts) {
-    let lastBase: string | null = null;
-    for (const char of text) {
-      const base = canonicalBase(char);
-      if (base !== null) {
-        if (base === targetBase && lastBase === targetBase) return true;
-        lastBase = base;
-      } else if (char === ARABIC_SHADDA && lastBase === targetBase) {
-        return true;
-      }
-    }
+function resolveWordPhoneticRef(word: AlignedWord, surahNumber: number, ayahNumber: number): string | null {
+  const explicit = word.ref?.trim();
+  if (explicit) return explicit;
+  const parts = word.location.split(':').map(Number);
+  if (parts.length === 3 && Number.isInteger(parts[2])) {
+    return getCanonicalWordPhoneme(surahNumber, ayahNumber, parts[2]);
   }
-  return false;
-}
-
-function classifyPhonemeHold(
-  word: AlignedWord,
-  phoneme: PhonemeItem,
-  index: number,
-  totalPhonemes: number,
-  isLastInSegment: boolean,
-): PhonemeHoldRole {
-  const token = phoneme.phoneme ?? '';
-  const base = phonemeBase(token);
-  const run = tokenBaseRun(token);
-
-  if (
-    EXPLICIT_GHUNNA_CHARS.test(token) ||
-    (base !== null && NASAL_BASES.has(base) && (run >= 2 || token.includes(ARABIC_SHADDA) || wordHasShaddaOnBase(word, base)))
-  ) {
-    return 'ghunna';
-  }
-
-  const wordText = `${word.word ?? ''} ${word.ref ?? ''}`;
-  const isMaddLetter = token.includes('آ') || (base !== null && MADD_BASES.has(base));
-  if (
-    isMaddLetter && (
-      token.includes('آ') ||
-      run >= 2 ||
-      EXPLICIT_MADD_MARKS.test(token) ||
-      EXPLICIT_MADD_MARKS.test(wordText) ||
-      (isLastInSegment && index >= totalPhonemes - 2)
-    )
-  ) {
-    return 'madd';
-  }
-
-  if (token.includes(ARABIC_SHADDA) || run >= 2 || (base !== null && wordHasShaddaOnBase(word, base))) {
-    return 'shadda';
-  }
-
-  return 'plain';
-}
-
-function phonemeBudget(
-  word: AlignedWord,
-  phoneme: PhonemeItem,
-  index: number,
-  totalPhonemes: number,
-  isLastInSegment: boolean,
-  baseSec: number,
-): { role: PhonemeHoldRole; expected: number; maxAllowed: number } {
-  const role = classifyPhonemeHold(word, phoneme, index, totalPhonemes, isLastInSegment);
-  const weight = phonemeHoldWeight(phoneme.phoneme ?? '');
-
-  if (role === 'madd') {
-    const expected = baseSec * Math.max(weight, 2.0);
-    return {
-      role,
-      expected,
-      maxAllowed: Math.max(MAX_MADD_SECONDS, expected * 1.5),
-    };
-  }
-  if (role === 'ghunna') {
-    const expected = baseSec * Math.max(weight, 2.0);
-    return {
-      role,
-      expected,
-      maxAllowed: Math.max(MAX_GHUNNA_SECONDS, expected * 1.5),
-    };
-  }
-  if (role === 'shadda') {
-    const expected = baseSec * Math.max(weight, 1.5);
-    return {
-      role,
-      expected,
-      maxAllowed: Math.max(MAX_SHADDA_SECONDS, expected * 1.5),
-    };
-  }
-
-  const expected = baseSec * weight;
-  const plainRatio = isLastInSegment ? PLAIN_PHONEME_MAX_RATIO : PLAIN_PHONEME_MAX_RATIO + 0.5;
-  return {
-    role: 'plain',
-    expected,
-    maxAllowed: Math.max(expected * plainRatio, PLAIN_PHONEME_MIN_CEILING_SECONDS),
-  };
-}
-
-function inspectWordPhonemeTimings(
-  word: AlignedWord,
-  msPerPhoneme: number | null,
-  isLastInSegment: boolean,
-): {
-  timing: WordTiming | null;
-  tooLong: boolean;
-  worstPhoneme: PhonemeTimingViolation | null;
-  hasHoldPhoneme: boolean;
-  effectiveRatio: number;
-} {
-  const timing = timingForWord(word, msPerPhoneme);
-  if (timing === null || msPerPhoneme === null || msPerPhoneme <= 0) {
-    return { timing, tooLong: false, worstPhoneme: null, hasHoldPhoneme: false, effectiveRatio: 0 };
-  }
-
-  const baseSec = msPerPhoneme / 1000;
-  const phonemes = word.phonemes ?? [];
-  let worstPhoneme: PhonemeTimingViolation | null = null;
-  let hasHoldPhoneme = false;
-  let totalExpectedBudget = 0;
-
-  for (let index = 0; index < phonemes.length; index++) {
-    const p = phonemes[index];
-    const pDur = p.end - p.start;
-    if (!Number.isFinite(pDur) || pDur < 0) continue;
-
-    const budget = phonemeBudget(word, p, index, phonemes.length, isLastInSegment, baseSec);
-    if (budget.role !== 'plain') hasHoldPhoneme = true;
-    totalExpectedBudget += budget.expected;
-
-    if (pDur > budget.maxAllowed + RATIO_EPSILON) {
-      const overrunRatio = pDur / budget.maxAllowed;
-      if (!worstPhoneme || overrunRatio > worstPhoneme.overrunRatio) {
-        worstPhoneme = {
-          phoneme: p.phoneme,
-          role: budget.role,
-          duration: pDur,
-          expected: budget.expected,
-          maxAllowed: budget.maxAllowed,
-          overrunRatio,
-        };
-      }
-    }
-  }
-
-  const effectiveRatio = totalExpectedBudget > 0 ? timing.duration / totalExpectedBudget : timing.durationRatio;
-  // Whole-word check applies to plain words (no Tajweed holds) when stretched well past
-  // expected tempo, whether at a pause or mid-segment (higher tolerance mid-segment so
-  // slight prosodic variation is ignored while swallowed silences are still caught).
-  const plainWordRatioThreshold = isLastInSegment ? WORD_TOO_LONG_RATIO : WORD_TOO_LONG_RATIO + 0.5;
-  const plainWordTooLong =
-    !hasHoldPhoneme &&
-    effectiveRatio > plainWordRatioThreshold + RATIO_EPSILON &&
-    timing.duration > PLAIN_PHONEME_MIN_CEILING_SECONDS;
-
-  return {
-    timing,
-    tooLong: worstPhoneme !== null || plainWordTooLong,
-    worstPhoneme,
-    hasHoldPhoneme,
-    effectiveRatio,
-  };
-}
-
-function timingForWord(word: AlignedWord, msPerPhoneme: number | null): WordTiming | null {
-  if (msPerPhoneme === null || msPerPhoneme <= 0) return null;
-
-  const phonemeWeight = weightedPhonemeCount(word.phonemes ?? []);
-  if (phonemeWeight <= 0) return null;
-
-  const duration = word.end - word.start;
-  if (!Number.isFinite(duration) || duration <= 0) return null;
-
-  const expectedDuration = (phonemeWeight * msPerPhoneme) / 1000;
-  if (expectedDuration <= 0) return null;
-
-  return {
-    duration,
-    expectedDuration,
-    durationRatio: duration / expectedDuration,
-    phonemeWeight,
-  };
+  return null;
 }
 
 function largestInternalGap(
@@ -511,93 +534,37 @@ function largestInternalGap(
 
 /**
  * Word-level Revise checks. At most one issue is emitted per word so the Revise
- * list stays short and actionable. No data is mutated.
+ * list stays accurate and actionable. No data is mutated.
  */
 function wordIssuesForWord(
   word: AlignedWord,
   surahNumber: number,
   ayahNumber: number,
   segmentIndex: number,
-  isLastInSegment: boolean,
-  msPerPhoneme: number | null,
   resolvedIds: Set<string>
 ): ConfidenceIssue[] {
-  const hasExplicitRef = Boolean(word.ref && word.ref.trim());
-  const reference = referenceBaseSequence(hasExplicitRef ? word.ref! : (word.word ?? ''));
   const phonemes = word.phonemes ?? [];
-  const attached = attachedBaseSequence(phonemes);
-  const { timing, tooLong, worstPhoneme, effectiveRatio } = inspectWordPhonemeTimings(
-    word,
-    msPerPhoneme,
-    isLastInSegment,
-  );
+  const attachedStr = phonemes.map((p) => p.phoneme ?? '').join('');
+  const phoneticRef = resolveWordPhoneticRef(word, surahNumber, ayahNumber);
 
-  if (tooLong && timing !== null) {
-    const id = wordIssueId('word_too_long', word, segmentIndex);
-    const message = worstPhoneme
-      ? worstPhoneme.role === 'plain'
-        ? `Phoneme '${worstPhoneme.phoneme}' lasted ${round(worstPhoneme.duration, 2)}s vs ${round(worstPhoneme.expected, 2)}s expected`
-        : `Phoneme '${worstPhoneme.phoneme}' (${worstPhoneme.role}) lasted ${round(worstPhoneme.duration, 2)}s (max ${round(worstPhoneme.maxAllowed, 1)}s)`
-      : `Word lasts ${round(timing.duration, 2)}s vs ${round(timing.expectedDuration, 2)}s expected`;
-    return [{
-      ...baseIssue(id, surahNumber, ayahNumber, word.location, word.word, word.start),
-      type: 'word_too_long',
-      message,
-      // Only missing_word is critical; timing/hold alerts stay normal warnings.
-      severity: 'warning',
-      resolved: isWordReviewed(word, id, resolvedIds),
-      duration: round(timing.duration, 2),
-      expected_duration: round(timing.expectedDuration, 2),
-      ms_per_phoneme: round(msPerPhoneme ?? 0, 1),
-      ref: word.ref,
-      timing: {
-        duration_seconds: round(timing.duration, 3),
-        expected_duration_seconds: round(timing.expectedDuration, 3),
-        duration_ratio: round(effectiveRatio, 3),
-        ms_per_phoneme: round(msPerPhoneme ?? 0, 1),
-        phoneme_weight: round(timing.phonemeWeight, 3),
-        max_ratio: WORD_TOO_LONG_RATIO,
-      },
-    } as ConfidenceIssue];
-  }
-
-  if (reference.length > 0 && phonemes.length > 0) {
-    const distance = editDistance(attached, reference);
-    const matchRatio = phonemeMatchRatio(attached, reference);
-    const terminalMismatch =
-      hasExplicitRef &&
-      isLastInSegment &&
-      timing !== null &&
-      effectiveRatio > TERMINAL_MISMATCH_MIN_RATIO + RATIO_EPSILON &&
-      distance >= 2;
-    // Without explicit `ref`, Uthmani orthography can vary by 1-2 silent letters,
-    // so only flag clear mismatches (>= 3 edits AND low base-letter agreement).
-    const strongMismatch =
-      distance >= PHONEME_MISMATCH_STRONG_EDITS &&
-      (hasExplicitRef || matchRatio < 0.6);
-
-    if (terminalMismatch || strongMismatch) {
+  if (phoneticRef && attachedStr.length > 0) {
+    const distance = weightedPhonemeDistance(attachedStr, phoneticRef);
+    const ratio = distance / effectiveReferenceLength(phoneticRef);
+    if (distance >= PHONEME_MISMATCH_MIN_COST - 1e-6 && ratio >= PHONEME_MISMATCH_MIN_RATIO - 1e-6) {
       const id = wordIssueId('phoneme_mismatch', word, segmentIndex);
+      const matchRatio = phonemeMatchRatio(attachedStr, phoneticRef);
       return [{
         ...baseIssue(id, surahNumber, ayahNumber, word.location, word.word, word.start),
         type: 'phoneme_mismatch',
-        message: `Attached phonemes differ from reference by ${distance} edit(s)`,
+        message: `Phonemes '${attachedStr}' differ from reference '${phoneticRef}' (dist ${round(distance, 2)})`,
         severity: 'warning',
         resolved: isWordReviewed(word, id, resolvedIds),
-        ref: word.ref,
-        timing: timing === null ? undefined : {
-          duration_seconds: round(timing.duration, 3),
-          expected_duration_seconds: round(timing.expectedDuration, 3),
-          duration_ratio: round(effectiveRatio, 3),
-          ms_per_phoneme: round(msPerPhoneme ?? 0, 1),
-          phoneme_weight: round(timing.phonemeWeight, 3),
-          max_ratio: WORD_TOO_LONG_RATIO,
-        },
+        ref: phoneticRef,
         phoneme_mismatch: {
-          edit_distance: distance,
+          edit_distance: round(distance, 2),
           match_ratio: round(matchRatio, 3),
-          reference: reference.join(''),
-          attached: attached.join(''),
+          reference: phoneticRef,
+          attached: attachedStr,
         },
       } as ConfidenceIssue];
     }
@@ -612,7 +579,7 @@ function wordIssuesForWord(
       message: `Phonemes ${gap.previous} → ${gap.next} are separated by ${round(gap.gap, 2)}s`,
       severity: 'warning',
       resolved: isWordReviewed(word, id, resolvedIds),
-      ref: word.ref,
+      ref: phoneticRef ?? word.ref,
       phoneme_gap: {
         index: gap.index,
         gap_seconds: round(gap.gap, 3),
@@ -626,7 +593,6 @@ function wordIssuesForWord(
   return [];
 }
 
-/** A segment ending before intro starts cannot belong to recitation body. */
 function extraSegmentIssue(
   segment: AyahSegment,
   surahNumber: number,
@@ -662,7 +628,6 @@ function compareIssues(a: ConfidenceIssue, b: ConfidenceIssue): number {
 export function auditSurah(surah: SurahItem, resolvedIds: Set<string>): ConfidenceIssue[] {
   const issues: ConfidenceIssue[] = [];
   const surahNumber = surah.surah_number;
-  const msPerPhoneme = deriveMillisecondsPerPhoneme(surah);
   const introStart = surah.intro?.start;
 
   for (const ayah of surah.ayahs ?? []) {
@@ -672,8 +637,6 @@ export function auditSurah(surah: SurahItem, resolvedIds: Set<string>): Confiden
       const extra = extraSegmentIssue(segment, surahNumber, ayah.ayah, introStart, resolvedIds);
       if (extra) issues.push(extra);
 
-      // A spurious pre-intro fragment is reported once as `extra_segment`;
-      // per-word timing/phoneme checks inside it would be redundant noise.
       if (isPreIntroSegment(segment, introStart)) continue;
 
       const segmentWords = segment.words ?? [];
@@ -683,20 +646,15 @@ export function auditSurah(surah: SurahItem, resolvedIds: Set<string>): Confiden
           surahNumber,
           ayah.ayah,
           segmentIndex,
-          wordIndex === segmentWords.length - 1,
-          msPerPhoneme,
           resolvedIds
         ));
       }
     }
 
     const presentIndices = presentWordIndices(ayah, surahNumber);
-    const ayahTimestamp = Number.isFinite(ayah.start) ? ayah.start : 0;
 
     let indicesToCheck: number[] | null = canonicalWordIndices(ayah.matched_ref, surahNumber, ayah.ayah);
     if (indicesToCheck === null && !ayah.is_repetition && presentIndices.size >= 2) {
-      // Cloud/exported timing JSON omits `matched_ref`, so check small interior gaps (1..8 words)
-      // between aligned words inside the same ayah without hallucinating trailing/partial ranges.
       const sorted = Array.from(presentIndices).sort((a, b) => a - b);
       const interiorMissing: number[] = [];
       for (let i = 0; i < sorted.length - 1; i++) {
@@ -711,18 +669,26 @@ export function auditSurah(surah: SurahItem, resolvedIds: Set<string>): Confiden
     }
 
     if (indicesToCheck === null) continue;
-
-    // A spurious pre-intro fragment is already reported as `extra_segment`.
-    // Its truncated word list must not be read as missing words of the real ayah.
     if (isPreIntroAyah(ayah, introStart)) continue;
+
+    const minCanonicalIndex = indicesToCheck[0];
+    const maxCanonicalIndex = indicesToCheck[indicesToCheck.length - 1];
 
     for (const index of indicesToCheck) {
       if (presentIndices.has(index)) continue;
 
       const location = `${surahNumber}:${ayah.ayah}:${index}`;
       const id = `missing_word_${location}`;
+      const wordLabel = getCachedQuranWord(surahNumber, ayah.ayah, index) ?? `[word ${index}]`;
+      const gapTimestamp = computeMissingWordTimestamp(
+        ayah,
+        surahNumber,
+        index,
+        minCanonicalIndex,
+        maxCanonicalIndex
+      );
       issues.push({
-        ...baseIssue(id, surahNumber, ayah.ayah, location, `[word ${index}]`, ayahTimestamp),
+        ...baseIssue(id, surahNumber, ayah.ayah, location, wordLabel, gapTimestamp),
         type: 'missing_word',
         message: `Canonical word ${index} is missing from ayah ${ayah.ayah}`,
         severity: 'critical',

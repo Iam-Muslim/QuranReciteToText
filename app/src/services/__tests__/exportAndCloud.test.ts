@@ -362,4 +362,24 @@ describe('Hugging Face dataset discovery without projects.json', () => {
     expect(project.audio_format).toBe('mp3');
     expect(project.available_surahs).toEqual([1, 2, 36]);
   });
+
+  it('retries transient errors when fetching projects.json before succeeding', async () => {
+    let calls = 0;
+    const manifest = [{ id: 'reciters/Retried', folder: 'reciters/Retried', available_surahs: [1] }];
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      calls++;
+      if (calls === 1) {
+        return new Response('Service Unavailable', { status: 503 });
+      }
+      return new Response(JSON.stringify(manifest), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }));
+
+    const projects = await fetchCloudProjects('owner/dataset');
+    expect(calls).toBe(2);
+    expect(projects).toHaveLength(1);
+    expect(projects[0].folder).toBe('reciters/Retried');
+  });
 });

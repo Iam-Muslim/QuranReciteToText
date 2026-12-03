@@ -93,9 +93,13 @@ export function cleanWordItem(value: RawWord) {
   const text = value.word ?? value.text;
   if (typeof text !== 'string' || text.length === 0) throw new Error('Word is missing text.');
   const phonemes = cleanPhonemes(value.phonemes);
+  const ref = typeof (value as { ref?: unknown }).ref === 'string'
+    ? (value as { ref?: string }).ref?.trim()
+    : undefined;
   return {
     w: wordIndexOf(value),
     text,
+    ...(ref && ref.length > 0 ? { ref } : {}),
     start: Number(secondsOf(value.start, value.start_ms).toFixed(3)),
     end: Number(secondsOf(value.end, value.end_ms).toFixed(3)),
     ...(phonemes.length > 0 ? { phonemes } : {}),

@@ -13,7 +13,7 @@
       @dragleave.prevent="isDraggingFile = false"
       @drop.prevent="handleFileDrop"
       @wheel="handleTimelineWheel"
-      @mousedown="handleTimelineMouseDown"
+      @pointerdown="handleTimelinePointerDown"
       @touchstart="handleTimelineTouchStart"
       @touchmove="handleTimelineTouchMove"
       @touchend="handleTimelineTouchEnd"
@@ -54,16 +54,16 @@
       <!-- Unified Tracks Stage so one viewport-space laser needle spans Waveform + Segments + Words -->
       <div
         class="timeline-tracks-stage"
+        :class="{ 'is-timeline-dragging': Boolean(activeDraggingDividerId || activeDraggingBoundary) }"
         v-show="hasAudioLoaded || timelineSegments.length > 0"
       >
-        <!-- WaveSurfer Waveform Mount (Peaks Layer Only, Zero Memory Allocation) -->
-        <div id="waveform-mount" ref="waveformMount"></div>
+        <!-- WaveSurfer Waveform Mount (Direct Pointer-Capture Scrubber + Peak Envelope) -->
+        <div id="waveform-mount" ref="waveformMount" @pointerdown="onWaveformPointerDown"></div>
 
         <!-- Track 1: Segments Lane (QuranCaption Multi-Segment Architecture) -->
         <div 
           class="track-viewport ayah-track-viewport" 
           ref="ayahTrackViewport"
-          @scroll.passive="onTrackViewportScroll"
         >
         <div 
           class="track-canvas" 
@@ -89,8 +89,7 @@
             <div
               class="ayah-edge-handle edge-left"
               :class="{ 'is-dragging': activeDraggingBoundary?.id === seg.id && activeDraggingBoundary?.edge === 'start' }"
-              @mousedown.stop.prevent="startDragSegmentBoundary(seg, 'start', $event)"
-              @touchstart.stop.prevent="startDragSegmentBoundary(seg, 'start', $event)"
+              @pointerdown.stop.prevent="startDragSegmentBoundary(seg, 'start', $event)"
               title="Drag segment start boundary into silence"
             >
               <div class="edge-grip-bar"></div>
@@ -106,8 +105,7 @@
             <div
               class="ayah-edge-handle edge-right"
               :class="{ 'is-dragging': activeDraggingBoundary?.id === seg.id && activeDraggingBoundary?.edge === 'end' }"
-              @mousedown.stop.prevent="startDragSegmentBoundary(seg, 'end', $event)"
-              @touchstart.stop.prevent="startDragSegmentBoundary(seg, 'end', $event)"
+              @pointerdown.stop.prevent="startDragSegmentBoundary(seg, 'end', $event)"
               title="Drag segment end boundary into silence"
             >
               <div class="edge-grip-bar"></div>
@@ -128,7 +126,6 @@
       <div 
         class="track-viewport word-track-viewport" 
         ref="wordTrackViewport"
-        @scroll.passive="onTrackViewportScroll"
       >
         <div 
           class="track-canvas" 
@@ -160,8 +157,7 @@
               v-if="block.startHandle"
               class="word-boundary-handle handle-start"
               :class="{ 'is-dragging': activeDraggingBoundary?.id === `${block.segment.id}_${block.index}` && activeDraggingBoundary?.edge === 'start' }"
-              @mousedown.stop.prevent="startDragWordBoundary(block.segment, block.word, block.index, 'start', $event)"
-              @touchstart.stop.prevent="startDragWordBoundary(block.segment, block.word, block.index, 'start', $event)"
+              @pointerdown.stop.prevent="startDragWordBoundary(block.segment, block.word, block.index, 'start', $event)"
               title="Drag word start boundary into silence"
             >
               <div class="boundary-bracket">[</div>
@@ -195,8 +191,7 @@
               v-if="block.endHandle"
               class="word-boundary-handle handle-end"
               :class="{ 'is-dragging': activeDraggingBoundary?.id === `${block.segment.id}_${block.index}` && activeDraggingBoundary?.edge === 'end' }"
-              @mousedown.stop.prevent="startDragWordBoundary(block.segment, block.word, block.index, 'end', $event)"
-              @touchstart.stop.prevent="startDragWordBoundary(block.segment, block.word, block.index, 'end', $event)"
+              @pointerdown.stop.prevent="startDragWordBoundary(block.segment, block.word, block.index, 'end', $event)"
               title="Drag word end boundary into silence"
             >
               <div class="boundary-line"></div>
@@ -219,8 +214,7 @@
             class="shared-divider-handle"
             :class="{ 'is-dragging': activeDraggingDividerId === divider.id }"
             :style="{ left: `${divider.time * zoomLevel}px` }"
-            @mousedown.stop.prevent="startDragDivider(divider, $event)"
-            @touchstart.stop.prevent="startDragDivider(divider, $event)"
+            @pointerdown.stop.prevent="startDragDivider(divider, $event)"
             title="Drag shared boundary (Adjusts both adjacent words atomically)"
           >
             <div class="divider-line"></div>
@@ -239,7 +233,13 @@
       <div
         ref="waveformPlayheadLine"
         class="waveform-playhead"
-      ></div>
+      >
+        <div
+          class="waveform-playhead-handle"
+          title="Drag playhead to scrub"
+          @pointerdown.stop="onWaveformPointerDown"
+        ></div>
+      </div>
     </div>
 
       <!-- Interactive DAW Timeline Scrollbar (QuranCaption Pattern) -->
@@ -247,14 +247,13 @@
         class="timeline-scrollbar-track" 
         ref="scrollbarTrack"
         v-show="(hasAudioLoaded || timelineSegments.length > 0) && totalTimelineWidth > viewportClientWidth"
-        @mousedown="handleScrollbarTrackClick"
+        @pointerdown="handleScrollbarTrackClick"
       >
         <div 
           ref="scrollbarThumb"
           class="timeline-scrollbar-thumb"
           :style="{ width: `${scrollbarThumbWidth}px` }"
-          @mousedown.stop.prevent="startDragScrollbarThumb"
-          @touchstart.stop.prevent="startDragScrollbarThumb"
+          @pointerdown.stop.prevent="startDragScrollbarThumb"
         ></div>
       </div>
     </div>
@@ -303,6 +302,16 @@
           <span v-if="projectStore.loopMode.value !== 'none'" class="loop-indicator">
             {{ projectStore.loopMode.value === 'word' ? '1w' : '1v' }}
           </span>
+        </button>
+
+        <button
+          class="bar-btn"
+          @click="auditionSelectedWord(selectedWord)"
+          :disabled="!selectedWord || !hasAudioLoaded"
+          title="Replay Selected Word (P / Shift+Space)"
+          aria-label="Replay Selected Word"
+        >
+          <RotateCcw :size="13" />
         </button>
 
         <div class="time-readout">
@@ -449,6 +458,7 @@ import {
   ChevronRight, 
   UploadCloud, 
   Repeat, 
+  RotateCcw,
   Loader2,
   BookOpen,
   ListTree,
@@ -496,7 +506,10 @@ let resizeObserver: ResizeObserver | null = null;
 
 const selectedWord = computed<AlignedWord | undefined>(() => {
   if (!projectStore.activeWordLocation.value) return undefined;
-  return projectStore.findWordByLocation(projectStore.activeWordLocation.value);
+  return projectStore.findWordByLocation(
+    projectStore.activeWordLocation.value,
+    selectedWordStartTime.value ?? undefined
+  );
 });
 
 function handleLoopCheck(t: number) {
@@ -505,13 +518,13 @@ function handleLoopCheck(t: number) {
 
   if (projectStore.loopMode.value === 'word' && selectedWord.value) {
     const w = selectedWord.value;
-    if (t >= w.end) {
-      ws.setTime(w.start);
+    if (t >= w.end - 0.015) {
+      transport.seekToTime(w.start);
     }
   } else if (projectStore.loopMode.value === 'ayah' && projectStore.activeAyah.value) {
     const a = projectStore.activeAyah.value;
-    if (t >= a.end) {
-      ws.setTime(a.start);
+    if (t >= a.end - 0.015) {
+      transport.seekToTime(a.start);
     }
   }
 }
@@ -547,7 +560,8 @@ const {
   SPEED_PRESETS,
   auditionSelectedWord,
   syncTrackScroll,
-  onTrackViewportScroll,
+  setTimelineScroll,
+  onWaveformPointerDown,
   updateViewportDimensions,
   updatePlayheadDirect,
   handleThemeChanged,
@@ -624,7 +638,8 @@ const {
   startDragDivider,
   startDragWordBoundary,
   startDragSegmentBoundary,
-  handleTimelineMouseDown,
+  handleTimelinePointerDown,
+  consumeSuppressedTap,
   handleScrollbarTrackClick,
   startDragScrollbarThumb,
   handleTimelineWheel: handleWheelRaw,
@@ -639,7 +654,7 @@ const {
   viewportClientWidth,
   scrollbarThumbWidth,
   scrollbarTrack,
-  syncTrackScroll,
+  setTimelineScroll,
   adjustZoom,
   transport.pauseFollow
 );
@@ -668,6 +683,7 @@ function resolveSurahAudioUrl(s: { audio_file?: string | null; audio_url?: strin
 }
 
 function handleSegmentClick(seg: TimelineSegmentItem) {
+  if (consumeSuppressedTap()) return;
   projectStore.selectAyah(seg.ayahNumber);
   const ws = transport.getWaveSurfer();
   if (ws) {
@@ -677,6 +693,7 @@ function handleSegmentClick(seg: TimelineSegmentItem) {
 }
 
 function handleWordClick(w: AlignedWord) {
+  if (consumeSuppressedTap()) return;
   selectedWordStartTime.value = w.start;
   projectStore.selectWord(w.location, false);
   const ws = transport.getWaveSurfer();
@@ -695,7 +712,7 @@ function isTimelineWordActive(w: AlignedWord): boolean {
 }
 
 function isTimelineWordSelected(w: AlignedWord): boolean {
-  if (isPlaying.value) return false;
+  if (isPlaying.value && projectStore.loopMode.value !== 'word' && !projectStore.isWordRangePlaying.value) return false;
   if (projectStore.activeWordLocation.value !== w.location) return false;
   if (selectedWordStartTime.value === null) return true;
   return Math.abs(selectedWordStartTime.value - w.start) < 0.001;
@@ -1078,23 +1095,28 @@ watch(() => projectStore.currentTime.value, (newT) => {
   }
 });
 
-watch(() => projectStore.activeWordLocation.value, (loc) => {
-  const ws = transport.getWaveSurfer();
-  if (!loc || !ws) return;
-  const word = projectStore.findWordByLocation(loc, projectStore.currentTime.value);
-  if (!word) return;
+watch(
+  [() => projectStore.activeWordLocation.value, () => projectStore.navigationRevision.value],
+  ([loc]) => {
+    const ws = transport.getWaveSurfer();
+    if (!ws) return;
+    const word = loc ? projectStore.findWordByLocation(loc, projectStore.currentTime.value) : undefined;
+    selectedWordStartTime.value = word ? word.start : null;
 
-  selectedWordStartTime.value = word.start;
-  const wordPx = word.start * zoomLevel.value;
-  const currentScroll = ws.getScroll();
-  const vpWidth = viewportClientWidth.value;
+    const targetTime = word ? word.start : projectStore.currentTime.value;
+    if (!Number.isFinite(targetTime)) return;
 
-  if (wordPx < currentScroll || wordPx > (currentScroll + vpWidth - 120)) {
-    const targetScroll = Math.max(0, wordPx - vpWidth / 3);
-    ws.setScroll(targetScroll);
-    syncTrackScroll();
+    const targetPx = targetTime * zoomLevel.value;
+    const currentScroll = ws.getScroll();
+    const vpWidth = viewportClientWidth.value;
+
+    if (targetPx < currentScroll || targetPx > (currentScroll + vpWidth - 120)) {
+      const targetScroll = Math.max(0, targetPx - vpWidth / 3);
+      ws.setScroll(targetScroll);
+      syncTrackScroll();
+    }
   }
-});
+);
 
 defineExpose({
   triggerFileInput,

@@ -6,6 +6,7 @@ import { drawPeakEnvelope, type WaveformChannelData } from '../components/wavefo
 import { isTauriEnvironment, getAudioStreamUrl, getAudioWaveform, getDuration, resolveRemoteAudioProxyUrl } from '../services/api';
 import { deriveTimingEnvelopePeaks, isRemoteAudioUrl, planAudioLoad, probeRemoteAudioDuration } from '../services/audioStream';
 import { getHfToken } from '../services/cloudDataset';
+import { SmoothPlaybackClock } from '../services/playbackClock';
 import type { AlignedWord } from '../types/aligner';
 
 // Stored peaks describe amplitude over time; they are not audio. They are drawn
@@ -159,81 +160,61 @@ export function usePlaybackTransport(
   const viewportClientWidth = ref(800);
 
   let lastDisplayTime = 0;
+  let lastProgressRenderAt = 0;
 
-  /** The waveform + track playhead lives in viewport space, so it follows scroll cleanly. */
-  function positionWaveformPlayhead() {
+  /**
+   * The continuous waveform + track playhead lives in viewport space, driven by GPU
+   * subpixel translate3d so the needle and translated lanes glide without stair-stepping.
+   */
+  function positionWaveformPlayhead(scrollOverride?: number) {
     const el = waveformPlayheadLine.value;
     if (!el) return;
-    const scroll = wavesurfer ? wavesurfer.getScroll() : 0;
+    const scroll = scrollOverride !== undefined
+      ? scrollOverride
+      : (wavesurfer ? wavesurfer.getScroll() : 0);
     const x = lastDisplayTime * zoomLevel.value - scroll;
-    // Half-pixel steps: smooth at 60 fps without subpixel shimmer.
-    el.style.transform = `translateX(${Math.round(x * 2) / 2}px)`;
+    el.style.transform = `translate3d(${x.toFixed(3)}px, 0, 0)`;
   }
 
-  function updatePlayheadDirect(t: number) {
+  function updatePlayheadDirect(t: number, scrollOverride?: number) {
     lastDisplayTime = t;
     const px = t * zoomLevel.value;
+    const tx = `translate3d(${px.toFixed(3)}px, 0, 0)`;
     if (segmentPlayheadLine.value) {
-      segmentPlayheadLine.value.style.transform = `translateX(${Math.round(px * 2) / 2}px)`;
+      segmentPlayheadLine.value.style.transform = tx;
     }
     if (wordPlayheadLine.value) {
-      wordPlayheadLine.value.style.transform = `translateX(${Math.round(px * 2) / 2}px)`;
+      wordPlayheadLine.value.style.transform = tx;
     }
-    positionWaveformPlayhead();
+    positionWaveformPlayhead(scrollOverride);
   }
 
   // --- Smooth playback clock -------------------------------------------------
-  // <audio>.currentTime is reported in coarse steps (tens of ms in WebView2),
-  // so drawing it directly makes the cursor stutter/vibrate. Predict the time
-  // from the last anchor at performance.now() and correct drift slowly.
-  let clockAnchorTime = 0;
-  let clockAnchorPerf = 0;
-  let clockRate = 1;
-  let clockStarted = false;
+  // <audio>.currentTime updates in coarse steps (~20-50ms) and can report
+  // readyState < 3 during initial progressive streaming. SmoothPlaybackClock keeps
+  // rAF motion monotonic and rate-clamped so the cursor glides without vibrating.
+  const playbackClock = new SmoothPlaybackClock();
   let mediaBuffering = false;
-  let lastObservedActual = -1;
-  let lastActualProgressAt = 0;
 
   function syncPlaybackClock(audioTime: number) {
-    clockAnchorTime = audioTime;
-    clockAnchorPerf = performance.now();
-    clockRate = playbackRate.value || 1;
-    clockStarted = true;
-    lastObservedActual = audioTime;
-    lastActualProgressAt = clockAnchorPerf;
+    mediaBuffering = false;
+    playbackClock.reset(audioTime, performance.now());
   }
 
-  function advancePlaybackClock(actual: number): number {
-    const now = performance.now();
+  function advancePlaybackClock(actual: number, now: number = performance.now()): number {
     const media = wavesurfer?.getMediaElement();
-    if (Math.abs(actual - lastObservedActual) > 0.0005) {
-      lastObservedActual = actual;
-      lastActualProgressAt = now;
+    const t = playbackClock.step({
+      actual,
+      now,
+      rate: playbackRate.value || 1,
+      isPaused: media ? media.paused : false,
+      isBuffering: mediaBuffering,
+      hasAudioFrameReady: media ? media.readyState >= 3 : true,
+    });
+    if (media && Math.abs(actual - t) < 0.05 && !media.paused && media.readyState >= 3) {
       mediaBuffering = false;
     }
-
-    // Never drift forward while <audio> is still buffering / paused before first audio frame.
-    const isStalledWaiting = media
-      ? (mediaBuffering || media.readyState < 3 || media.paused || now - lastActualProgressAt > 250)
-      : false;
-    if (!clockStarted || isStalledWaiting) {
-      clockAnchorTime = actual;
-      clockAnchorPerf = now;
-      clockRate = playbackRate.value || 1;
-      clockStarted = true;
-      return actual;
-    }
-
-    const predicted = clockAnchorTime + ((now - clockAnchorPerf) / 1000) * clockRate;
-    const drift = actual - predicted;
-    // A real seek/jump: re-anchor instead of trying to correct it gradually.
-    if (Math.abs(drift) > 0.35) {
-      syncPlaybackClock(actual);
-      return actual;
-    }
-    clockAnchorTime += drift * 0.06;
-    const time = clockAnchorTime + ((now - clockAnchorPerf) / 1000) * clockRate;
-    return time > 0 ? time : 0;
+    return t;
   }
 
   // --- Playhead follow (the "eye comfort zone") -----------------------------
@@ -264,15 +245,21 @@ export function usePlaybackTransport(
     // was clicked, so the cursor always ended up parked mid-screen.
     if (offset <= vp * FOLLOW_RIGHT) return;
 
-    // Fractional scroll: rounding to whole pixels makes the whole timeline (and
-    // every line inside it) step once per pixel instead of gliding.
+    // Fractional scroll: follow smoothly without a deadband jump when scroll begins.
     const target = Math.max(0, px - vp * FOLLOW_RIGHT);
-    if (Math.abs(target - scroll) < 0.5) return;
-    wavesurfer.setScroll(target);
-    syncTrackScroll();
+    if (target <= scroll + 0.01) return;
+    setTimelineScroll(target);
   }
 
-  /** Single seek path used by the store, media session and range playback. */
+  function syncProgressOverlay(t: number) {
+    const total = duration.value;
+    if (total > 0 && wavesurfer) {
+      wavesurfer.getRenderer().renderProgress(t / total, true);
+      (wavesurfer as unknown as { emit: (event: string, ...args: unknown[]) => void }).emit('timeupdate', t);
+    }
+  }
+
+  /** Single seek path used by pointer scrub, store, media session, and range playback. */
   function seekToTime(t: number) {
     if (!wavesurfer) return;
     const target = Math.max(0, t);
@@ -281,37 +268,59 @@ export function usePlaybackTransport(
     currentTime.value = target;
     projectStore.updateCurrentTime(target, true);
     updatePlayheadDirect(target);
-    // Leave the view where it is. Re-centring the scroll here pulled the cursor
-    // away from the clicked spot; playback pans it only when it reaches the
-    // right edge of the comfort band (see followPlayhead).
+    syncProgressOverlay(target);
+    lastProgressRenderAt = performance.now();
   }
 
   function startPlaybackClock() {
     if (playbackRafId !== null) return;
     if (wavesurfer) syncPlaybackClock(wavesurfer.getCurrentTime());
+    lastProgressRenderAt = 0;
     const tick = (now: number) => {
       if (!wavesurfer || !isPlaying.value) {
         playbackRafId = null;
         return;
       }
       const actual = wavesurfer.getCurrentTime();
-      const t = advancePlaybackClock(actual);
+      const media = wavesurfer.getMediaElement();
+      if (activePlaybackRange && !media?.seeking) {
+        if (rangeAwaitingSeekSync) {
+          if (actual <= activePlaybackRange.end || now - rangeStartedAt >= 200) {
+            rangeAwaitingSeekSync = false;
+          }
+        }
+        if (!rangeAwaitingSeekSync && actual >= activePlaybackRange.end - 0.015) {
+          if (projectStore.loopMode.value === 'word') {
+            rangeStartedAt = now;
+            seekToTime(activePlaybackRange.start);
+            playbackRafId = requestAnimationFrame(tick);
+            return;
+          }
+          const { onComplete, end } = activePlaybackRange;
+          stopTimeRange();
+          wavesurfer.pause();
+          seekToTime(end);
+          if (onComplete) onComplete();
+          return;
+        }
+      }
+      // Hand over progress/timeupdate ticks strictly to our throttled compositor loop so
+      // WaveSurfer's internal 60/120fps frameScheduler doesn't paint Shadow DOM + Minimap every frame.
+      (wavesurfer as unknown as { frameScheduler?: { stop?: () => void } }).frameScheduler?.stop?.();
+      const t = advancePlaybackClock(actual, now);
+      lastDisplayTime = t;
       // Follow first: the playhead's screen position depends on the new scroll.
       followPlayhead(t);
       updatePlayheadDirect(t);
-      // WaveSurfer's progress fill and the minimap cursor are driven by its own
-      // `timeupdate`, which only fires a few times a second from the media
-      // element. Feed both from the smooth clock so they move every frame.
-      const total = duration.value;
-      if (total > 0 && wavesurfer) {
-        wavesurfer.getRenderer().renderProgress(t / total, true);
-        // `emit` is typed as protected, but it is the documented way to feed a
-        // WaveSurfer event (the minimap plugin listens on it).
-        (wavesurfer as unknown as { emit: (event: string, ...args: unknown[]) => void }).emit('timeupdate', t);
+      // Throttle WaveSurfer's Shadow DOM clipPath progress & Minimap update (~12fps)
+      // so the main compositor loop stays completely tear-free at 60-120fps.
+      if (now - lastProgressRenderAt >= 80) {
+        syncProgressOverlay(t);
+        lastProgressRenderAt = now;
       }
       projectStore.updateCurrentTime(t);
       // Loop boundaries use the media clock so a loop never overshoots.
-      if (onLoopCheck) onLoopCheck(actual);
+      if (!activePlaybackRange && onLoopCheck) onLoopCheck(actual);
 
       if (now - lastTimecodeUpdate >= 100) {
         currentTime.value = t;
@@ -328,12 +337,13 @@ export function usePlaybackTransport(
       cancelAnimationFrame(playbackRafId);
       playbackRafId = null;
     }
-    clockStarted = false;
+    playbackClock.stop();
     if (wavesurfer) {
       const t = wavesurfer.getCurrentTime();
       currentTime.value = t;
       projectStore.updateCurrentTime(t, true);
       updatePlayheadDirect(t);
+      syncProgressOverlay(t);
     }
   }
   let wakeLockSentinel: any = null;
@@ -440,49 +450,162 @@ export function usePlaybackTransport(
   }
 
   /**
-   * Copies the waveform scroll to the word and verse lanes.
-   * Never published through a reactive ref: during playback it changes on every
-   * animation frame and would re-render the timeline. The guard keeps the three
-   * scrollers from echoing scroll events back at each other.
+   * Single-source-of-truth compositor scroll controller:
+   * Translates the Ayah and Word `.track-canvas` layers via GPU `translate3d`
+   * in lockstep with WaveSurfer's scroll offset and the playhead needle —
+   * eliminating native 3-scroller ping-pong, mobile touch-scroll lag, and
+   * subpixel cursor vibration across Web, Android Web, and App.
    */
   let isSyncingScroll = false;
-  let lastProgrammaticScrollLeft = 0;
-  let suppressScrollEchoUntil = 0;
+
+  function applyVisualScroll(scrollLeft: number) {
+    const tx = `translate3d(${(-scrollLeft).toFixed(3)}px, 0, 0)`;
+
+    const ayahCanvas = ayahTrackViewport.value?.firstElementChild as HTMLElement | null;
+    if (ayahCanvas) ayahCanvas.style.transform = tx;
+
+    const wordCanvas = wordTrackViewport.value?.firstElementChild as HTMLElement | null;
+    if (wordCanvas) wordCanvas.style.transform = tx;
+
+    onScrollSync?.(scrollLeft);
+    positionWaveformPlayhead(scrollLeft);
+  }
 
   function syncTrackScroll() {
     if (!wavesurfer || isSyncingScroll) return;
     isSyncingScroll = true;
-    const scrollLeft = wavesurfer.getScroll();
-    lastProgrammaticScrollLeft = scrollLeft;
-    suppressScrollEchoUntil = performance.now() + 80;
-    onScrollSync?.(scrollLeft);
-    if (wordTrackViewport.value && Math.abs(wordTrackViewport.value.scrollLeft - scrollLeft) >= 0.25) {
-      wordTrackViewport.value.scrollLeft = scrollLeft;
-    }
-    if (ayahTrackViewport.value && Math.abs(ayahTrackViewport.value.scrollLeft - scrollLeft) >= 0.25) {
-      ayahTrackViewport.value.scrollLeft = scrollLeft;
-    }
+    applyVisualScroll(wavesurfer.getScroll());
     isSyncingScroll = false;
-    positionWaveformPlayhead();
   }
 
-  function onTrackViewportScroll(event: Event) {
-    const el = event.target as HTMLElement;
-    if (!el || !wavesurfer || isSyncingScroll) return;
-    // Ignore asynchronous native scroll events caused by programmatic syncTrackScroll
-    // (including 1px browser integer/DPI scrollLeft quantization).
-    if (
-      performance.now() < suppressScrollEchoUntil &&
-      Math.abs(el.scrollLeft - lastProgrammaticScrollLeft) <= 2.5
-    ) {
-      return;
+  function setTimelineScroll(targetScroll: number) {
+    if (!wavesurfer || isSyncingScroll) return;
+    isSyncingScroll = true;
+    const clamped = Math.max(0, targetScroll);
+    wavesurfer.setScroll(clamped);
+    applyVisualScroll(wavesurfer.getScroll());
+    isSyncingScroll = false;
+  }
+
+  function onTrackViewportScroll() {
+    // Track viewports use overflow-x: hidden + GPU translate3d; kept for API compatibility.
+  }
+
+  // --- Zero-latency Pointer Capture waveform scrubber ----------------------
+  let scrubRafId: number | null = null;
+  let activeScrubTarget: HTMLElement | null = null;
+  let activeScrubPointerId: number | null = null;
+  let activeScrubCleanup: (() => void) | null = null;
+
+  function cancelScrub() {
+    if (scrubRafId !== null) {
+      cancelAnimationFrame(scrubRafId);
+      scrubRafId = null;
     }
-    if (Math.abs(wavesurfer.getScroll() - el.scrollLeft) > 1.5) {
-      // A real user scroll: let them look around without playback snapping back.
-      pauseFollow();
-      wavesurfer.setScroll(el.scrollLeft);
-      syncTrackScroll();
+    if (activeScrubTarget && activeScrubPointerId !== null) {
+      try {
+        if (activeScrubTarget.hasPointerCapture(activeScrubPointerId)) {
+          activeScrubTarget.releasePointerCapture(activeScrubPointerId);
+        }
+      } catch {
+        // ignore if already released
+      }
     }
+    activeScrubTarget = null;
+    activeScrubPointerId = null;
+    if (activeScrubCleanup) {
+      const cleanup = activeScrubCleanup;
+      activeScrubCleanup = null;
+      cleanup();
+    }
+  }
+
+  function clientXToTimelineTime(clientX: number): number {
+    if (!waveformMount.value || !wavesurfer) return 0;
+    const rect = waveformMount.value.getBoundingClientRect();
+    const scroll = wavesurfer.getScroll();
+    const total = duration.value > 0 ? duration.value : (wavesurfer.getDuration() || 0);
+    const xInStage = clientX - rect.left + scroll;
+    const t = Math.max(0, xInStage / zoomLevel.value);
+    return total > 0 ? Math.min(total, t) : t;
+  }
+
+  function onWaveformPointerDown(e: PointerEvent) {
+    if (!wavesurfer || !waveformMount.value) return;
+    if (e.button !== 0 || !e.isPrimary) return;
+    if (e.altKey) return; // Alt+drag is handled as timeline pan
+
+    e.preventDefault();
+    cancelScrub();
+    pauseFollow(4000);
+
+    const captureEl = (e.currentTarget as HTMLElement | null) || waveformMount.value;
+    activeScrubTarget = captureEl;
+    activeScrubPointerId = e.pointerId;
+    try {
+      captureEl.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore on unsupported environments
+    }
+
+    let latestClientX = e.clientX;
+    let latestTime = clientXToTimelineTime(latestClientX);
+    let lastAudioSeekAt = 0;
+    let lastAudioSeekTime = -1;
+
+    // Immediate visual snap at pointer down (0ms latency)
+    updatePlayheadDirect(latestTime);
+    currentTime.value = latestTime;
+    projectStore.updateCurrentTime(latestTime);
+
+    const commitScrubFrame = () => {
+      scrubRafId = null;
+      if (!wavesurfer) return;
+      const t = clientXToTimelineTime(latestClientX);
+      latestTime = t;
+      updatePlayheadDirect(t);
+      currentTime.value = t;
+      projectStore.updateCurrentTime(t);
+
+      const now = performance.now();
+      if (now - lastAudioSeekAt >= 90 && Math.abs(t - lastAudioSeekTime) >= 0.025) {
+        wavesurfer.setTime(t);
+        syncPlaybackClock(t);
+        syncProgressOverlay(t);
+        lastAudioSeekAt = now;
+        lastAudioSeekTime = t;
+      }
+    };
+
+    const onMove = (moveEvt: PointerEvent) => {
+      if (moveEvt.pointerId !== e.pointerId) return;
+      latestClientX = moveEvt.clientX;
+      pauseFollow(4000);
+      if (scrubRafId === null) {
+        scrubRafId = requestAnimationFrame(commitScrubFrame);
+      }
+    };
+
+    const finishScrub = (endEvt: PointerEvent) => {
+      if (endEvt.pointerId !== e.pointerId) return;
+      if (scrubRafId !== null) {
+        cancelAnimationFrame(scrubRafId);
+        scrubRafId = null;
+      }
+      latestTime = clientXToTimelineTime(endEvt.clientX);
+      cancelScrub();
+      seekToTime(latestTime);
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', finishScrub);
+    window.addEventListener('pointercancel', finishScrub);
+
+    activeScrubCleanup = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', finishScrub);
+      window.removeEventListener('pointercancel', finishScrub);
+    };
   }
 
   // --- Peak-envelope waveform ----------------------------------------------
@@ -573,7 +696,10 @@ export function usePlaybackTransport(
       autoScroll: false,
       autoCenter: false,
       hideScrollbar: true,
-      dragToSeek: true,
+      // Scrubbing & touch gestures are driven directly by Pointer Capture + rAF
+      // in onWaveformPointerDown instead of WaveSurfer's 200ms debounced Shadow DOM handler.
+      interact: false,
+      dragToSeek: false,
       plugins: [minimapPlugin],
     });
 
@@ -659,6 +785,7 @@ export function usePlaybackTransport(
     });
 
     wavesurfer.on('pause', () => {
+      stopTimeRange();
       isPlaying.value = false;
       projectStore.isPlaying.value = false;
       stopPlaybackClock();
@@ -1136,8 +1263,7 @@ export function usePlaybackTransport(
     projectStore.zoomPxPerSec.value = newZoom;
 
     const targetScroll = Math.max(0, focalTime * newZoom - focalOffset);
-    wavesurfer.setScroll(targetScroll);
-    syncTrackScroll();
+    setTimelineScroll(targetScroll);
     updatePlayheadDirect(lastDisplayTime);
   }
 
@@ -1158,19 +1284,19 @@ export function usePlaybackTransport(
     projectStore.playbackRate.value = playbackRate.value;
   }
 
-  let activeRangeListener: ((t: number) => void) | null = null;
+  let activePlaybackRange: { start: number; end: number; onComplete?: () => void } | null = null;
+  let rangeStartedAt = 0;
+  let rangeAwaitingSeekSync = false;
 
   function stopTimeRange() {
-    if (!wavesurfer) return;
-    if (activeRangeListener) {
-      wavesurfer.un('timeupdate', activeRangeListener);
-      activeRangeListener = null;
-    }
+    activePlaybackRange = null;
+    rangeAwaitingSeekSync = false;
+    projectStore.isWordRangePlaying.value = false;
   }
 
   /**
    * Plays ONLY the precise slice from startTime to endTime and halts immediately.
-   * Prevents wasteful forward buffering on large cloud audio files.
+   * Boundary checks run at rAF frequency inside startPlaybackClock().
    */
   function playTimeRange(startTime: number, endTime: number, onComplete?: () => void) {
     if (!wavesurfer) return;
@@ -1187,17 +1313,16 @@ export function usePlaybackTransport(
       }
     }
 
-    seekToTime(clampStart);
-    void wavesurfer.play().catch(() => {});
+    const prevTime = wavesurfer.getCurrentTime();
+    activePlaybackRange = { start: clampStart, end: clampEnd, onComplete };
+    rangeStartedAt = performance.now();
+    rangeAwaitingSeekSync = prevTime > clampEnd;
+    projectStore.isWordRangePlaying.value = true;
 
-    activeRangeListener = (t: number) => {
-      if (t >= clampEnd) {
-        wavesurfer?.pause();
-        stopTimeRange();
-        if (onComplete) onComplete();
-      }
-    };
-    wavesurfer.on('timeupdate', activeRangeListener);
+    seekToTime(clampStart);
+    void wavesurfer.play().catch(() => {
+      stopTimeRange();
+    });
   }
 
   function auditionSelectedWord(word: AlignedWord | undefined | null) {
@@ -1213,6 +1338,7 @@ export function usePlaybackTransport(
   }
 
   function destroy() {
+    cancelScrub();
     projectStore.setPlaybackSeekHandler(null);
     stopTimeRange();
     releaseWakeLock();
@@ -1237,6 +1363,7 @@ export function usePlaybackTransport(
     togglePlay,
     skipBackward,
     skipForward,
+    seekToTime,
     adjustZoom,
     updateZoom,
     changePlaybackRate,
@@ -1246,7 +1373,9 @@ export function usePlaybackTransport(
     playTimeRange,
     stopTimeRange,
     syncTrackScroll,
+    setTimelineScroll,
     onTrackViewportScroll,
+    onWaveformPointerDown,
     updateViewportDimensions,
     updatePlayheadDirect,
     pauseFollow,

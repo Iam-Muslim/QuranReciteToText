@@ -33,7 +33,7 @@
           <button 
             class="workspace-tab" 
             :class="{ 'active': activeViewMode === 'local' }"
-            @click="activeViewMode = 'local'"
+            @click="switchViewMode('local')"
           >
             <HardDrive :size="13" />
             <span>Local</span>
@@ -42,7 +42,7 @@
           <button 
             class="workspace-tab" 
             :class="{ 'active': activeViewMode === 'cloud' }"
-            @click="activeViewMode = 'cloud'; fetchCloudProjects()"
+            @click="switchViewMode('cloud')"
           >
             <span style="font-size: 13px;">🤗</span>
             <span>Hugging Face</span>
@@ -163,14 +163,36 @@
           </div>
         </div>
 
-        <!-- Empty Results after Search Filter -->
+        <!-- Error State for Hugging Face -->
+        <div v-else-if="cloudFetchError && cloudProjects.length === 0" class="no-search-results anim-rise">
+          <span style="font-size: 32px; margin-bottom: 8px;">🤗</span>
+          <h3 class="empty-title">Could not load Hugging Face projects</h3>
+          <p class="empty-desc">{{ cloudFetchError }}</p>
+          <div style="display: flex; gap: 8px; justify-content: center; margin-top: 8px;">
+            <button class="btn-primary" @click="fetchCloudProjects()">
+              <span>Retry</span>
+            </button>
+            <button class="btn-secondary" @click="openHfSettingsModal">
+              <Settings2 :size="12" />
+              <span>Dataset Config</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Empty Results after Search / Filter or Truly Empty Dataset -->
         <div v-else-if="filteredCloudProjects.length === 0" class="no-search-results anim-rise">
           <span style="font-size: 32px; margin-bottom: 8px;">🤗</span>
-          <h3 class="empty-title">No recitation projects found</h3>
+          <h3 class="empty-title">{{ cloudProjects.length > 0 ? 'No matching projects' : 'No recitation projects found' }}</h3>
           <p class="empty-desc" v-if="searchQuery">No projects matching "{{ searchQuery }}" in {{ currentHfRepo }}.</p>
+          <p class="empty-desc" v-else-if="cloudProjects.length > 0 && activeStatusFilter !== 'all'">
+            {{ cloudProjects.length }} project{{ cloudProjects.length === 1 ? '' : 's' }} available in {{ currentHfRepo }}, hidden by the active status filter.
+          </p>
           <p class="empty-desc" v-else>No recitation projects found in {{ currentHfRepo }}.</p>
           <div style="display: flex; gap: 8px; justify-content: center; margin-top: 8px;">
-            <button v-if="searchQuery" class="btn-secondary" @click="searchQuery = ''; activeStatusFilter = 'all'">Clear Search</button>
+            <button v-if="searchQuery || activeStatusFilter !== 'all'" class="btn-secondary" @click="searchQuery = ''; activeStatusFilter = 'all'">Show All Projects</button>
+            <button v-else class="btn-secondary" @click="fetchCloudProjects()">
+              <span>Retry</span>
+            </button>
             <button class="btn-secondary" @click="openHfSettingsModal">
               <Settings2 :size="12" />
               <span>Dataset Config</span>
@@ -762,7 +784,29 @@ import {
 import { getProjectFileName, normalizeProjectSummary } from '../services/projectSummary';
 
 const CACHE_KEY = 'quran_studio_projects_cache';
+const CLOUD_CACHE_KEY_PREFIX = 'quran_studio_cloud_projects_cache::';
 const CLONED_HF_KEY = 'quran_cloned_hf_projects';
+
+function readCloudCache(repo: string): CloudReciterProject[] | null {
+  if (!repo) return null;
+  try {
+    const raw = localStorage.getItem(`${CLOUD_CACHE_KEY_PREFIX}${repo}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeCloudCache(repo: string, items: CloudReciterProject[]) {
+  if (!repo) return;
+  try {
+    localStorage.setItem(`${CLOUD_CACHE_KEY_PREFIX}${repo}`, JSON.stringify(items));
+  } catch {
+    // ignore storage quota errors
+  }
+}
 
 function readClonedHfKeys(): Set<string> {
   try {
@@ -794,6 +838,8 @@ function errorMessage(error: unknown): string {
 const activeViewMode = ref<'local' | 'cloud'>('local');
 const cloudProjects = ref<CloudReciterProject[]>([]);
 const cloudProjectsLoaded = ref(false);
+const cloudFetchError = ref('');
+let cloudFetchGeneration = 0;
 const isFetchingCloud = ref(false);
 const openingProjectId = ref<string | null>(null);
 const openingProjectProgress = ref('');
@@ -871,33 +917,78 @@ function refreshHfTokenState() {
   hfTokenPresent.value = getHfToken().trim().length > 0;
 }
 
+function switchViewMode(mode: 'local' | 'cloud') {
+  if (activeViewMode.value !== mode) {
+    activeViewMode.value = mode;
+    // Reset status/search filters across Local <-> Hugging Face so a filter like
+    // Verified on Local never hides unverified Hugging Face projects as "not found".
+    activeStatusFilter.value = 'all';
+    searchQuery.value = '';
+  }
+  if (mode === 'cloud') {
+    const repo = getHfRepo();
+    currentHfRepo.value = repo;
+    if (cloudProjects.value.length === 0 && repo) {
+      const cached = readCloudCache(repo);
+      if (cached && cached.length > 0) {
+        cloudProjects.value = cached;
+        cloudProjectsLoaded.value = true;
+      }
+    }
+    fetchCloudProjects();
+  }
+}
+
 async function fetchCloudProjects() {
+  const gen = ++cloudFetchGeneration;
   currentHfRepo.value = getHfRepo();
   refreshHfTokenState();
+  cloudFetchError.value = '';
   if (!currentHfRepo.value) {
     cloudProjects.value = [];
+    cloudProjectsLoaded.value = false;
     isFetchingCloud.value = false;
     return;
   }
+  if (cloudProjects.value.length === 0) {
+    const cached = readCloudCache(currentHfRepo.value);
+    if (cached && cached.length > 0) {
+      cloudProjects.value = cached;
+      cloudProjectsLoaded.value = true;
+    }
+  }
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     isFetchingCloud.value = false;
+    const offlineMsg = 'Offline — connect to the internet to browse Hugging Face datasets.';
+    if (cloudProjects.value.length === 0) {
+      cloudFetchError.value = offlineMsg;
+    }
     if (activeViewMode.value === 'cloud') {
-      loadError.value = 'Offline — connect to the internet to browse Hugging Face datasets.';
+      loadError.value = offlineMsg;
       setTimeout(() => { loadError.value = ''; }, 4000);
     }
     return;
   }
   isFetchingCloud.value = true;
   try {
-    cloudProjects.value = await apiFetchCloudProjects();
+    const items = await apiFetchCloudProjects();
+    if (gen !== cloudFetchGeneration) return;
+    cloudProjects.value = items;
     cloudProjectsLoaded.value = true;
+    cloudFetchError.value = '';
+    writeCloudCache(currentHfRepo.value, items);
   } catch (err) {
+    if (gen !== cloudFetchGeneration) return;
+    const msg = `Failed to fetch Hugging Face dataset: ${errorMessage(err)}`;
+    cloudFetchError.value = msg;
     if (activeViewMode.value === 'cloud') {
-      loadError.value = `Failed to fetch Hugging Face dataset: ${errorMessage(err)}`;
+      loadError.value = msg;
       setTimeout(() => { loadError.value = ''; }, 4000);
     }
   } finally {
-    isFetchingCloud.value = false;
+    if (gen === cloudFetchGeneration) {
+      isFetchingCloud.value = false;
+    }
   }
 }
 
@@ -1128,8 +1219,8 @@ const filteredCloudProjects = computed(() => {
     });
   }
 
-  // Apply sorting matching sortKey
-  list.sort((a, b) => {
+  // Apply sorting matching sortKey (without mutating reactive array)
+  return [...list].sort((a, b) => {
     if (sortKey.value === 'name') {
       return (a.project_name || '').localeCompare(b.project_name || '');
     }
@@ -1150,8 +1241,6 @@ const filteredCloudProjects = computed(() => {
     }
     return 0;
   });
-
-  return list;
 });
 
 onMounted(() => {
@@ -1162,6 +1251,14 @@ onMounted(() => {
     }
   } catch (error) {
     console.warn('Could not read project cache:', error);
+  }
+
+  if (currentHfRepo.value) {
+    const cachedCloud = readCloudCache(currentHfRepo.value);
+    if (cachedCloud && cachedCloud.length > 0) {
+      cloudProjects.value = cachedCloud;
+      cloudProjectsLoaded.value = true;
+    }
   }
 
   fetchProjects();
@@ -1198,6 +1295,9 @@ onMounted(() => {
 watch(() => projectStore.currentTab.value, (newTab) => {
   if (newTab === 'projects') {
     fetchProjects();
+    if (activeViewMode.value === 'cloud') {
+      fetchCloudProjects();
+    }
   }
 });
 

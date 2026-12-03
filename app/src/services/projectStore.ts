@@ -59,7 +59,8 @@ import {
   duplicateProject 
 } from './api';
 import { vaultSave, vaultLoad, vaultDelete, vaultDuplicate, persistProjectAudio, safeProjectFileName, uniqueVaultFileName, vaultList } from './projectVault';
-import { auditSurah } from './auditorEngine';
+import { auditSurah, hasCanonicalPhonemeMap, loadCanonicalPhonemes } from './auditorEngine';
+import { Quran } from './Quran';
 import { AutosaveService, type SaveStatus } from './autosaveService';
 import { parseCanonicalSurahs } from './segmentIngest';
 import type { Ref } from 'vue';
@@ -72,6 +73,21 @@ class ProjectStore {
 
   // Global View Tab ('projects' or 'studio')
   public currentTab = ref<'projects' | 'studio'>('projects');
+  private canonicalPhonemesRevision = ref<number>(0);
+  private loadingCanonicalPhonemes = false;
+  private loadingQuranSurahIds = new Set<number>();
+  private auditSuspended = false;
+  private lastComputedIssues: ConfidenceIssue[] = [];
+  public navigationRevision = ref<number>(0);
+  public isWordRangePlaying = ref<boolean>(false);
+
+  public setAuditSuspended(suspended: boolean): void {
+    if (this.auditSuspended === suspended) return;
+    this.auditSuspended = suspended;
+    if (!suspended) {
+      this.canonicalPhonemesRevision.value++;
+    }
+  }
 
   // Active Navigation & Playback State
   public activeSurahNumber = ref<number | null>(null);
@@ -377,7 +393,6 @@ class ProjectStore {
           const first = matchingIssues[0];
           switch (first.type) {
             case 'missing_word': issueBadgeLabel = 'كلمة ناقصة'; break;
-            case 'word_too_long': issueBadgeLabel = 'كلمة أطول'; break;
             case 'phoneme_mismatch': issueBadgeLabel = 'مخالفة فونيمات'; break;
             case 'phoneme_gap': issueBadgeLabel = 'فجوة فونيمات'; break;
             case 'extra_segment': issueBadgeLabel = 'جزء زائد'; break;
@@ -460,9 +475,12 @@ class ProjectStore {
 
     // A manually clicked word is a seek target, not a second permanent
     // highlight: once the playhead has moved on, the click selection is stale
-    // and must not stay lit next to the word actually being played.
+    // and must not stay lit next to the word actually being played — except
+    // while looping or replaying the selected word.
     if (
       this.isPlaying.value &&
+      !this.isWordRangePlaying.value &&
+      this.loopMode.value !== 'word' &&
       this.activeWordLocation.value !== null &&
       this.activeWordLocation.value !== foundLoc
     ) {
@@ -551,10 +569,58 @@ class ProjectStore {
     };
   });
 
+  private ensureCanonicalPhonemesLoaded(surah: SurahItem): void {
+    if (hasCanonicalPhonemeMap() || this.loadingCanonicalPhonemes) return;
+    const needsFallback = (surah.ayahs || []).some(a =>
+      (a.segments || []).some(seg =>
+        (seg.words || []).some(w => !w.ref || !w.ref.trim()),
+      ),
+    );
+    if (!needsFallback) return;
+    this.loadingCanonicalPhonemes = true;
+    loadCanonicalPhonemes()
+      .then((loaded) => {
+        if (loaded) {
+          this.canonicalPhonemesRevision.value++;
+        }
+      })
+      .finally(() => {
+        this.loadingCanonicalPhonemes = false;
+      });
+  }
+
+  private ensureQuranSurahLoaded(surahNumber: number): void {
+    if (!Number.isInteger(surahNumber) || surahNumber < 1 || surahNumber > 114) return;
+    const cached = Quran.surahs.find(s => s.id === surahNumber);
+    if (cached && cached.verses.length > 0) return;
+    if (this.loadingQuranSurahIds.has(surahNumber) || typeof fetch !== 'function') return;
+    this.loadingQuranSurahIds.add(surahNumber);
+    Quran.getSurah(surahNumber)
+      .then((loaded) => {
+        if (loaded.verses.length > 0) {
+          this.canonicalPhonemesRevision.value++;
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        this.loadingQuranSurahIds.delete(surahNumber);
+      });
+  }
+
   // Automated Confidence Auditor Issues (Pure-TS Engine)
   public issues = computed<ConfidenceIssue[]>(() => {
-    if (!this.activeSurah.value || !this.activeSurah.value.ayahs || this.activeSurah.value.ayahs.length === 0) return [];
-    return auditSurah(this.activeSurah.value, this.resolvedIssueIds.value);
+    void this.canonicalPhonemesRevision.value;
+    if (this.auditSuspended) return this.lastComputedIssues;
+    const surah = this.activeSurah.value;
+    if (!surah || !surah.ayahs || surah.ayahs.length === 0) {
+      this.lastComputedIssues = [];
+      return [];
+    }
+    this.ensureCanonicalPhonemesLoaded(surah);
+    this.ensureQuranSurahLoaded(surah.surah_number);
+    const result = auditSurah(surah, this.resolvedIssueIds.value);
+    this.lastComputedIssues = result;
+    return result;
   });
 
   // Manual Verification & Auditor Actions
@@ -766,22 +832,27 @@ class ProjectStore {
     this.activeAyahNumber.value = ayahNum;
     const a = this.activeAyah.value;
     if (a) {
+      this.navigationRevision.value++;
       this.requestSeek(a.start);
     }
   }
 
   public selectWord(location: string, seekAudio: boolean = true, targetTimestamp?: number) {
     this.activeWordLocation.value = location;
+    const [, aStr] = location.split(':');
+    if (aStr) {
+      const parsedAyah = parseInt(aStr, 10);
+      if (!Number.isNaN(parsedAyah)) {
+        this.activeAyahNumber.value = parsedAyah;
+      }
+    }
     const word = this.findWordByLocation(location, targetTimestamp);
-    if (word) {
-      if (seekAudio) {
-        this.requestSeek(targetTimestamp !== undefined ? targetTimestamp : word.start);
-      }
-      // Also update active ayah if different
-      const [, aStr] = location.split(':');
-      if (aStr) {
-        this.activeAyahNumber.value = parseInt(aStr);
-      }
+    const seekTarget = word
+      ? (targetTimestamp !== undefined ? targetTimestamp : word.start)
+      : targetTimestamp;
+    if (seekAudio && seekTarget !== undefined && Number.isFinite(seekTarget)) {
+      this.navigationRevision.value++;
+      this.requestSeek(seekTarget);
     }
   }
 
@@ -1234,8 +1305,12 @@ class ProjectStore {
           const midTime = Number(((original.start + original.end) / 2).toFixed(2));
           const oldEnd = original.end;
 
+          const clonedCopy = JSON.parse(JSON.stringify(original)) as AlignedWord;
+          // Only the first word retains its phonemes after a split; the added half starts blank.
+          delete clonedCopy.phonemes;
+
           const cloneWord: AlignedWord = {
-            ...JSON.parse(JSON.stringify(original)),
+            ...clonedCopy,
             location: original.location,
             start: midTime,
             end: oldEnd,

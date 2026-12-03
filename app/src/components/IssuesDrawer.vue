@@ -65,7 +65,11 @@
       >
         <div class="row-top">
           <span class="mark" :class="markClass(issue)" aria-hidden="true"></span>
-          <span v-if="issue.type === 'missing_word'" class="word word-missing" dir="ltr">
+          <span
+            v-if="issue.type === 'missing_word' && /^\[word \d+\]$/.test(issue.word)"
+            class="word word-missing"
+            dir="ltr"
+          >
             Missing word in Ayah {{ issue.ayah_number }}
           </span>
           <span v-else class="word" dir="rtl" lang="ar">{{ toDisplayArabic(issue.word) }}</span>
@@ -162,7 +166,6 @@ function markClass(issue: ConfidenceIssue): string {
 function reasonLabel(type: ConfidenceIssue['type']): string {
   switch (type) {
     case 'missing_word': return 'Missing Word';
-    case 'word_too_long': return 'Long Phoneme';
     case 'phoneme_mismatch': return 'Phoneme Mismatch';
     case 'phoneme_gap': return 'Silence Gap';
     case 'extra_segment': return 'Extra Segment';

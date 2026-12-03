@@ -296,6 +296,9 @@
   position: relative;
   /* Never let the canvas bleed over the segment lanes below. */
   overflow: hidden;
+  /* Immediate 0ms touch scrubbing on Android Web and tablets without pan delay. */
+  touch-action: none;
+  cursor: crosshair;
 }
 
 /* One continuous playhead line across waveform, ayah segments, and word boxes in viewport space. */
@@ -304,31 +307,46 @@
   top: 0;
   bottom: 0;
   left: 0;
-  width: 1px;
+  width: 1.5px;
   background: var(--playhead-color, var(--ruby-primary));
   pointer-events: none;
   z-index: 40;
   will-change: transform;
-  transform: translateX(-2px);
+  transform: translate3d(-2px, 0, 0);
 }
 
-/* Base Track Viewport (Synced Horizontal Scrolling) */
+.waveform-playhead-handle {
+  position: absolute;
+  top: 0;
+  left: -6px;
+  width: 13px;
+  height: 14px;
+  background: var(--playhead-color, var(--ruby-primary));
+  clip-path: polygon(0 0, 100% 0, 100% 55%, 50% 100%, 0 55%);
+  pointer-events: auto;
+  cursor: ew-resize;
+  touch-action: none;
+  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.45));
+}
+
+.timeline-tracks-stage.is-timeline-dragging .timeline-word-block {
+  transition: none !important;
+}
+
+/* Base Track Viewport (Unified GPU Transform Scrolling — Zero Native Scroll Ping-Pong) */
 .track-viewport {
   position: relative;
-  overflow-x: auto;
-  overflow-y: hidden;
-  scrollbar-width: none;
+  overflow: hidden;
   overflow-anchor: none;
-  overscroll-behavior-x: contain;
+  touch-action: pan-y;
   contain: layout paint style;
-}
-.track-viewport::-webkit-scrollbar {
-  display: none;
 }
 
 .track-canvas {
   height: 100%;
   position: relative;
+  will-change: transform;
+  transform: translate3d(0px, 0, 0);
   contain: layout style paint;
 }
 
@@ -715,6 +733,7 @@ html[data-theme='light'] .word-selected {
   justify-content: center;
   cursor: col-resize;
   z-index: 20;
+  touch-action: none;
 }
 
 .divider-line {
@@ -783,6 +802,7 @@ html[data-theme='light'] .word-selected {
   border-top: 1px solid var(--border-subtle);
   position: relative;
   cursor: pointer;
+  touch-action: none;
 }
 
 .timeline-scrollbar-thumb {
@@ -794,6 +814,7 @@ html[data-theme='light'] .word-selected {
   background: var(--scroll-thumb-hover);
   border-radius: var(--radius-pill);
   cursor: grab;
+  touch-action: none;
   transition: background var(--dur-fast) var(--ease-out),
               box-shadow var(--dur-fast) var(--ease-out);
 }
@@ -831,6 +852,7 @@ html[data-theme='light'] .word-selected {
   cursor: col-resize;
   z-index: 24;
   user-select: none;
+  touch-action: none;
 }
 
 .word-boundary-handle.handle-start {
@@ -883,6 +905,7 @@ html[data-theme='light'] .word-selected {
   display: flex;
   align-items: center;
   justify-content: center;
+  touch-action: none;
 }
 
 .ayah-edge-handle.edge-left {
@@ -1131,8 +1154,8 @@ html[data-theme='light'] .divider-time-tooltip {
     height: 28px;
   }
   .track-viewport {
-    -webkit-overflow-scrolling: touch;
-    touch-action: pan-x pan-y;
+    overflow: hidden;
+    touch-action: pan-y;
   }
 }
 

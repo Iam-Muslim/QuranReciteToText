@@ -1,22 +1,28 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
+import { Quran, Verse, Word } from '../Quran';
 import {
   ISSUE_PRIORITY,
   PHONEME_GAP_SECONDS,
-  PHONEME_MISMATCH_STRONG_EDITS,
-  WORD_TOO_LONG_RATIO,
+  PHONEME_MISMATCH_MIN_COST,
+  PHONEME_MISMATCH_MIN_RATIO,
   attachedBaseSequence,
   auditSurah,
   canonicalWordIndices,
   editDistance,
   phonemeBase,
   phonemeMatchRatio,
+  phoneticSubstitutionCost,
   referenceBaseSequence,
   referencePhonemeTokens,
+  setCanonicalPhonemeMap,
+  weightedPhonemeDistance,
 } from '../auditorEngine';
 import type { AlignedWord, SurahItem } from '../../types/aligner';
 
 interface WordOptions {
+  wordText?: string;
   ref?: string;
+  omitRef?: boolean;
   score?: number;
   times?: Array<[number, number]>;
 }
@@ -28,13 +34,13 @@ function makeWord(
   tokens: string[],
   options: WordOptions = {}
 ): AlignedWord {
-  const ref = options.ref ?? 'بِسمِ';
+  const ref = options.omitRef ? undefined : (options.ref ?? 'بِسمِ');
   const times = options.times;
   const step = (end - start) / tokens.length;
   return {
-    word: ref,
+    word: options.wordText ?? ref ?? 'بِسْمِ',
     location,
-    ref,
+    ...(ref !== undefined ? { ref } : {}),
     start,
     end,
     score: options.score,
@@ -50,12 +56,12 @@ function plain(location: string, start: number): AlignedWord {
   return makeWord(location, start, start + 0.6, ['بِ', 'س', 'مِ']);
 }
 
-function surahFromSegments(segments: AlignedWord[][], matchedRef?: string): SurahItem {
+function surahFromSegments(segments: AlignedWord[][], matchedRef?: string, surahNumber = 1): SurahItem {
   const all = segments.flat();
   const start = all.length > 0 ? Math.min(...all.map((word) => word.start)) : 0;
   const end = all.length > 0 ? Math.max(...all.map((word) => word.end)) : 0;
   return {
-    surah_number: 1,
+    surah_number: surahNumber,
     surah_name_arabic: 'الفاتحة',
     surah_name_english: 'Al-Fatihah',
     status: 'aligned',
@@ -74,22 +80,11 @@ function surahFromSegments(segments: AlignedWord[][], matchedRef?: string): Sura
   };
 }
 
-function baselineThen(target: AlignedWord): SurahItem {
-  const words = [
-    plain('1:1:91', 0),
-    plain('1:1:92', 0.6),
-    plain('1:1:93', 1.2),
-    plain('1:1:94', 1.8),
-    plain('1:1:95', 2.4),
-    target,
-  ];
-  return surahFromSegments([words]);
-}
-
-const issueTypes = (surah: SurahItem): string[] =>
-  auditSurah(surah, new Set<string>()).map((issue) => issue.type);
-
 describe('auditorEngine', () => {
+  afterEach(() => {
+    setCanonicalPhonemeMap(null);
+  });
+
   it('tokenizes canonical reference phonemes and base sequences', () => {
     expect(referencePhonemeTokens('عَممممَ')).toEqual(['عَ', 'ممممَ']);
     expect(phonemeBase('ممممَ')).toBe('م');
@@ -98,160 +93,117 @@ describe('auditorEngine', () => {
     expect(referenceBaseSequence('عَممممَ')).toEqual(['ع', 'م']);
     expect(attachedBaseSequence([{ phoneme: 'عَ' }, { phoneme: 'ممممَ' }, { phoneme: 'مَ' }])).toEqual(['ع', 'م']);
     expect(editDistance(['ب', 'س', 'م'], ['ل', 'س', 'م'])).toBe(1);
-    expect(phonemeMatchRatio(['ب'], ['ب', 'س', 'م'])).toBeCloseTo(1 / 3, 6);
+    expect(phonemeMatchRatio('بِسمِ', 'بِسمِ')).toBe(1);
   });
 
-  it('reads canonical word range from matched_ref only', () => {
-    expect(canonicalWordIndices('78:7:1-78:7:2', 78, 7)).toEqual([1, 2]);
-    expect(canonicalWordIndices('78:7:1-78:8:2', 78, 7)).toBeNull();
-    expect(canonicalWordIndices(undefined, 78, 7)).toBeNull();
+  it('implements exact phonetics.py substitution rules and repeat holds with zero false cost', () => {
+    // Hamza variants + equiv Quranic glyphs + harakat/sukoon
+    expect(phoneticSubstitutionCost('ء'.codePointAt(0)!, 'أ'.codePointAt(0)!)).toBe(0);
+    expect(phoneticSubstitutionCost('ن'.codePointAt(0)!, 'ں'.codePointAt(0)!)).toBe(0);
+    expect(phoneticSubstitutionCost('ي'.codePointAt(0)!, 'ۦ'.codePointAt(0)!)).toBe(0);
+    expect(phoneticSubstitutionCost('ة'.codePointAt(0)!, 'ت'.codePointAt(0)!)).toBe(0);
+    expect(phoneticSubstitutionCost('ق'.codePointAt(0)!, 'ك'.codePointAt(0)!)).toBe(0.25);
+
+    // Reciting Madd or Ghunna longer than reference pays 0.0
+    expect(weightedPhonemeDistance('ررَحِۦۦۦۦۦۦم', 'ررَحِۦۦم')).toBe(0);
+    expect(weightedPhonemeDistance('ممممَاا', 'ممَاا')).toBe(0);
+    // Zero-cost tajweed markers & waqf/wasl haraka-sukoon shifts pay 0.0
+    expect(weightedPhonemeDistance('ءَلحَمدُ', 'ءَلحَمدْ')).toBe(0);
   });
 
-  it('orders missing words first', () => {
-    const words = [
-      makeWord('1:1:1', 0, 0.6, ['بِ', 'س', 'مِ']),
-      makeWord('1:1:2', 0.6, 1.2, ['بِ', 'س', 'مِ']),
-      makeWord('1:1:3', 1.2, 1.8, ['بِ', 'س', 'مِ']),
-      makeWord('1:1:4', 1.8, 2.4, ['بِ', 'س', 'مِ']),
-      makeWord('1:1:5', 2.4, 3.0, ['بِ', 'س', 'مِ']),
-    ];
-    const surah = surahFromSegments([words], '1:1:1-1:1:6');
-    const issues = auditSurah(surah, new Set<string>());
+  it('never emits removed noisy or long-phoneme checks', () => {
+    const forbidden = ['word_too_long', 'word_too_short', 'low_score', 'low_coverage'];
+    for (const type of forbidden) {
+      expect(Object.keys(ISSUE_PRIORITY)).not.toContain(type);
+    }
 
-    expect(ISSUE_PRIORITY.missing_word).toBe(0);
-    expect(issues[0].type).toBe('missing_word');
-    expect(issues[0].location).toBe('1:1:6');
-    expect(issues[0].severity).toBe('critical');
+    const longPlain = makeWord('1:1:1', 0, 8.5, ['رَ', 'حِ', 'ۦۦۦۦ', 'مِ'], { ref: 'ررَحِۦۦۦۦم' });
+    const surah = surahFromSegments([[longPlain, plain('1:1:2', 8.5), plain('1:1:3', 9.1)]]);
+    expect(auditSurah(surah, new Set())).toEqual([]);
   });
 
-  it('flags a segment-final plain word whose phoneme durations overrun expected time as warning', () => {
-    const target = makeWord('1:1:1', 3.0, 4.5, ['بِ', 'س', 'مِ']);
-    const issues = auditSurah(baselineThen(target), new Set<string>());
-    const issue = issues.find((entry) => entry.type === 'word_too_long');
-
-    expect(issue?.severity).toBe('warning');
-    expect(issue?.timing?.duration_ratio).toBeGreaterThan(WORD_TOO_LONG_RATIO);
-  });
-
-  it('allows up to 4-6s on legitimate madd, ghunna, and shadda phonemes without false alarms', () => {
-    const maddWord = makeWord(
-      '1:1:1',
-      3.0,
-      9.1,
-      ['رَ', 'حِ', 'ي', 'مِ'],
-      {
-        ref: 'رَحِيمِ',
-        times: [[3.0, 3.2], [3.2, 3.4], [3.4, 8.9], [8.9, 9.1]], // 5.5s terminal Madd Arid
-      },
+  it('does not falsely flag Uthmani script when word.ref is omitted and no canonical map is loaded', () => {
+    const rahman = makeWord(
+      '1:1:3',
+      1.0,
+      2.2,
+      ['ررَ', 'ح', 'مَ', 'اا', 'نِ'],
+      { wordText: 'ٱلرَّحْمَـٰنِ', omitRef: true },
     );
-    expect(issueTypes(baselineThen(maddWord))).not.toContain('word_too_long');
-
-    const ghunnaWord = makeWord(
-      '1:1:1',
-      3.0,
-      7.2,
-      ['عَ', 'مممَ'],
-      {
-        ref: 'عَمَّ',
-        times: [[3.0, 3.2], [3.2, 7.2]], // 4.0s ghunna hold
-      },
-    );
-    expect(issueTypes(baselineThen(ghunnaWord))).not.toContain('word_too_long');
-
-    const shaddaWord = makeWord(
-      '1:1:1',
-      3.0,
-      6.8,
-      ['ضَ', 'الل'],
-      {
-        ref: 'ضَلَّ',
-        times: [[3.0, 3.2], [3.2, 6.8]], // 3.6s shadda hold
-      },
-    );
-    expect(issueTypes(baselineThen(shaddaWord))).not.toContain('word_too_long');
+    const surah = surahFromSegments([[rahman]]);
+    expect(auditSurah(surah, new Set())).toEqual([]);
   });
 
-  it('flags an individual non-hold phoneme that swallows excessive duration even when other phonemes are normal', () => {
-    const blownPlain = makeWord(
-      '1:1:1',
-      3.0,
-      5.0,
-      ['بِ', 'س', 'مِ'],
-      {
-        times: [[3.0, 3.2], [3.2, 4.8], [4.8, 5.0]], // 'س' is 1.6s (plain consonant)
-      },
-    );
-    const issue = auditSurah(baselineThen(blownPlain), new Set<string>())
-      .find((entry) => entry.type === 'word_too_long');
-    expect(issue?.severity).toBe('warning');
-    expect(issue?.message).toContain("'س'");
+  it('uses canonical ordered_quran_phonemes map when word.ref is omitted', () => {
+    setCanonicalPhonemeMap({
+      '1:1': ['بِسمِ', 'للَااهِ', 'ررَحمَاانِ', 'ررَحِۦۦۦۦم'],
+      '67:16': ['ءَءَمِن', 'ممَںںں'],
+    });
 
-    const runawayMadd = makeWord(
-      '1:1:1',
-      3.0,
-      10.6,
-      ['رَ', 'حِ', 'ي', 'مِ'],
-      {
-        ref: 'رَحِيمِ',
-        times: [[3.0, 3.2], [3.2, 3.4], [3.4, 10.4], [10.4, 10.6]], // 7.0s (> 6s limit)
-      },
-    );
-    expect(issueTypes(baselineThen(runawayMadd))).toContain('word_too_long');
+    // Valid recitation of ٱلرَّحْمَـٰنِ even with omitted word.ref -> 0 issues
+    const valid = makeWord('1:1:3', 1.0, 2.2, ['ررَ', 'ح', 'مَ', 'اا', 'نِ'], {
+      wordText: 'ٱلرَّحْمَـٰنِ',
+      omitRef: true,
+    });
+    expect(auditSurah(surahFromSegments([[valid]]), new Set())).toEqual([]);
+
+    // Real mismatch like 67:16:2 (`ممَںںں` recited as `ءِننننَهُۥۥ`) -> flagged!
+    const broken: AlignedWord = {
+      word: 'مَّن',
+      location: '67:16:2',
+      start: 2.0,
+      end: 2.8,
+      phonemes: [
+        { phoneme: 'ءِ', start: 2.0, end: 2.1 },
+        { phoneme: 'ننننَ', start: 2.1, end: 2.5 },
+        { phoneme: 'هُۥۥ', start: 2.5, end: 2.8 },
+      ],
+    };
+    const surah67: SurahItem = {
+      surah_number: 67,
+      surah_name_arabic: 'الملك',
+      surah_name_english: 'Al-Mulk',
+      status: 'aligned',
+      ayahs: [{ ayah: 16, start: 2.0, end: 2.8, segments: [{ segment: 1, start: 2.0, end: 2.8, words: [broken] }] }],
+    };
+    const issues = auditSurah(surah67, new Set());
+    expect(issues).toHaveLength(1);
+    expect(issues[0].type).toBe('phoneme_mismatch');
+    expect(issues[0].phoneme_mismatch?.edit_distance).toBeGreaterThanOrEqual(PHONEME_MISMATCH_MIN_COST);
+    expect(issues[0].phoneme_mismatch?.match_ratio).toBeLessThan(1 - PHONEME_MISMATCH_MIN_RATIO + 0.01);
   });
 
-  it('uses a strict plain-word too_long boundary above ceiling', () => {
-    const withinBudget = makeWord('1:1:1', 3.0, 4.05, ['بِ', 'س', 'مِ']); // 1.75x < 1.8x
-    const overBudget = makeWord('1:1:1', 3.0, 4.2, ['بِ', 'س', 'مِ']); // 2.0x > 1.8x
-
-    expect(issueTypes(baselineThen(withinBudget))).not.toContain('word_too_long');
-    expect(issueTypes(baselineThen(overBudget))).toContain('word_too_long');
-  });
-
-  it('flags a terminal phoneme mismatch on a stretched final word with multiple edits', () => {
-    const target = makeWord('1:1:1', 3.0, 3.35, ['بِ']);
-    const issue = auditSurah(baselineThen(target), new Set<string>())
+  it('flags genuine word substitution mismatches like كِلتَ recited as تِلكَ', () => {
+    const mismatch = makeWord('18:33:1', 0, 0.7, ['تِ', 'ل', 'كَ'], {
+      wordText: 'كِلْتَا',
+      ref: 'كِلتَ',
+    });
+    const issue = auditSurah(surahFromSegments([[mismatch]], undefined, 18), new Set())
       .find((entry) => entry.type === 'phoneme_mismatch');
 
     expect(issue?.severity).toBe('warning');
     expect(issue?.phoneme_mismatch?.edit_distance).toBe(2);
-    expect(issue?.phoneme_mismatch?.reference).toBe('بسم');
-    expect(issue?.phoneme_mismatch?.attached).toBe('ب');
+    expect(issue?.phoneme_mismatch?.reference).toBe('كِلتَ');
+    expect(issue?.phoneme_mismatch?.attached).toBe('تِلكَ');
   });
 
-  it('flags a strong mismatch even when the word is not segment-final', () => {
-    const mismatch = makeWord('1:1:1', 0, 0.6, ['لِ', 'رِ', 'نِ']);
-    const words = [
-      mismatch,
-      plain('1:1:2', 0.6),
-      plain('1:1:3', 1.2),
-      plain('1:1:4', 1.8),
-      plain('1:1:5', 2.4),
-    ];
-    const issue = auditSurah(surahFromSegments([words]), new Set<string>())
-      .find((entry) => entry.type === 'phoneme_mismatch');
+  it('reads canonical word range from matched_ref only and orders missing words first', () => {
+    expect(canonicalWordIndices('78:7:1-78:7:2', 78, 7)).toEqual([1, 2]);
+    expect(canonicalWordIndices('78:7:1-78:8:2', 78, 7)).toBeNull();
+    expect(canonicalWordIndices(undefined, 78, 7)).toBeNull();
 
-    expect(issue?.phoneme_mismatch?.edit_distance).toBe(PHONEME_MISMATCH_STRONG_EDITS);
-  });
-
-  it('does not flag a normal word for mild mismatch or low score', () => {
-    const short = makeWord('1:1:1', 0, 0.2, ['بِ'], { score: 0.01 });
-    const words = [
-      short,
-      plain('1:1:2', 0.2),
-      plain('1:1:3', 0.8),
-      plain('1:1:4', 1.4),
-      plain('1:1:5', 2.0),
-      plain('1:1:6', 2.6),
-    ];
-
-    expect(auditSurah(surahFromSegments([words]), new Set<string>())).toEqual([]);
+    const words = [plain('1:1:1', 0), plain('1:1:2', 0.6), plain('1:1:3', 1.2)];
+    const issues = auditSurah(surahFromSegments([words], '1:1:1-1:1:4'), new Set());
+    expect(issues[0].type).toBe('missing_word');
+    expect(issues[0].location).toBe('1:1:4');
+    expect(issues[0].severity).toBe('critical');
   });
 
   it('detects a silence gap between phonemes inside a word', () => {
     const target = makeWord('1:1:1', 3.0, 4.0, ['بِ', 'س', 'مِ'], {
-      times: [[3.0, 3.2], [3.2, 3.4], [3.8, 4.0]], // 0.4s gap (> 0.35s)
+      times: [[3.0, 3.2], [3.2, 3.4], [3.8, 4.0]],
     });
-    const issue = auditSurah(baselineThen(target), new Set<string>())
+    const issue = auditSurah(surahFromSegments([[target]]), new Set<string>())
       .find((entry) => entry.type === 'phoneme_gap');
 
     expect(issue?.severity).toBe('warning');
@@ -259,26 +211,7 @@ describe('auditorEngine', () => {
     expect(issue?.phoneme_gap?.threshold).toBe(PHONEME_GAP_SECONDS);
   });
 
-  it('reports a segment that ends before the intro', () => {
-    const early = makeWord('1:22:1', 0, 0.6, ['بِ', 'س', 'مِ']);
-    const late = makeWord('1:1:1', 6, 6.6, ['بِ', 'س', 'مِ']);
-    const surah: SurahItem = {
-      surah_number: 1,
-      surah_name_arabic: 'الفاتحة',
-      surah_name_english: 'Al-Fatihah',
-      status: 'aligned',
-      intro: { text: '', start: 5, end: 5.5 },
-      ayahs: [
-        { ayah: 22, start: 0, end: 0.6, segments: [{ segment: 1, start: 0, end: 0.6, words: [early] }] },
-        { ayah: 1, start: 6, end: 6.6, segments: [{ segment: 1, start: 6, end: 6.6, words: [late] }] },
-      ],
-    };
-
-    const issues = auditSurah(surah, new Set<string>());
-    expect(issues.some((issue) => issue.type === 'extra_segment' && issue.location === '1:22:1')).toBe(true);
-  });
-
-  it('does not report a pre-intro fragment as missing words', () => {
+  it('reports pre-intro segments cleanly without false missing_word issues', () => {
     const fragment = makeWord('1:24:1', 0, 1.2, ['بِ', 'س', 'مِ']);
     const real = [
       makeWord('1:24:1', 6.0, 6.6, ['بِ', 'س', 'مِ']),
@@ -311,46 +244,57 @@ describe('auditorEngine', () => {
 
     const issues = auditSurah(surah, new Set<string>());
     expect(issues.some((issue) => issue.type === 'missing_word')).toBe(false);
-    expect(issues.some((issue) => issue.type === 'word_too_long')).toBe(false);
     expect(issues.some((issue) => issue.type === 'extra_segment' && issue.location === '1:24:1')).toBe(true);
   });
 
-  it('honours explicit verification ids', () => {
-    const words = [
-      makeWord('1:1:1', 0, 0.6, ['بِ', 'س', 'مِ']),
-      makeWord('1:1:2', 0.6, 1.2, ['بِ', 'س', 'مِ']),
-      makeWord('1:1:3', 1.2, 1.8, ['بِ', 'س', 'مِ']),
-      makeWord('1:1:4', 1.8, 2.4, ['بِ', 'س', 'مِ']),
-      makeWord('1:1:5', 2.4, 3.0, ['بِ', 'س', 'مِ']),
-    ];
-    const surah = surahFromSegments([words], '1:1:1-1:1:6');
-    const id = 'missing_word_1:1:6';
-
-    expect(auditSurah(surah, new Set([id])).find((issue) => issue.id === id)?.resolved).toBe(true);
-  });
-
-  it('never mutates the surah', () => {
-    const target = makeWord('1:1:1', 3.0, 4.2, ['بِ', 'س', 'مِ']);
-    const surah = baselineThen(target);
+  it('honours explicit verification ids, never mutates surah, and is deterministic', () => {
+    const words = [plain('1:1:1', 0), plain('1:1:2', 0.6)];
+    const surah = surahFromSegments([words], '1:1:1-1:1:3');
     const before = JSON.stringify(surah);
-    auditSurah(surah, new Set<string>());
+    const id = 'missing_word_1:1:3';
 
+    const first = auditSurah(surah, new Set([id]));
+    const second = auditSurah(surah, new Set([id]));
+    expect(first.find((issue) => issue.id === id)?.resolved).toBe(true);
+    expect(second).toEqual(first);
     expect(JSON.stringify(surah)).toBe(before);
   });
 
-  it('is deterministic', () => {
-    const target = makeWord('1:1:1', 3.0, 4.2, ['بِ', 'س', 'مِ']);
-    const surah = baselineThen(target);
-    const first = auditSurah(surah, new Set<string>());
-    const second = auditSurah(surah, new Set<string>());
+  it('labels missing_word with the canonical Arabic word and points to the gap timestamp', () => {
+    const surah1 = Quran.surahs.find((s) => s.id === 1);
+    const prevVerses = surah1?.verses ?? [];
+    if (surah1) {
+      surah1.verses = [new Verse(1, [new Word('بِسْمِ'), new Word('ٱللَّهِ'), new Word('ٱلرَّحْمَـٰنِ')])];
+    }
 
-    expect(second).toEqual(first);
-  });
+    try {
+      const words = [
+        plain('1:1:1', 1.0),
+        plain('1:1:3', 4.0),
+      ];
+      const surah: SurahItem = {
+        surah_number: 1,
+        surah_name_arabic: 'الفاتحة',
+        surah_name_english: 'Al-Fatihah',
+        status: 'aligned',
+        ayahs: [
+          {
+            ayah: 1,
+            start: 1.0,
+            end: 5.0,
+            matched_ref: '1:1:1-1:1:3',
+            segments: [{ segment: 1, start: 1.0, end: 5.0, words }],
+          },
+        ],
+      };
 
-  it('removes noisy checks from the issue vocabulary', () => {
-    const forbidden = ['word_too_short', 'low_score', 'low_coverage'];
-    for (const type of forbidden) {
-      expect(Object.keys(ISSUE_PRIORITY)).not.toContain(type);
+      const issues = auditSurah(surah, new Set<string>());
+      const missing = issues.find((issue) => issue.type === 'missing_word');
+      expect(missing).toBeDefined();
+      expect(missing?.word).toBe('ٱللَّهِ');
+      expect(missing?.timestamp).toBe(2.8);
+    } finally {
+      if (surah1) surah1.verses = prevVerses;
     }
   });
 });

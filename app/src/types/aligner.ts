@@ -179,7 +179,6 @@ export interface ProjectSummary {
 export type IssueSeverity = 'critical' | 'warning' | 'info';
 export type IssueType =
   | 'missing_word'
-  | 'word_too_long'
   | 'phoneme_mismatch'
   | 'phoneme_gap'
   | 'extra_segment';

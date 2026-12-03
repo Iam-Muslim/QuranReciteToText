@@ -65,8 +65,17 @@ self.addEventListener('fetch', (event) => {
   const req = event.request;
   if (req.method !== 'GET') return;
 
-  // Blob URLs, data URIs, or Tauri IPC bypass the service worker
+  // Blob URLs, data URIs, Tauri IPC, or cross-origin requests (e.g. Hugging Face) bypass the service worker
   if (req.url.startsWith('blob:') || req.url.startsWith('data:') || req.url.includes('tauri:')) {
+    return;
+  }
+  let reqUrl;
+  try {
+    reqUrl = new URL(req.url);
+  } catch {
+    return;
+  }
+  if (reqUrl.origin !== self.location.origin) {
     return;
   }
 
@@ -90,8 +99,15 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Network-first for navigation requests, fallback to cached index.html
+  // Network-first for navigation requests, fallback to cached index.html only for HTML navigations
+  if (req.mode === 'navigate') {
+    event.respondWith(
+      fetch(req).catch(() => caches.match(req).then((cached) => cached || caches.match('/index.html')))
+    );
+    return;
+  }
+
   event.respondWith(
-    fetch(req).catch(() => caches.match(req).then((cached) => cached || caches.match('/index.html')))
+    fetch(req).catch(() => caches.match(req))
   );
 });
