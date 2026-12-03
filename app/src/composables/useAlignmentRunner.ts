@@ -375,318 +375,327 @@ export function useAlignmentRunner(
     };
     abortRunning = error => finish(error);
 
-    alignEventUnlisten = await listen<AlignEvent>('align-event', (event) => {
-      const payload = event.payload;
-      if (payload.type === 'complete' && payload.audio_path.length === 0) {
-        finish(new Error('Alignment completed without an audio path.'));
-        return;
-      }
-
-      try {
-        handleAlignEvent(payload);
-      } catch (error) {
-        finish(asError(error));
-        return;
-      }
-
-      if (payload.type === 'complete') finish();
-      else if (payload.type === 'error') finish(new Error(payload.message));
-    });
-
-    alignPrepUnlisten = await listen<AlignPrepEvent>('align-prep', (event) => {
-      const data = event.payload;
-      if (data.stage !== 'normalize') return;
-
-      const percent = finiteNumber(data.percent);
-      currentStage.value = 'loading';
-      if (typeof data.message === 'string' && data.message.length > 0) {
-        statusMessage.value = data.message;
-      } else {
-        statusMessage.value = percent === undefined
-          ? 'Normalizing audio timestamps…'
-          : `Normalizing audio timestamps… ${percent.toFixed(0)}%`;
-      }
-      if (percent !== undefined) {
-        progressPercent.value = Math.max(progressPercent.value, 2 + clamp(percent, 0, 100) * 0.13);
-      }
-    });
-
-    try {
-      currentStage.value = 'loading';
-      statusMessage.value = 'Checking audio timestamps…';
-      progressPercent.value = Math.max(progressPercent.value, 2);
-      try {
-        const stretchMs = await audioTimestampStretchMs(audioPath);
-        if (stretchMs > 500) {
-          addLog(`Audio PTS stretch detected (${stretchMs}ms). Normalizing timestamps to prevent drift…`, 'warn');
-          statusMessage.value = 'Normalizing audio timestamps…';
-          await normalizeAudioTimestamps(audioPath);
-          addLog('Audio timestamps normalized successfully.', 'success');
+      alignEventUnlisten = await listen<AlignEvent>('align-event', async (event) => {
+        const payload = event.payload;
+        if (payload.type === 'complete' && payload.audio_path.length === 0) {
+          finish(new Error('Alignment completed without an audio path.'));
+          return;
         }
-      } catch (error) {
-        addLog(`Timestamp pre-check skipped: ${messageOf(error)}`, 'warn');
-      }
 
-      if (isAborted.value) {
-        cleanupListeners();
-        return;
-      }
+        try {
+          await handleAlignEvent(payload);
+        } catch (error) {
+          finish(asError(error));
+          return;
+        }
 
-      statusMessage.value = 'Launching alignment engine…';
-      await runAlign({
-        audio_path: audioPath,
-        fast: fastMode.value,
-        qiraat: normalizeRiwayahKey(selectedRiwayah.value).toLowerCase(),
+        if (payload.type === 'complete') finish();
+        else if (payload.type === 'error') finish(new Error(payload.message));
       });
 
-      await completion;
-    } catch (error) {
-      abortRunning = null;
-      cleanupListeners();
-      throw error;
-    }
-  }
+      alignPrepUnlisten = await listen<AlignPrepEvent>('align-prep', (event) => {
+        const data = event.payload;
+        if (data.stage !== 'normalize') return;
 
-  function handleAlignEvent(event: AlignEvent) {
-    if (event.type === 'start') {
-      currentStage.value = 'loading';
-      progressPercent.value = Math.max(progressPercent.value, 2);
-      statusMessage.value = 'Starting alignment engine…';
-      addLog(event.audio ? `Engine starting: ${event.audio}` : 'Engine starting…', 'info');
-      return;
-    }
-
-    if (event.type === 'stderr') {
-      addLog(event.text, 'warn');
-      return;
-    }
-
-    if (event.type === 'error') {
-      errorMessage.value = event.message;
-      addLog(`Alignment error: ${event.message}`, 'error');
-      return;
-    }
-
-    if (event.type === 'progress') {
-      handleProgressEvent(event.data);
-      return;
-    }
-
-    if (!event.result) {
-      throw new Error('Alignment completed without result data.');
-    }
-
-    const audioPath = event.audio_path;
-    if (projectStore.project?.settings) {
-      projectStore.project.settings.riwayah = selectedRiwayah.value;
-    }
-    // Non-strict: the engine's own output is repaired/skipped word by word
-    // instead of being rejected as a whole.
-    const ingested = projectStore.loadAlignedSurah(event.result, audioPath, getAudioStreamUrl(audioPath));
-    if (!ingested) {
-      throw new Error('Alignment result contained no usable surah data.');
-    }
-    for (const warning of ingested.warnings) addLog(warning, 'warn');
-
-    currentStage.value = 'completed';
-    progressPercent.value = 100;
-    statusMessage.value = 'Alignment complete!';
-    projectStore.saveActiveProject()
-      .then(() => addLog('Project saved.', 'success'))
-      .catch(error => addLog(`Could not save project: ${messageOf(error)}`, 'error'));
-    projectStore.currentTab.value = 'studio';
-  }
-
-  function handleProgressEvent(data: AlignmentProgressEvent) {
-    const message = typeof data.message === 'string' && data.message.length > 0 ? data.message : '';
-    if (message.length > 0) statusMessage.value = message;
-
-    if (data.stage === 'loading' || data.step === 'loading') {
-      currentStage.value = 'loading';
-      const progress = finiteNumber(data.progress);
-      progressPercent.value = Math.max(progressPercent.value, progress === undefined ? 4 : clamp(progress, 0, 12));
-      if (message.length === 0) statusMessage.value = 'Initializing engine & models…';
-      return;
-    }
-
-    if (data.stage === 'vad' || data.stage === 'preparing') {
-      currentStage.value = 'vad';
-      progressPercent.value = Math.max(progressPercent.value, 15);
-      if (message.length === 0) {
-        const elapsed = finiteNumber(data.elapsed);
-        statusMessage.value = elapsed !== undefined && elapsed > 0
-          ? `Voice detection finished in ${elapsed.toFixed(1)}s`
-          : 'Decoding audio…';
-      }
-      return;
-    }
-
-    if (data.stage === 'transcribing') {
-      currentStage.value = 'transcribing';
-      const percent = finiteNumber(data.percent);
-      if (percent !== undefined) {
-        progressPercent.value = Math.max(progressPercent.value, Math.min(80, 15 + percent * 0.65));
-      }
-      const speed = finiteNumber(data.speed_x);
-      if (speed !== undefined && speed > 0) speedX.value = speed;
-      if (message.length === 0) {
-        statusMessage.value = percent === undefined ? 'ASR transcription in progress…' : `ASR: ${percent.toFixed(0)}%`;
-      }
-      return;
-    }
-
-    if (data.stage === 'aligning') {
-      currentStage.value = 'aligning';
-      progressPercent.value = Math.max(progressPercent.value, 85);
-      if (message.length === 0) statusMessage.value = 'CTC trellis alignment…';
-      return;
-    }
-
-    if (data.stage === 'matching') {
-      currentStage.value = 'matching';
-      progressPercent.value = Math.max(progressPercent.value, 93);
-      if (message.length === 0) statusMessage.value = 'Quran matching…';
-      return;
-    }
-
-    if (data.stage === 'completed') {
-      currentStage.value = 'completed';
-      progressPercent.value = 100;
-      if (message.length > 0) {
-        statusMessage.value = message;
-        return;
-      }
-      const realTimeFactor = finiteNumber(data.real_time_factor);
-      statusMessage.value = realTimeFactor === undefined ? 'Done' : `Done (${realTimeFactor.toFixed(1)}x RTF)`;
-    }
-  }
-
-  async function startFilesAlignmentQueue() {
-    if (filesQueue.value.length === 0) return;
-
-    isRunning.value = true;
-    isComplete.value = false;
-    isAborted.value = false;
-    errorMessage.value = '';
-    consoleLogs.value = [];
-    currentQueueIndex.value = 0;
-    currentStage.value = 'loading';
-    progressPercent.value = 0;
-    speedX.value = 0;
-    statusMessage.value = 'Preparing alignment…';
-
-    for (let index = 0; index < filesQueue.value.length; index++) {
-      if (isAborted.value) break;
-
-      currentQueueIndex.value = index;
-      const item = filesQueue.value[index];
+        const percent = finiteNumber(data.percent);
+        currentStage.value = 'loading';
+        if (typeof data.message === 'string' && data.message.length > 0) {
+          statusMessage.value = data.message;
+        } else {
+          statusMessage.value = percent === undefined
+            ? 'Normalizing audio timestamps…'
+            : `Normalizing audio timestamps… ${percent.toFixed(0)}%`;
+        }
+        if (percent !== undefined) {
+          progressPercent.value = Math.max(progressPercent.value, 2 + clamp(percent, 0, 100) * 0.13);
+        }
+      });
 
       try {
-        if (!isAbsolutePath(item.path)) {
-          throw new Error(`"${item.name}" has no native file path. Choose audio through the Browse button.`);
-        }
-
-        item.status = 'aligning';
         currentStage.value = 'loading';
-        progressPercent.value = 0;
-        speedX.value = 0;
-        statusMessage.value = `Aligning ${item.name}…`;
-        addLog(`Processing [${index + 1}/${filesQueue.value.length}] ${item.name}`, 'info');
-
-        await executeAlignment(item.path);
-        item.status = 'completed';
-      } catch (error) {
-        if (isAborted.value) {
-          item.status = 'error';
-          item.errorMessage = 'Aborted';
-          addLog(`Stopped ${item.name}`, 'warn');
-          break;
+        statusMessage.value = 'Checking audio timestamps…';
+        progressPercent.value = Math.max(progressPercent.value, 2);
+        try {
+          const stretchMs = await audioTimestampStretchMs(audioPath);
+          if (stretchMs > 500) {
+            addLog(`Audio PTS stretch detected (${stretchMs}ms). Normalizing timestamps to prevent drift…`, 'warn');
+            statusMessage.value = 'Normalizing audio timestamps…';
+            await normalizeAudioTimestamps(audioPath);
+            addLog('Audio timestamps normalized successfully.', 'success');
+          }
+        } catch (error) {
+          addLog(`Timestamp pre-check skipped: ${messageOf(error)}`, 'warn');
         }
-        item.status = 'error';
-        item.errorMessage = messageOf(error);
-        addLog(`Error processing ${item.name}: ${item.errorMessage}`, 'error');
+
+        if (isAborted.value) {
+          cleanupListeners();
+          return;
+        }
+
+        statusMessage.value = 'Launching alignment engine…';
+        await runAlign({
+          audio_path: audioPath,
+          fast: fastMode.value,
+          qiraat: normalizeRiwayahKey(selectedRiwayah.value).toLowerCase(),
+        });
+
+        await completion;
+      } catch (error) {
+        abortRunning = null;
+        cleanupListeners();
+        throw error;
       }
     }
 
-    isRunning.value = false;
-    if (isAborted.value) return;
+        async function handleAlignEvent(event: AlignEvent) {
+          if (event.type === 'start') {
+            currentStage.value = 'loading';
+            progressPercent.value = Math.max(progressPercent.value, 2);
+            statusMessage.value = 'Starting alignment engine…';
+            addLog(event.audio ? `Engine starting: ${event.audio}` : 'Engine starting…', 'info');
+            return;
+          }
 
-    const failed = filesQueue.value.filter(item => item.status === 'error').length;
-    const added = filesQueue.value.length - failed;
-    isComplete.value = added > 0;
-    statusMessage.value = failed === 0
-      ? `Aligned ${added} recitation(s).`
-      : `Aligned ${added} of ${filesQueue.value.length}; ${failed} failed — check the log.`;
-    if (failed > 0) {
-      errorMessage.value = `${failed} recitation(s) failed to align.`;
-      addLog(errorMessage.value, 'error');
-    }
+          if (event.type === 'stderr') {
+            addLog(event.text, 'warn');
+            return;
+          }
 
-    projectStore.saveActiveProject()
-      .then(() => addLog('Project saved.', 'success'))
-      .catch(error => addLog(`Could not save project: ${messageOf(error)}`, 'error'));
+          if (event.type === 'error') {
+            errorMessage.value = event.message;
+            addLog(`Alignment error: ${event.message}`, 'error');
+            return;
+          }
 
-    if (filesQueue.value.length === 1 && added === 1 && onSingleSuccessCallback) {
-      setTimeout(() => {
-        if (!isAborted.value && isComplete.value) onSingleSuccessCallback();
-      }, 700);
-    }
-  }
+          if (event.type === 'progress') {
+            handleProgressEvent(event.data);
+            return;
+          }
 
-  async function startDirAlignment() {
-    if (scannedFiles.value.length === 0) return;
+          if (!event.result) {
+            throw new Error('Alignment completed without result data.');
+          }
 
-    filesQueue.value = scannedFiles.value.map(file => ({
-      id: `queue-${nextQueueId++}`,
-      name: file.name,
-      path: file.full_path,
-      size: file.size,
-      status: 'pending' as const,
-    }));
-    scannedFiles.value = [];
-    dirPath.value = '';
+          const audioPath = event.audio_path;
+          if (projectStore.project?.settings) {
+            projectStore.project.settings.riwayah = selectedRiwayah.value;
+          }
+          // Non-strict: the engine's own output is repaired/skipped word by word
+          // instead of being rejected as a whole.
+          const ingested = projectStore.loadAlignedSurah(event.result, audioPath, getAudioStreamUrl(audioPath));
+          if (!ingested) {
+            throw new Error('Alignment result contained no usable surah data.');
+          }
+          for (const warning of ingested.warnings) addLog(warning, 'warn');
 
-    await startFilesAlignmentQueue();
-  }
+          if (ingested.surahs.length > 1) {
+            statusMessage.value = 'Splitting audio into per-surah MP3 files…';
+            await projectStore.splitSharedSurahAudio(msg => { statusMessage.value = msg; })
+              .then(count => {
+                if (count > 0) addLog(`Split audio into ${count} individual surah MP3 files.`, 'success');
+              })
+              .catch(error => addLog(`Audio split skipped: ${messageOf(error)}`, 'warn'));
+          }
 
-  function cleanup() {
-    cleanupListeners();
-    stopElapsedTimer();
-  }
+          currentStage.value = 'completed';
+          progressPercent.value = 100;
+          statusMessage.value = 'Alignment complete!';
+          projectStore.saveActiveProject()
+            .then(() => addLog('Project saved.', 'success'))
+            .catch(error => addLog(`Could not save project: ${messageOf(error)}`, 'error'));
+          projectStore.currentTab.value = 'studio';
+        }
 
-  return {
-    currentStage,
-    progressPercent,
-    speedX,
-    statusMessage,
-    elapsedSeconds,
-    elapsedLabel,
-    progressIndeterminate,
-    currentProcessingFileName,
-    currentStageLabel,
-    consoleLogs,
-    showLogs,
-    filesQueue,
-    currentQueueIndex,
-    dirPath,
-    isScanningDir,
-    dirScanError,
-    scannedFiles,
-    scannedTotalBytes,
-    queueTotalBytes,
-    startElapsedTimer,
-    stopElapsedTimer,
-    addLog,
-    pickDirectory,
-    scanDirectory,
-    triggerFilePick,
-    onDropFiles,
-    addFilesToQueue,
-    removeQueueItem,
-    clearQueue,
-    stopBatch,
-    startFilesAlignmentQueue,
-    startDirAlignment,
-    cleanup,
-  };
-}
+        function handleProgressEvent(data: AlignmentProgressEvent) {
+          const message = typeof data.message === 'string' && data.message.length > 0 ? data.message : '';
+          if (message.length > 0) statusMessage.value = message;
+
+          if (data.stage === 'loading' || data.step === 'loading') {
+            currentStage.value = 'loading';
+            const progress = finiteNumber(data.progress);
+            progressPercent.value = Math.max(progressPercent.value, progress === undefined ? 4 : clamp(progress, 0, 12));
+            if (message.length === 0) statusMessage.value = 'Initializing engine & models…';
+            return;
+          }
+
+          if (data.stage === 'vad' || data.stage === 'preparing') {
+            currentStage.value = 'vad';
+            progressPercent.value = Math.max(progressPercent.value, 15);
+            if (message.length === 0) {
+              const elapsed = finiteNumber(data.elapsed);
+              statusMessage.value = elapsed !== undefined && elapsed > 0
+                ? `Voice detection finished in ${elapsed.toFixed(1)}s`
+                : 'Decoding audio…';
+            }
+            return;
+          }
+
+          if (data.stage === 'transcribing') {
+            currentStage.value = 'transcribing';
+            const percent = finiteNumber(data.percent);
+            if (percent !== undefined) {
+              progressPercent.value = Math.max(progressPercent.value, Math.min(80, 15 + percent * 0.65));
+            }
+            const speed = finiteNumber(data.speed_x);
+            if (speed !== undefined && speed > 0) speedX.value = speed;
+            if (message.length === 0) {
+              statusMessage.value = percent === undefined ? 'ASR transcription in progress…' : `ASR: ${percent.toFixed(0)}%`;
+            }
+            return;
+          }
+
+          if (data.stage === 'aligning') {
+            currentStage.value = 'aligning';
+            progressPercent.value = Math.max(progressPercent.value, 85);
+            if (message.length === 0) statusMessage.value = 'CTC trellis alignment…';
+            return;
+          }
+
+          if (data.stage === 'matching') {
+            currentStage.value = 'matching';
+            progressPercent.value = Math.max(progressPercent.value, 93);
+            if (message.length === 0) statusMessage.value = 'Quran matching…';
+            return;
+          }
+
+          if (data.stage === 'completed') {
+            currentStage.value = 'completed';
+            progressPercent.value = 100;
+            if (message.length > 0) {
+              statusMessage.value = message;
+              return;
+            }
+            const realTimeFactor = finiteNumber(data.real_time_factor);
+            statusMessage.value = realTimeFactor === undefined ? 'Done' : `Done (${realTimeFactor.toFixed(1)}x RTF)`;
+          }
+        }
+
+        async function startFilesAlignmentQueue() {
+          if (filesQueue.value.length === 0) return;
+
+          isRunning.value = true;
+          isComplete.value = false;
+          isAborted.value = false;
+          errorMessage.value = '';
+          consoleLogs.value = [];
+          currentQueueIndex.value = 0;
+          currentStage.value = 'loading';
+          progressPercent.value = 0;
+          speedX.value = 0;
+          statusMessage.value = 'Preparing alignment…';
+
+          for (let index = 0; index < filesQueue.value.length; index++) {
+            if (isAborted.value) break;
+
+            currentQueueIndex.value = index;
+            const item = filesQueue.value[index];
+
+            try {
+              if (!isAbsolutePath(item.path)) {
+                throw new Error(`"${item.name}" has no native file path. Choose audio through the Browse button.`);
+              }
+
+              item.status = 'aligning';
+              currentStage.value = 'loading';
+              progressPercent.value = 0;
+              speedX.value = 0;
+              statusMessage.value = `Aligning ${item.name}…`;
+              addLog(`Processing [${index + 1}/${filesQueue.value.length}] ${item.name}`, 'info');
+
+              await executeAlignment(item.path);
+              item.status = 'completed';
+            } catch (error) {
+              if (isAborted.value) {
+                item.status = 'error';
+                item.errorMessage = 'Aborted';
+                addLog(`Stopped ${item.name}`, 'warn');
+                break;
+              }
+              item.status = 'error';
+              item.errorMessage = messageOf(error);
+              addLog(`Error processing ${item.name}: ${item.errorMessage}`, 'error');
+            }
+          }
+
+          isRunning.value = false;
+          if (isAborted.value) return;
+
+          const failed = filesQueue.value.filter(item => item.status === 'error').length;
+          const added = filesQueue.value.length - failed;
+          isComplete.value = added > 0;
+          statusMessage.value = failed === 0
+            ? `Aligned ${added} recitation(s).`
+            : `Aligned ${added} of ${filesQueue.value.length}; ${failed} failed — check the log.`;
+          if (failed > 0) {
+            errorMessage.value = `${failed} recitation(s) failed to align.`;
+            addLog(errorMessage.value, 'error');
+          }
+
+          projectStore.saveActiveProject()
+            .then(() => addLog('Project saved.', 'success'))
+            .catch(error => addLog(`Could not save project: ${messageOf(error)}`, 'error'));
+
+          if (filesQueue.value.length === 1 && added === 1 && onSingleSuccessCallback) {
+            setTimeout(() => {
+              if (!isAborted.value && isComplete.value) onSingleSuccessCallback();
+            }, 700);
+          }
+        }
+
+        async function startDirAlignment() {
+          if (scannedFiles.value.length === 0) return;
+
+          filesQueue.value = scannedFiles.value.map(file => ({
+            id: `queue-${nextQueueId++}`,
+            name: file.name,
+            path: file.full_path,
+            size: file.size,
+            status: 'pending' as const,
+          }));
+          scannedFiles.value = [];
+          dirPath.value = '';
+
+          await startFilesAlignmentQueue();
+        }
+
+        function cleanup() {
+          cleanupListeners();
+          stopElapsedTimer();
+        }
+
+        return {
+          currentStage,
+          progressPercent,
+          speedX,
+          statusMessage,
+          elapsedSeconds,
+          elapsedLabel,
+          progressIndeterminate,
+          currentProcessingFileName,
+          currentStageLabel,
+          consoleLogs,
+          showLogs,
+          filesQueue,
+          currentQueueIndex,
+          dirPath,
+          isScanningDir,
+          dirScanError,
+          scannedFiles,
+          scannedTotalBytes,
+          queueTotalBytes,
+          startElapsedTimer,
+          stopElapsedTimer,
+          addLog,
+          pickDirectory,
+          scanDirectory,
+          triggerFilePick,
+          onDropFiles,
+          addFilesToQueue,
+          removeQueueItem,
+          clearQueue,
+          stopBatch,
+          startFilesAlignmentQueue,
+          startDirAlignment,
+          cleanup,
+        };
+      }

@@ -310,6 +310,16 @@
   transform: translateY(-3px);
   box-shadow: var(--shadow-e3);
 }
+.project-card.is-renaming {
+  cursor: default;
+  border-color: var(--accent-primary);
+  background: var(--bg-surface-elevated);
+  transform: none;
+  box-shadow: var(--shadow-e2, var(--shadow-e1));
+}
+.project-card.is-renaming .card-actions-dock {
+  opacity: 1;
+}
 
 /* Top Row: Status & Actions */
 .card-header-row {
@@ -383,6 +393,10 @@
 .btn-card-action:hover {
   background: var(--bg-surface-hover);
   color: var(--text-main);
+}
+.btn-card-action.btn-rename.is-active {
+  color: var(--accent-primary);
+  background: var(--bg-surface-hover);
 }
 .btn-card-action.btn-delete:hover {
   color: var(--ruby-primary) !important;

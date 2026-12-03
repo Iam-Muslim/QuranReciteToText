@@ -17,7 +17,12 @@ vi.mock('@huggingface/hub', () => ({
   createRepo,
 }));
 
-import { uploadProjectToHfDataset, setHfToken } from '../cloudDataset';
+import {
+  uploadProjectToHfDataset,
+  previewHfUploadPlan,
+  resolveTargetFolder,
+  setHfToken,
+} from '../cloudDataset';
 import { projectStore } from '../projectStore';
 import { exportCanonicalJson } from '../exporters';
 
@@ -257,6 +262,13 @@ describe('uploadProjectToHfDataset git-style diff', () => {
       .map(op => op.path);
     expect(written).toContain('reciters/Ahmed/json/001.json');
     expect(written).toContain('projects.json');
+    const manifestOp = (params.operations as CommitOperation[]).find(
+      op => op.operation === 'addOrUpdate' && op.path === 'projects.json',
+    );
+    const parsedManifest = manifestOp && manifestOp.operation === 'addOrUpdate'
+      ? JSON.parse(await (manifestOp.content as Blob).text())
+      : [];
+    expect(parsedManifest[0]?.created_at).toBeTruthy();
   });
 
   it('refuses to overwrite an existing project that has the same name', async () => {
@@ -684,5 +696,257 @@ describe('uploadProjectToHfDataset git-style diff', () => {
 
     expect(result.success).toBe(true);
     expect(result.uploadedFiles).toEqual(['reciters/Ahmed/json/001.json', 'projects.json']);
+  });
+
+  it('resolves target folder cleanly when optional reciter is blank and falls back to project_name', async () => {
+    const local = project([1]);
+    local.reciter = '';
+    local.project_name = 'Al Fatihah Recitation';
+    local.settings.cloud_origin = false;
+    delete local.settings.cloud_folder;
+
+    expect(resolveTargetFolder(local)).toBe('reciters/Al_Fatihah_Recitation');
+
+    stubFetch(null);
+    setMissingFolder();
+
+    const result = await uploadProjectToHfDataset(local, {
+      repo: 'owner/dataset',
+      token: 'hf_test_token',
+      projectId: 'p1',
+      uploadAudio: false,
+    });
+
+    expect(result.success).toBe(true);
+    expect(result.folder).toBe('reciters/Al_Fatihah_Recitation');
+    const written = (commitIter.mock.calls[0][0].operations as CommitOperation[])
+      .filter(op => op.operation === 'addOrUpdate')
+      .map(op => op.path);
+    expect(written).toContain('reciters/Al_Fatihah_Recitation/json/001.json');
+  });
+
+  it('infers audio format from file path when local server returns octet-stream MIME', async () => {
+    const local = project([1]);
+    local.surahs[0].audio_file = 'C:\\Recitations\\001.mp3';
+    local.surahs[0].audio_url = 'blob:http://localhost/audio-octet';
+    local.settings.cloud_origin = false;
+    delete local.settings.cloud_folder;
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === 'blob:http://localhost/audio-octet') {
+        return new Response(new Uint8Array([1, 2, 3, 4]), {
+          status: 200,
+          headers: { 'Content-Type': 'application/octet-stream' },
+        });
+      }
+      if (url.includes('/api/whoami-v2')) {
+        return new Response(JSON.stringify({ name: 'tester' }), { status: 200 });
+      }
+      if (url.includes('/api/datasets/')) {
+        return new Response(JSON.stringify({ id: 'owner/dataset' }), { status: 200 });
+      }
+      if (url.includes('/projects.json')) {
+        return new Response('Not Found', { status: 404 });
+      }
+      return new Response('', { status: 404 });
+    }));
+    setMissingFolder();
+
+    const result = await uploadProjectToHfDataset(local, {
+      repo: 'owner/dataset',
+      token: 'hf_test_token',
+      projectId: 'p1',
+      uploadAudio: true,
+    });
+
+    expect(result.success).toBe(true);
+    expect(result.uploadedFiles).toContain('reciters/Ahmed/audio/001.mp3');
+  });
+
+  it('computes accurate pre-upload payload bytes and skips unchanged remote audio in previewHfUploadPlan', async () => {
+    const local = project([1]);
+    const audioBytes = new Uint8Array(2048).fill(7);
+    const audioSha = createHash('sha256').update(audioBytes).digest('hex');
+    const hash1 = gitBlobOid(exportCanonicalJson(local.surahs[0], true));
+    local.surahs[0].audio_embedded = {
+      name: '001.mp3',
+      mime: 'audio/mpeg',
+      base64: Buffer.from(audioBytes).toString('base64'),
+    };
+    local.settings.cloud_synced_files = { 'json/001.json': hash1 };
+    local.settings.cloud_remote_oids = { 'json/001.json': hash1 };
+    local.settings.cloud_audio_hashes = { '1': audioSha };
+
+    const manifest = [{
+      id: 'Ahmed',
+      project_id: 'p1',
+      project_name: 'Ahmed',
+      reciter: 'Ahmed',
+      riwayah: 'Hafs',
+      folder: 'reciters/Ahmed',
+      audio_format: 'mp3',
+      available_surahs: [1],
+      total_surahs: 1,
+      description: 'Aligned with Quran Recite Studio.',
+      updated_at: '2024-01-01T00:00:00.000Z',
+    }];
+    stubFetch(JSON.stringify(manifest, null, 2));
+    setRemoteFiles([
+      { type: 'file', path: 'reciters/Ahmed/json/001.json', size: 10, oid: hash1 },
+      { type: 'file', path: 'reciters/Ahmed/audio/001.mp3', size: audioBytes.length, lfs: { oid: audioSha, size: audioBytes.length, pointerSize: 130 } },
+    ]);
+
+    const cleanPlan = await previewHfUploadPlan(local, {
+      repo: 'owner/dataset',
+      token: 'hf_test_token',
+      projectId: 'p1',
+      uploadAudio: true,
+    });
+
+    expect(cleanPlan.upToDate).toBe(true);
+    expect(cleanPlan.totalUploadBytes).toBe(0);
+    expect(cleanPlan.audioBytes).toBe(0);
+    expect(cleanPlan.skippedFileCount).toBe(2);
+
+    // Edit timing only: plan counts JSON + manifest bytes while still skipping unchanged audio.
+    local.surahs[0].ayahs[0].segments[0].words[0].word = 'اللهِ';
+    const editedPlan = await previewHfUploadPlan(local, {
+      repo: 'owner/dataset',
+      token: 'hf_test_token',
+      projectId: 'p1',
+      uploadAudio: true,
+    });
+
+    expect(editedPlan.upToDate).toBe(false);
+    expect(editedPlan.audioBytes).toBe(0);
+    expect(editedPlan.timingsBytes).toBeGreaterThan(0);
+    expect(editedPlan.totalUploadBytes).toBe(editedPlan.timingsBytes + editedPlan.manifestBytes);
+    expect(editedPlan.skippedFileCount).toBe(1);
+    expect(commitIter).not.toHaveBeenCalled();
+  });
+
+  it('automatically rebases a commit onto latest HEAD when another project committed mid-upload', async () => {
+    const local = project([1]);
+    const otherEntry = {
+      id: 'Other',
+      project_id: 'other-p',
+      project_name: 'Other Reciter',
+      reciter: 'Other Reciter',
+      riwayah: 'Hafs',
+      folder: 'reciters/Other',
+      audio_format: '',
+      available_surahs: [1],
+      total_surahs: 1,
+      description: 'Aligned with Quran Recite Studio.',
+      updated_at: '2024-01-01T00:00:00.000Z',
+    };
+    let headCallCount = 0;
+    listCommits.mockReset().mockImplementation(() => {
+      headCallCount++;
+      const oid = headCallCount === 1 ? HEAD : NEXT;
+      return (async function* () {
+        yield { oid, title: 'head commit', message: '', authors: [], date: new Date() };
+      })();
+    });
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/api/whoami-v2')) {
+        return new Response(JSON.stringify({ name: 'tester' }), { status: 200 });
+      }
+      if (url.includes('/api/datasets/')) {
+        return new Response(JSON.stringify({ id: 'owner/dataset' }), { status: 200 });
+      }
+      if (url.includes(`/resolve/${NEXT}/projects.json`)) {
+        return new Response(JSON.stringify([otherEntry], null, 2), { status: 200 });
+      }
+      if (url.includes('/projects.json')) {
+        return new Response(JSON.stringify([], null, 2), { status: 200 });
+      }
+      return new Response('', { status: 404 });
+    }));
+    setMissingFolder();
+
+    let commitAttempts = 0;
+    commitIter.mockReset().mockImplementation(() => {
+      commitAttempts++;
+      if (commitAttempts === 1) {
+        return (async function* () {
+          const err = new Error('Precondition failed: parent commit mismatch') as Error & { statusCode?: number };
+          err.statusCode = 412;
+          throw err;
+        })();
+      }
+      return (async function* () {
+        yield { event: 'phase', phase: 'committing' };
+        return { commit: { oid: 'rebased_commit_3', url: 'https://huggingface.co/datasets/owner/dataset/commit/rebased_commit_3' } };
+      })();
+    });
+
+    const result = await uploadProjectToHfDataset(local, {
+      repo: 'owner/dataset',
+      token: 'hf_test_token',
+      projectId: 'p1',
+      uploadAudio: false,
+    });
+
+    expect(result.success).toBe(true);
+    expect(commitIter).toHaveBeenCalledTimes(2);
+    expect(commitIter.mock.calls[0][0].parentCommit).toBe(HEAD);
+    expect(commitIter.mock.calls[1][0].parentCommit).toBe(NEXT);
+    const rebasedOps = commitIter.mock.calls[1][0].operations as CommitOperation[];
+    const manifestOp = rebasedOps.find(op => op.operation === 'addOrUpdate' && op.path === 'projects.json');
+    expect(manifestOp).toBeDefined();
+    if (manifestOp && manifestOp.operation === 'addOrUpdate') {
+      const merged = JSON.parse(await (manifestOp.content as Blob).text());
+      expect(merged.map((e: { id: string }) => e.id)).toEqual(['Other', 'Ahmed']);
+    }
+  });
+
+  it('uses Content-Range metadata probe during commit size preview without downloading full audio', async () => {
+    const local = project([1]);
+    local.surahs[0].audio_url = 'https://audio.example.com/001.mp3';
+
+    listCommits.mockReset().mockImplementation(() => (async function* () {
+      yield { oid: HEAD, title: 'head commit', message: '', authors: [], date: new Date() };
+    })());
+    setMissingFolder();
+
+    const fullAudioGets: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('/api/whoami-v2')) return new Response(JSON.stringify({ name: 'tester' }), { status: 200 });
+      if (url.includes('/api/datasets/')) return new Response(JSON.stringify({ id: 'owner/dataset' }), { status: 200 });
+      if (url.includes('/projects.json')) return new Response(JSON.stringify([], null, 2), { status: 200 });
+      if (url === 'https://audio.example.com/001.mp3') {
+        if ((init?.method ?? 'GET') === 'HEAD') {
+          return new Response(null, { status: 405 });
+        }
+        const headers = init?.headers as Record<string, string> | undefined;
+        if (headers?.Range === 'bytes=0-0') {
+          return new Response(new Uint8Array([0]), {
+            status: 206,
+            headers: {
+              'content-type': 'audio/mpeg',
+              'content-range': 'bytes 0-0/52428800',
+            },
+          });
+        }
+        fullAudioGets.push(url);
+        return new Response(new Uint8Array(10), { status: 200 });
+      }
+      return new Response('', { status: 404 });
+    }));
+
+    const plan = await previewHfUploadPlan(local, {
+      repo: 'owner/dataset',
+      token: 'hf_test_token',
+      projectId: 'p1',
+      uploadAudio: true,
+    });
+
+    expect(fullAudioGets).toEqual([]);
+    expect(plan.audioBytes).toBe(52428800);
+    expect(plan.totalUploadBytes).toBeGreaterThan(52428800);
   });
 });

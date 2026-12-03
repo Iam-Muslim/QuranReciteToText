@@ -2,24 +2,27 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CloudReciterProject } from '../../types/aligner';
 import type { CommitOperation } from '@huggingface/hub';
 
-const { commitIter, listFiles } = vi.hoisted(() => ({
+const { commitIter, listFiles, listCommits } = vi.hoisted(() => ({
   commitIter: vi.fn(),
   listFiles: vi.fn(),
+  listCommits: vi.fn(),
 }));
 
 vi.mock('@huggingface/hub', () => ({
   commitIter,
   listFiles,
+  listCommits,
 }));
 
-import { deleteHfProject, setHfToken } from '../cloudDataset';
+import { deleteHfProject, renameHfProject, setHfToken } from '../cloudDataset';
+import { projectStore } from '../projectStore';
 
 interface RepoFile {
   type: 'file' | 'directory';
   path: string;
 }
 
-const state: { files: RepoFile[]; manifest: unknown } = { files: [], manifest: [] };
+const state: { files: RepoFile[]; manifest: CloudReciterProject[] } = { files: [], manifest: [] };
 
 function project(id: string, folder: string, name = id): CloudReciterProject {
   return {
@@ -63,6 +66,9 @@ beforeEach(() => {
   });
   listFiles.mockReset().mockImplementation(() => (async function* () {
     for (const file of state.files) yield file;
+  })());
+  listCommits.mockReset().mockImplementation(() => (async function* () {
+    yield { oid: 'head_oid_1' };
   })());
   vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify(state.manifest), {
     status: 200,
@@ -138,5 +144,102 @@ describe('deleteHfProject', () => {
     expect(result.error).toMatch(/token/i);
     expect(listFiles).not.toHaveBeenCalled();
     expect(commitIter).not.toHaveBeenCalled();
+  });
+});
+
+describe('renameHfProject', () => {
+  it('updates project_name and reciter in projects.json and active linked project', async () => {
+    state.manifest = [
+      { ...project('keep', 'reciters/keep', 'Keep Project'), reciter: 'Keep Reciter' },
+      { ...project('target', 'reciters/target', 'Old Project'), project_id: 'proj_123', reciter: 'Old Reciter', reciter_english: 'Old Reciter' },
+    ];
+    projectStore.project.project_name = 'Old Project';
+    projectStore.project.reciter = 'Old Reciter';
+    projectStore.project.settings = {
+      snapping_tolerance_ms: 25,
+      auto_save_interval_s: 30,
+      reciter_name: 'Old Reciter',
+      cloud_folder: 'reciters/target',
+      cloud_project_id: 'proj_123',
+    };
+
+    const result = await renameHfProject(
+      state.manifest[1] as CloudReciterProject,
+      { projectName: 'New Project', reciter: 'New Reciter' },
+      'owner/dataset',
+    );
+
+    expect(result.success).toBe(true);
+    expect(result.project?.project_name).toBe('New Project');
+    expect(result.project?.reciter).toBe('New Reciter');
+    expect(result.project?.reciter_english).toBe('New Reciter');
+    expect(projectStore.project.project_name).toBe('New Project');
+    expect(projectStore.project.reciter).toBe('New Reciter');
+    expect(projectStore.project.settings.reciter_name).toBe('New Reciter');
+
+    const manifest = await manifestFrom(committedOperations());
+    expect(manifest?.map(entry => ({ id: entry.id, name: entry.project_name, reciter: entry.reciter }))).toEqual([
+      { id: 'keep', name: 'Keep Project', reciter: 'Keep Reciter' },
+      { id: 'target', name: 'New Project', reciter: 'New Reciter' },
+    ]);
+  });
+
+  it('refuses to rename without a write token', async () => {
+    setHfToken('');
+    const result = await renameHfProject(
+      project('target', 'reciters/target', 'Old Project'),
+      { projectName: 'New Project' },
+      'owner/dataset',
+    );
+    expect(result.success).toBe(false);
+    expect(result.error).toMatch(/token/i);
+    expect(commitIter).not.toHaveBeenCalled();
+  });
+
+  it('seeds projects.json from discovered folders when dataset had no manifest', async () => {
+    state.files = [
+      { type: 'file', path: 'reciters/alafasy/json/001.json' },
+      { type: 'file', path: 'reciters/husary/json/001.json' },
+    ];
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('Not Found', { status: 404 })));
+
+    const result = await renameHfProject(
+      { id: 'alafasy', project_name: 'alafasy', reciter: '', riwayah: 'Hafs', folder: 'reciters/alafasy' },
+      { projectName: 'Alafasy Official' },
+      'owner/dataset',
+    );
+
+    expect(result.success).toBe(true);
+    const manifest = await manifestFrom(committedOperations());
+    expect(manifest?.map(entry => entry.project_name)).toEqual(['Alafasy Official', 'husary']);
+  });
+
+  it('skips commits when name and reciter are unchanged and preserves first upload created_at', async () => {
+    const noOp = await renameHfProject(
+      { ...project('target', 'reciters/target', 'Same Name'), reciter: 'Same Reciter' },
+      { projectName: 'Same Name', reciter: 'Same Reciter' },
+      'owner/dataset',
+    );
+    expect(noOp.success).toBe(true);
+    expect(listCommits).not.toHaveBeenCalled();
+    expect(commitIter).not.toHaveBeenCalled();
+
+    state.manifest = [
+      {
+        ...project('target', 'reciters/target', 'Old Name'),
+        reciter: 'Old Reciter',
+        created_at: '2024-03-10T12:00:00.000Z',
+        updated_at: '2025-01-01T00:00:00.000Z',
+      },
+    ];
+    const result = await renameHfProject(
+      state.manifest[0] as CloudReciterProject,
+      { projectName: 'New Name' },
+      'owner/dataset',
+    );
+    expect(result.success).toBe(true);
+    expect(result.project?.created_at).toBe('2024-03-10T12:00:00.000Z');
+    const manifest = await manifestFrom(committedOperations());
+    expect(manifest?.[0]?.created_at).toBe('2024-03-10T12:00:00.000Z');
   });
 });

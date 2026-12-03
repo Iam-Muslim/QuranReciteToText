@@ -33,7 +33,7 @@
     </div>
 
     <!-- Active Recitations List -->
-    <div class="surah-list">
+    <div ref="surahListRef" class="surah-list">
       <div
         v-for="s in filteredSurahs"
         :key="s.surah_number"
@@ -107,7 +107,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed } from 'vue';
+import { ref, computed, watch, nextTick } from 'vue';
 import { projectStore } from '../services/projectStore';
 import { isTauriEnvironment } from '../services/api';
 import { Plus, Trash2, UploadCloud, Search, CircleCheck, Circle, Download } from 'lucide-vue-next';
@@ -119,8 +119,19 @@ defineEmits<{
   (e: 'export'): void;
 }>();
 
+const surahListRef = ref<HTMLElement | null>(null);
 const surahToDelete = ref<number | null>(null);
 const sidebarFilter = ref<string>('');
+
+watch(
+  () => projectStore.activeSurahNumber.value,
+  () => {
+    nextTick(() => {
+      const activeEl = surahListRef.value?.querySelector('.recitation-card.active') as HTMLElement | null;
+      activeEl?.scrollIntoView?.({ block: 'nearest' });
+    });
+  },
+);
 
 const surahToDeleteName = computed(() => {
   const s = (projectStore.project.surahs || []).find(x => x.surah_number === surahToDelete.value);
@@ -129,9 +140,11 @@ const surahToDeleteName = computed(() => {
 
 const filteredSurahs = computed(() => {
   const q = sidebarFilter.value.trim().toLowerCase();
-  const list = projectStore.project.surahs || [];
-  if (!q) return list;
-  return list.filter(s => 
+  const sorted = [...(projectStore.project.surahs || [])].sort(
+    (a, b) => (a.surah_number ?? 0) - (b.surah_number ?? 0),
+  );
+  if (!q) return sorted;
+  return sorted.filter(s => 
     s.surah_name_arabic.includes(q) || 
     (s.surah_name_english && s.surah_name_english.toLowerCase().includes(q)) ||
     String(s.surah_number) === q

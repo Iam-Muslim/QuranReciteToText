@@ -434,6 +434,24 @@ fn save_file_to_path(request: SaveFilePathRequest) -> Result<(), String> {
     fs::write(&p, request.content).map_err(|e| format!("Failed to write file to path: {}", e))
 }
 
+/// Returns byte lengths for local file paths in a single IPC call without reading file contents.
+#[tauri::command]
+fn get_file_sizes(paths: Vec<String>) -> Vec<Option<u64>> {
+    paths
+        .into_iter()
+        .map(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            fs::metadata(trimmed)
+                .ok()
+                .filter(|m| m.is_file())
+                .map(|m| m.len())
+        })
+        .collect()
+}
+
 // ── Utilities ─────────────────────────────────────────────────────────────────
 
 fn sanitize_filename(name: &str) -> String {
@@ -540,10 +558,12 @@ pub fn run() {
             waveform::get_duration,
             waveform::audio_timestamp_stretch_ms,
             waveform::normalize_audio_timestamps,
+            waveform::split_audio_segments,
             // System
             reveal_in_explorer,
             read_text_file,
             save_file_to_path,
+            get_file_sizes,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Quran Recite2Text application")

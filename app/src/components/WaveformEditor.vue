@@ -1,7 +1,7 @@
 <template>
   <div class="waveform-editor glass-panel">
     <!-- Overview Minimap Track -->
-    <div class="minimap-container" v-show="hasAudioLoaded || timelineSegments.length > 0">
+    <div class="minimap-container" v-show="hasAudioLoaded">
       <div id="waveform-minimap" ref="minimapMount"></div>
     </div>
 
@@ -27,28 +27,27 @@
       <input
         type="file"
         ref="fileInput"
-        accept="audio/*,video/*"
+        accept="audio/*,video/*,.mp3,.wav,.m4a,.ogg,.flac,.aac,.opus"
         style="display: none"
         @change="handleFileUpload"
       />
 
-      <!-- Uploading / Processing State -->
-      <div v-if="isUploadingAudio" class="empty-audio-dropzone">
+      <!-- Uploading / Loading State (no segments yet) -->
+      <div v-if="(isUploadingAudio || isAudioLoading) && !hasAudioLoaded && timelineSegments.length === 0" class="empty-audio-dropzone">
         <Loader2 :size="28" class="drop-icon animate-spin" />
-        <span class="empty-title">Uploading & generating FFmpeg waveform peaks...</span>
+        <span class="empty-title">{{ isUploadingAudio ? 'Uploading & generating FFmpeg waveform peaks...' : 'Loading recitation audio...' }}</span>
       </div>
 
-      <!-- No audio yet: attaching it must be discoverable, not drag-only -->
+      <!-- No audio yet & no segments yet -->
       <button
-        v-if="!isUploadingAudio && !hasAudioLoaded && projectStore.activeSurah.value"
+        v-else-if="!isUploadingAudio && !isAudioLoading && !hasAudioLoaded && projectStore.activeSurah.value && timelineSegments.length === 0"
         type="button"
         class="empty-audio-dropzone attach-audio-cta"
-        :class="{ 'is-compact': timelineSegments.length > 0 }"
         @click.stop="triggerFileInput"
       >
-        <UploadCloud :size="timelineSegments.length > 0 ? 16 : 26" class="drop-icon" />
-        <span class="empty-title">{{ timelineSegments.length > 0 ? 'No audio attached — load the recitation' : 'Load recitation audio' }}</span>
-        <span v-if="timelineSegments.length === 0" class="empty-formats">Click here or drop an audio file · mp3, wav, m4a, opus…</span>
+        <UploadCloud :size="26" class="drop-icon" />
+        <span class="empty-title">Add audio for this recitation</span>
+        <span class="empty-formats">Click here or drop an audio file · mp3, wav, m4a, opus…</span>
       </button>
 
       <!-- Unified Tracks Stage so one viewport-space laser needle spans Waveform + Segments + Words -->
@@ -57,8 +56,43 @@
         :class="{ 'is-timeline-dragging': Boolean(activeDraggingDividerId || activeDraggingBoundary) }"
         v-show="hasAudioLoaded || timelineSegments.length > 0"
       >
-        <!-- WaveSurfer Waveform Mount (Direct Pointer-Capture Scrubber + Peak Envelope) -->
-        <div id="waveform-mount" ref="waveformMount" @pointerdown="onWaveformPointerDown"></div>
+        <!-- Waveform Slot: WaveSurfer canvas or modern centered CTA when imported without audio -->
+        <div class="waveform-slot">
+          <!-- WaveSurfer Waveform Mount (Direct Pointer-Capture Scrubber + Peak Envelope) -->
+          <div
+            id="waveform-mount"
+            ref="waveformMount"
+            :class="{ 'is-hidden': !hasAudioLoaded }"
+            @pointerdown="onWaveformPointerDown"
+          ></div>
+
+          <div
+            v-if="(isUploadingAudio || isAudioLoading) && !hasAudioLoaded"
+            class="waveform-slot-center"
+          >
+            <div class="empty-audio-dropzone attach-audio-cta is-compact waveform-slot-loading">
+              <Loader2 :size="16" class="drop-icon animate-spin" />
+              <span class="empty-title">{{ isUploadingAudio ? 'Generating waveform…' : 'Loading recitation audio…' }}</span>
+            </div>
+          </div>
+
+          <div
+            v-else-if="!hasAudioLoaded && projectStore.activeSurah.value"
+            class="waveform-slot-center"
+          >
+            <button
+              type="button"
+              class="empty-audio-dropzone attach-audio-cta is-compact"
+              title="Add audio for this recitation"
+              @click.stop="triggerFileInput"
+              @pointerdown.stop
+            >
+              <UploadCloud :size="16" class="drop-icon" />
+              <span class="empty-title">Add audio for this recitation</span>
+              <span class="empty-formats">· click or drop audio</span>
+            </button>
+          </div>
+        </div>
 
         <!-- Track 1: Segments Lane (QuranCaption Multi-Segment Architecture) -->
         <div 
@@ -296,22 +330,12 @@
           class="bar-btn loop-btn"
           :class="{ 'loop-active': projectStore.loopMode.value !== 'none' }"
           @click="cycleLoopMode"
-          :title="`Loop: ${projectStore.loopMode.value.toUpperCase()}`"
+          :title="loopModeTitle"
         >
           <Repeat :size="13" />
           <span v-if="projectStore.loopMode.value !== 'none'" class="loop-indicator">
             {{ projectStore.loopMode.value === 'word' ? '1w' : '1v' }}
           </span>
-        </button>
-
-        <button
-          class="bar-btn"
-          @click="auditionSelectedWord(selectedWord)"
-          :disabled="!selectedWord || !hasAudioLoaded"
-          title="Replay Selected Word (P / Shift+Space)"
-          aria-label="Replay Selected Word"
-        >
-          <RotateCcw :size="13" />
         </button>
 
         <div class="time-readout">
@@ -458,7 +482,6 @@ import {
   ChevronRight, 
   UploadCloud, 
   Repeat, 
-  RotateCcw,
   Loader2,
   BookOpen,
   ListTree,
@@ -471,6 +494,13 @@ import { usePlaybackTransport } from '../composables/usePlaybackTransport';
 import { useTimelineDrag } from '../composables/useTimelineDrag';
 import { useTimelineWindow } from '../composables/useTimelineWindow';
 import { formatPhonemeLabel, toDisplayArabic } from '../services/arabicText';
+import {
+  computeTimelineScrollForTime,
+  END_CROSSING_GRACE_SECONDS,
+  evaluateSurahPlaybackAdvance,
+  getSurahTimeBounds,
+  type NextSurahResolution,
+} from '../services/surahPlayback';
 
 const isTauri = isTauriEnvironment();
 const viewMenuOpen = ref(false);
@@ -512,6 +542,71 @@ const selectedWord = computed<AlignedWord | undefined>(() => {
   );
 });
 
+let playbackStartedAtOrBeforeEnd = true;
+let surahEndTransitionLocked = false;
+let surahEffectSeq = 0;
+
+function scrollTimelineToTime(targetTime: number) {
+  nextTick(() => {
+    const targetScroll = computeTimelineScrollForTime(
+      targetTime,
+      zoomLevel.value,
+      viewportClientWidth.value,
+    );
+    resetWindow();
+    setTimelineScroll(targetScroll);
+    updatePlayheadDirect(targetTime);
+    syncTrackScroll();
+  });
+}
+
+function updatePlaybackReferenceTime(t: number) {
+  const bounds = getSurahTimeBounds(projectStore.activeSurah.value);
+  playbackStartedAtOrBeforeEnd = !bounds || t <= bounds.end + END_CROSSING_GRACE_SECONDS;
+}
+
+function executeSurahAutoAdvance(target: NextSurahResolution, seamless: boolean) {
+  const ws = transport.getWaveSurfer();
+  if (!ws || surahEndTransitionLocked) return;
+  surahEndTransitionLocked = true;
+
+  if (target.sameAudio) {
+    projectStore.selectSurah(target.surah.surah_number, {
+      autoplay: true,
+      continuous: true,
+    });
+    playbackStartedAtOrBeforeEnd = true;
+
+    if (!seamless) {
+      transport.seekToTime(target.startTime);
+      scrollTimelineToTime(target.startTime);
+    }
+
+    if (!transport.isPlaying.value) {
+      void ws.play().catch(() => {
+        transport.isPlaying.value = false;
+        projectStore.isPlaying.value = false;
+      });
+    }
+    queueMicrotask(() => {
+      surahEndTransitionLocked = false;
+    });
+    return;
+  }
+
+  // Cross-audio advance: halt the old audio synchronously so no tick leaks into the new surah.
+  if (transport.isPlaying.value || projectStore.isPlaying.value) {
+    try { ws.pause(); } catch { /* ignore */ }
+  }
+  transport.stopPlaybackClock();
+  transport.isPlaying.value = false;
+  transport.setPendingPlayAfterLoad(true);
+  projectStore.selectSurah(target.surah.surah_number, {
+    autoplay: true,
+    continuous: false,
+  });
+}
+
 function handleLoopCheck(t: number) {
   const ws = transport.getWaveSurfer();
   if (!ws || !transport.isPlaying.value) return;
@@ -521,11 +616,61 @@ function handleLoopCheck(t: number) {
     if (t >= w.end - 0.015) {
       transport.seekToTime(w.start);
     }
-  } else if (projectStore.loopMode.value === 'ayah' && projectStore.activeAyah.value) {
+    return;
+  }
+  if (projectStore.loopMode.value === 'ayah' && projectStore.activeAyah.value) {
     const a = projectStore.activeAyah.value;
     if (t >= a.end - 0.015) {
       transport.seekToTime(a.start);
     }
+    return;
+  }
+
+  if (surahEndTransitionLocked) return;
+  const decision = evaluateSurahPlaybackAdvance({
+    surahs: projectStore.project.surahs,
+    currentSurahNumber: projectStore.activeSurahNumber.value,
+    currentAudioTime: t,
+    audioDuration: duration.value || ws.getDuration() || 0,
+    loopMode: projectStore.loopMode.value,
+    isRangePlaying: projectStore.isWordRangePlaying.value,
+    playbackStartedAtOrBeforeEnd,
+    isMediaEnded: false,
+  });
+  if (decision.action === 'advance' && decision.target) {
+    executeSurahAutoAdvance(decision.target, decision.seamless === true);
+  }
+}
+
+function handleMediaEnded() {
+  const ws = transport.getWaveSurfer();
+  if (!ws) return;
+
+  // Keep single-word / single-ayah loop active even if the loop end hits EOF.
+  if (projectStore.loopMode.value === 'word' && selectedWord.value) {
+    transport.seekToTime(selectedWord.value.start);
+    void ws.play().catch(() => {});
+    return;
+  }
+  if (projectStore.loopMode.value === 'ayah' && projectStore.activeAyah.value) {
+    transport.seekToTime(projectStore.activeAyah.value.start);
+    void ws.play().catch(() => {});
+    return;
+  }
+
+  if (surahEndTransitionLocked) return;
+  const decision = evaluateSurahPlaybackAdvance({
+    surahs: projectStore.project.surahs,
+    currentSurahNumber: projectStore.activeSurahNumber.value,
+    currentAudioTime: ws.getCurrentTime(),
+    audioDuration: duration.value || ws.getDuration() || 0,
+    loopMode: projectStore.loopMode.value,
+    isRangePlaying: projectStore.isWordRangePlaying.value,
+    playbackStartedAtOrBeforeEnd: true,
+    isMediaEnded: true,
+  });
+  if (decision.action === 'advance' && decision.target) {
+    executeSurahAutoAdvance(decision.target, false);
   }
 }
 
@@ -538,7 +683,16 @@ const transport = usePlaybackTransport(
   ayahTrackViewport,
   wordTrackViewport,
   handleLoopCheck,
-  handleScrollPosition
+  handleScrollPosition,
+  {
+    onPlayStart: (t) => updatePlaybackReferenceTime(t),
+    onSeeked: (t) => {
+      if (!surahEndTransitionLocked) {
+        updatePlaybackReferenceTime(t);
+      }
+    },
+    onMediaEnded: () => handleMediaEnded(),
+  },
 );
 
 const {
@@ -548,6 +702,7 @@ const {
   zoomLevel,
   playbackRate,
   hasAudioLoaded,
+  isAudioLoading,
   viewportClientWidth,
   initWaveSurfer,
   loadAudioUrl,
@@ -767,6 +922,13 @@ function handleContextMenu(e: MouseEvent | TouchEvent, w: AlignedWord) {
   emit('word-context-menu', e, w);
 }
 
+const loopModeTitle = computed(() => {
+  const mode = projectStore.loopMode.value;
+  if (mode === 'ayah') return 'Continuous Loop: 1v (repeats active verse) — click for 1w';
+  if (mode === 'word') return 'Continuous Loop: 1w (repeats selected word) — click to turn off';
+  return 'Continuous Loop: Off — click to repeat verse (1v) or word (1w)';
+});
+
 function cycleLoopMode() {
   const modes: ('none' | 'ayah' | 'word')[] = ['none', 'ayah', 'word'];
   const curIdx = modes.indexOf(projectStore.loopMode.value);
@@ -777,7 +939,41 @@ function speedLabel(rate: number): string {
   return `${Number.isInteger(rate) ? rate.toFixed(1) : rate}×`;
 }
 
-function triggerFileInput() {
+const AUDIO_PICKER_EXTS = ['mp3', 'wav', 'm4a', 'ogg', 'flac', 'aac', 'opus', 'webm', 'mp4'];
+
+async function attachSelectedAudio(path: string, url: string) {
+  const activeSurah = projectStore.activeSurah.value;
+  if (activeSurah) {
+    await projectStore.attachAudioToSurah(activeSurah.surah_number, { path, url });
+  } else {
+    projectStore.setLoadedAudio(path, url);
+  }
+  await loadAudioUrl(url, path);
+}
+
+async function triggerFileInput() {
+  if (isTauri) {
+    try {
+      const { open } = await import('@tauri-apps/plugin-dialog');
+      const selected = await open({
+        multiple: false,
+        title: 'Select recitation audio',
+        filters: [{ name: 'Audio', extensions: AUDIO_PICKER_EXTS }],
+      });
+      if (!selected || typeof selected !== 'string') return;
+      isUploadingAudio.value = true;
+      hasAudioLoaded.value = false;
+      try {
+        const assetUrl = getAudioStreamUrl(selected);
+        await attachSelectedAudio(selected, assetUrl);
+      } finally {
+        isUploadingAudio.value = false;
+      }
+      return;
+    } catch (error) {
+      console.warn('Native audio dialog failed, falling back to browser file input:', error);
+    }
+  }
   fileInput.value?.click();
 }
 
@@ -785,15 +981,19 @@ function handleFileUpload(event: Event) {
   const target = event.target as HTMLInputElement;
   const file = target.files?.[0];
   if (!file) return;
-  loadLocalFile(file);
+  void loadLocalFile(file);
   target.value = '';
 }
 
 function handleFileDrop(e: DragEvent) {
   isDraggingFile.value = false;
   const file = e.dataTransfer?.files?.[0];
-  if (file && (file.type.startsWith('audio/') || file.type.startsWith('video/'))) {
-    loadLocalFile(file);
+  if (file && (
+    file.type.startsWith('audio/') ||
+    file.type.startsWith('video/') ||
+    /\.(mp3|wav|m4a|ogg|flac|aac|opus|webm|mp4)$/i.test(file.name)
+  )) {
+    void loadLocalFile(file);
   }
 }
 
@@ -805,12 +1005,10 @@ async function loadLocalFile(file: File) {
     const nativePath = (file as { path?: unknown }).path;
     if (typeof nativePath === 'string' && (/^[A-Za-z]:[\\/]/.test(nativePath) || nativePath.startsWith('/')) && isTauriEnvironment()) {
       const assetUrl = getAudioStreamUrl(nativePath);
-      projectStore.setLoadedAudio(nativePath, assetUrl);
-      await loadAudioUrl(assetUrl, nativePath);
+      await attachSelectedAudio(nativePath, assetUrl);
     } else {
       const localBlobUrl = URL.createObjectURL(file);
-      projectStore.setLoadedAudio(file.name, localBlobUrl);
-      await loadAudioUrl(localBlobUrl, file.name);
+      await attachSelectedAudio(file.name, localBlobUrl);
     }
   } catch (error) {
     console.error('Audio load failed:', error);
@@ -991,57 +1189,105 @@ onMounted(() => {
     resizeObserver.observe(waveformMount.value);
   }
 
-  watch(() => projectStore.activeAudioUrl.value, (newUrl) => {
-    if (newUrl) {
-      const s = projectStore.activeSurah.value;
-      loadAudioUrl(newUrl, projectStore.activeAudioFilePath.value, s?.waveform_url, s?.audio_duration_seconds, s?.peaks);
-    }
-  });
-
   watch(
-    () => projectStore.activeSurah.value,
-    async (s) => {
+    [
+      () => projectStore.activeSurah.value,
+      () => projectStore.activeAudioUrl.value,
+      () => projectStore.surahTransitionRevision.value,
+    ],
+    async ([s]) => {
+      const seq = ++surahEffectSeq;
       if (!s) {
         // No active surah (e.g. last recitation deleted): drop the loaded
         // audio so the waveform/timeline hide instead of showing stale data.
-        hasAudioLoaded.value = false;
+        surahEndTransitionLocked = false;
+        transport.clearLoadedAudio();
+        currentTime.value = 0;
+        projectStore.updateCurrentTime(0, true);
+        updatePlayheadDirect(0);
         return;
       }
-      // A new surah must never keep playing the previous one: pause first,
-      // then rewind the clock and the playhead to the beginning.
-      const ws = transport.getWaveSurfer();
-      if (ws && (transport.isPlaying.value || projectStore.isPlaying.value)) {
-        try { ws.pause(); } catch (e) { /* ignore */ }
-      }
-      transport.isPlaying.value = false;
-      projectStore.isPlaying.value = false;
-      try { transport.stopPlaybackClock(); } catch (e) { /* ignore */ }
 
-      // A new surah starts at its beginning: rewind the clock and the
-      // playhead, then scroll every lane (waveform, words, ayahs) back to 0.
-      currentTime.value = 0;
-      projectStore.updateCurrentTime(0);
-      updatePlayheadDirect(0);
+      const pending = projectStore.consumePendingSurahPlayback(s.surah_number);
+      const bounds = getSurahTimeBounds(s);
+      const targetStart = pending ? pending.startTime : (bounds ? bounds.start : 0);
+      const autoplay = pending?.autoplay === true;
+      const continuous = pending?.continuous === true && autoplay;
 
       const url = resolveSurahAudioUrl(s);
-      if (url) {
-        await loadAudioUrl(url, s.audio_file, s.waveform_url, s.audio_duration_seconds, s.peaks);
+      const streamUrl = url ? transport.resolveAudioStreamUrl(url, s.audio_file) : null;
+      const sameLoadedAudio = Boolean(streamUrl && transport.isStreamUrlLoaded(streamUrl));
+      const ws = transport.getWaveSurfer();
+
+      if (sameLoadedAudio && ws) {
+        surahEndTransitionLocked = false;
+        if (continuous) {
+          if (!transport.isPlaying.value) {
+            void ws.play().catch(() => {
+              transport.isPlaying.value = false;
+              projectStore.isPlaying.value = false;
+            });
+          }
+          return;
+        }
+
+        if (transport.isPlaying.value || projectStore.isPlaying.value) {
+          try { ws.pause(); } catch { /* ignore */ }
+        }
+        transport.setPendingPlayAfterLoad(false);
+        transport.isPlaying.value = false;
+        projectStore.isPlaying.value = false;
+        transport.stopPlaybackClock();
+
+        transport.seekToTime(targetStart);
+        playbackStartedAtOrBeforeEnd = true;
+
+        nextTick(() => {
+          if (seq !== surahEffectSeq) return;
+          scrollTimelineToTime(targetStart);
+        });
+        return;
       }
 
-      nextTick(() => {
-        const ws2 = transport.getWaveSurfer();
-        if (ws2) {
-          try { ws2.setScroll(0); } catch (error) {
-            console.warn('Could not reset waveform scroll:', error);
-          }
-        }
-        if (wordTrackViewport.value) wordTrackViewport.value.scrollLeft = 0;
-        if (ayahTrackViewport.value) ayahTrackViewport.value.scrollLeft = 0;
-        resetWindow();
-        syncTrackScroll();
-      });
+      if (!url || !streamUrl) {
+        surahEndTransitionLocked = false;
+        transport.clearLoadedAudio();
+        currentTime.value = targetStart;
+        projectStore.updateCurrentTime(targetStart, true);
+        updatePlayheadDirect(targetStart);
+        return;
+      }
+
+      if (ws && (transport.isPlaying.value || projectStore.isPlaying.value)) {
+        try { ws.pause(); } catch { /* ignore */ }
+      }
+      transport.isPlaying.value = false;
+      if (!autoplay) {
+        projectStore.isPlaying.value = false;
+      }
+      transport.stopPlaybackClock();
+      transport.setPendingPlayAfterLoad(autoplay);
+
+      // Start at the surah's first verse offset (which may be mid-audio for multi-surah files).
+      currentTime.value = targetStart;
+      projectStore.updateCurrentTime(targetStart, true);
+      updatePlayheadDirect(targetStart);
+      playbackStartedAtOrBeforeEnd = true;
+
+      await loadAudioUrl(
+        url,
+        s.audio_file,
+        s.waveform_url,
+        s.audio_duration_seconds,
+        s.peaks,
+        targetStart,
+      );
+      if (seq !== surahEffectSeq) return;
+      surahEndTransitionLocked = false;
+
+      scrollTimelineToTime(targetStart);
     },
-    { immediate: true }
+    { immediate: true },
   );
 
   watch(
@@ -1062,8 +1308,19 @@ onMounted(() => {
           if (projectStore.activeSurah.value) {
             const s = projectStore.activeSurah.value;
             const url = resolveSurahAudioUrl(s);
-            if (url) {
-              loadAudioUrl(url, s.audio_file, s.waveform_url, s.audio_duration_seconds, s.peaks);
+            const streamUrl = url ? transport.resolveAudioStreamUrl(url, s.audio_file) : null;
+            if (url && streamUrl && !transport.isStreamUrlLoaded(streamUrl)) {
+              const seekTarget = projectStore.currentTime.value > 0
+                ? projectStore.currentTime.value
+                : (getSurahTimeBounds(s)?.start ?? 0);
+              void loadAudioUrl(
+                url,
+                s.audio_file,
+                s.waveform_url,
+                s.audio_duration_seconds,
+                s.peaks,
+                seekTarget,
+              ).then(() => scrollTimelineToTime(seekTarget));
             }
           }
         });
@@ -1086,9 +1343,8 @@ onUnmounted(() => {
 });
 
 watch(() => projectStore.currentTime.value, (newT) => {
-  // During playback the transport is the single clock owner. Seeking from this
-  // watcher would fight the audio element and cause audible stutter.
-  if (projectStore.isPlaying.value) return;
+  // During playback or an audio swap the transport is the single clock owner.
+  if (projectStore.isPlaying.value || transport.isLoadingAudio()) return;
   const ws = transport.getWaveSurfer();
   if (ws && Math.abs(ws.getCurrentTime() - newT) > 0.15) {
     ws.setTime(newT);

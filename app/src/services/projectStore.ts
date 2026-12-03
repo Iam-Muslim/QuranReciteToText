@@ -1,16 +1,15 @@
 import { reactive, computed, ref, toRaw } from 'vue';
-import type { 
-  AlignerProject, 
-  SurahItem, 
-  AyahItem, 
+import type {
+  AlignerProject,
+  SurahItem,
+  AyahItem,
   AyahSegment,
   TimelineSegmentItem,
-  AlignedWord, 
-  ConfidenceIssue, 
+  AlignedWord,
+  ConfidenceIssue,
   HistoryAction,
   StudioViewMode,
-  StudioLoopMode,
-  SurahStatus
+  StudioLoopMode
 } from '../types/aligner';
 
 /** Stable, opaque project identity used by Hugging Face sync and manifest entries. */
@@ -49,21 +48,23 @@ const EMPTY_PROJECT: AlignerProject = {
   surahs: [],
 };
 
-import { 
+import {
   getAudioStreamUrl,
   resolveAudioSourceUrl,
+  splitAudioSegments,
   isTauriEnvironment,
-  saveProject, 
-  createProject, 
-  loadProject, 
-  deleteProject, 
-  duplicateProject 
+  saveProject,
+  createProject,
+  loadProject,
+  deleteProject,
+  duplicateProject
 } from './api';
 import { vaultSave, vaultLoad, vaultDelete, vaultDuplicate, persistProjectAudio, safeProjectFileName, uniqueVaultFileName, vaultList } from './projectVault';
 import { auditSurah, hasCanonicalPhonemeMap, loadCanonicalPhonemes } from './auditorEngine';
 import { Quran } from './Quran';
 import { AutosaveService, type SaveStatus } from './autosaveService';
 import { parseCanonicalSurahs } from './segmentIngest';
+import { getSurahTimeBounds, planSharedAudioClips, shiftSurahTimingsForClip } from './surahPlayback';
 import type { Ref } from 'vue';
 
 export { getAudioStreamUrl };
@@ -80,7 +81,15 @@ class ProjectStore {
   private auditSuspended = false;
   private lastComputedIssues: ConfidenceIssue[] = [];
   public navigationRevision = ref<number>(0);
+  public surahTransitionRevision = ref<number>(0);
   public isWordRangePlaying = ref<boolean>(false);
+  private pendingSurahPlayback: {
+    surahNumber: number;
+    startTime: number;
+    autoplay: boolean;
+    continuous: boolean;
+    revision: number;
+  } | null = null;
 
   public setAuditSuspended(suspended: boolean): void {
     if (this.auditSuspended === suspended) return;
@@ -113,7 +122,7 @@ class ProjectStore {
   public audioPrompt = ref<{ label: string; surahNumbers: number[] } | null>(null);
   public volume = ref<number>(1.0);
   public isMuted = ref<boolean>(false);
-  
+
   // UI & View Mode States
   public viewMode = ref<StudioViewMode>('phoneme_inspector');
   public loopMode = ref<StudioLoopMode>('none');
@@ -603,7 +612,7 @@ class ProjectStore {
           this.canonicalPhonemesRevision.value++;
         }
       })
-      .catch(() => {})
+      .catch(() => { })
       .finally(() => {
         this.loadingQuranSurahIds.delete(surahNumber);
       });
@@ -720,13 +729,29 @@ class ProjectStore {
     this.canRedo.value = this.redoStack.length > 0;
   }
 
+  public consumePendingSurahPlayback(surahNumber?: number) {
+    const pending = this.pendingSurahPlayback;
+    if (!pending) return null;
+    if (surahNumber !== undefined && pending.surahNumber !== surahNumber) return null;
+    this.pendingSurahPlayback = null;
+    return pending;
+  }
+
   // Navigation
-  public selectSurah(surahNum: number) {
-    // Switching recitations must never carry over playback from the previous one.
-    this.isPlaying.value = false;
+  public selectSurah(surahNum: number, options?: { autoplay?: boolean; continuous?: boolean }) {
+    const autoplay = options?.autoplay === true;
+    const continuous = autoplay && options?.continuous === true;
+    // Switching recitations manually must never carry over playback from the previous one.
+    if (!autoplay) {
+      this.isPlaying.value = false;
+    }
     this.activeSurahNumber.value = surahNum;
     this.resetKaraokeCursor();
+    this.activeWordLocation.value = null;
+
     const s = this.project.surahs.find(item => item.surah_number === surahNum);
+    const nextRevision = this.surahTransitionRevision.value + 1;
+
     if (s) {
       const effectiveAudioUrl = resolveAudioSourceUrl(s);
       if (effectiveAudioUrl) s.audio_url = effectiveAudioUrl;
@@ -734,24 +759,42 @@ class ProjectStore {
       this.activeAudioUrl.value = effectiveAudioUrl || null;
       this.activeAudioFilePath.value = s.audio_file || null;
 
-      if (s.ayahs && s.ayahs.length > 0) {
-        this.activeAyahNumber.value = s.ayahs[0].ayah;
-        this.requestSeek(s.ayahs[0].start);
-      } else if (s.intro && s.intro.words && s.intro.words.length > 0) {
-        this.activeAyahNumber.value = 0;
-        this.requestSeek(s.intro.words[0].start);
+      const bounds = getSurahTimeBounds(s);
+      if (bounds) {
+        this.activeAyahNumber.value = bounds.initialAyahNumber;
+        this.pendingSurahPlayback = {
+          surahNumber: surahNum,
+          startTime: bounds.start,
+          autoplay,
+          continuous,
+          revision: nextRevision,
+        };
+        if (!continuous) {
+          this.updateCurrentTime(bounds.start, true);
+        }
       } else {
         this.activeAyahNumber.value = null;
-        this.requestSeek(0);
+        this.pendingSurahPlayback = {
+          surahNumber: surahNum,
+          startTime: 0,
+          autoplay,
+          continuous,
+          revision: nextRevision,
+        };
+        if (!continuous) {
+          this.updateCurrentTime(0, true);
+        }
         if (this.project.settings?.cloud_origin) {
           this.fetchCloudSurahTimingsOnDemand(s);
         }
       }
     } else {
       this.activeAyahNumber.value = null;
-      this.requestSeek(0);
+      this.pendingSurahPlayback = null;
+      this.updateCurrentTime(0, true);
     }
-    this.activeWordLocation.value = null;
+
+    this.surahTransitionRevision.value = nextRevision;
   }
 
   public async fetchCloudSurahTimingsOnDemand(s: SurahItem) {
@@ -786,8 +829,10 @@ class ProjectStore {
         if (raw.status) s.status = raw.status;
 
         if (this.activeSurahNumber.value === s.surah_number && s.ayahs.length > 0) {
-          this.activeAyahNumber.value = s.ayahs[0].ayah;
-          this.requestSeek(s.ayahs[0].start);
+          const arrivedBounds = getSurahTimeBounds(s);
+          this.activeAyahNumber.value = arrivedBounds ? arrivedBounds.initialAyahNumber : s.ayahs[0].ayah;
+          this.requestSeek(arrivedBounds ? arrivedBounds.start : s.ayahs[0].start);
+          this.navigationRevision.value++;
         }
         this.autosave.markDirty();
       }
@@ -1506,8 +1551,62 @@ class ProjectStore {
     if (s) {
       s.status = s.status === 'verified' ? 'needs_review' : 'verified';
       this.autosave.markDirty();
-      this.flushAutosave().catch(() => {});
+      this.flushAutosave().catch(() => { });
     }
+  }
+
+  private isActiveLocalProject(fileName: string): boolean {
+    const activeName = this.project?.project_name;
+    const activeFile = this.project?.file_name;
+    const stripped = fileName.replace(/\.qproj$/i, '');
+    const safeTarget = safeProjectFileName(fileName);
+    return Boolean(
+      (activeFile && (activeFile === fileName || safeProjectFileName(activeFile) === safeTarget)) ||
+      (activeName && (activeName === stripped || safeProjectFileName(activeName) === safeTarget))
+    );
+  }
+
+  private async updateLocalProjectDocument(
+    fileName: string,
+    mutate: (data: AlignerProject) => void,
+  ): Promise<AlignerProject | null> {
+    const now = new Date().toISOString();
+    if (!isTauriEnvironment()) {
+      let vaultData = await vaultLoad(fileName);
+      let actualKey = fileName;
+      if (!vaultData?.project) {
+        actualKey = safeProjectFileName(fileName);
+        vaultData = await vaultLoad(actualKey);
+      }
+      if (!vaultData?.project) {
+        const list = await vaultList();
+        const match = list.find((item: any) =>
+          item.file_name === fileName || item.project_name === fileName.replace(/\.qproj$/i, ''));
+        if (match) {
+          actualKey = match.file_name;
+          vaultData = await vaultLoad(actualKey);
+        }
+      }
+      if (!vaultData?.project) return null;
+
+      mutate(vaultData.project);
+      vaultData.project.updated_at = now;
+      await vaultSave(actualKey, vaultData.project);
+      return vaultData.project;
+    }
+
+    let actualFile = fileName;
+    let data = await loadProject(actualFile);
+    if (!data && !/\.qproj$/i.test(fileName)) {
+      actualFile = `${fileName}.qproj`;
+      data = await loadProject(actualFile);
+    }
+    if (!data) return null;
+
+    mutate(data);
+    data.updated_at = now;
+    await saveProject(actualFile, data);
+    return data;
   }
 
   /**
@@ -1521,53 +1620,15 @@ class ProjectStore {
     let targetVerified = false;
 
     try {
-      if (!isTauriEnvironment()) {
-        let vaultData = await vaultLoad(fileName);
-        let actualKey = fileName;
-        if (!vaultData?.project) {
-          actualKey = safeProjectFileName(fileName);
-          vaultData = await vaultLoad(actualKey);
-        }
-        if (!vaultData?.project) {
-          const list = await vaultList();
-          const match = list.find((item: any) => item.file_name === fileName || item.project_name === fileName.replace(/\.qproj$/i, ''));
-          if (match) {
-            actualKey = match.file_name;
-            vaultData = await vaultLoad(actualKey);
-          }
-        }
-        if (!vaultData?.project) return false;
-
-        const curStatus = vaultData.project.status;
-        targetVerified = curStatus !== 'verified';
-        const targetStatus: SurahStatus = targetVerified ? 'verified' : 'needs_review';
-        vaultData.project.status = targetStatus;
-        vaultData.project.updated_at = new Date().toISOString();
-        await vaultSave(actualKey, vaultData.project);
-      } else {
-        let data = await loadProject(fileName);
-        if (!data && !/\.qproj$/i.test(fileName)) {
-          data = await loadProject(`${fileName}.qproj`);
-        }
-        if (!data) return false;
-
-        const curStatus = data.status;
-        targetVerified = curStatus !== 'verified';
-        const targetStatus: SurahStatus = targetVerified ? 'verified' : 'needs_review';
-        data.status = targetStatus;
-        data.updated_at = new Date().toISOString();
-        await saveProject(fileName, data);
-      }
-
-      // Synchronize in-memory active project if it matches this project
-      const activeName = this.project?.project_name;
-      const activeFile = this.project?.file_name;
-      const isCurrentProject = 
-        (activeFile && (activeFile === fileName || safeProjectFileName(activeFile) === safeProjectFileName(fileName))) ||
-        (activeName && (activeName === fileName.replace(/\.qproj$/i, '') || safeProjectFileName(activeName) === safeProjectFileName(fileName)));
+      const isCurrentProject = this.isActiveLocalProject(fileName);
+      const updated = await this.updateLocalProjectDocument(fileName, (data) => {
+        targetVerified = data.status !== 'verified';
+        data.status = targetVerified ? 'verified' : 'needs_review';
+      });
+      if (!updated) return false;
 
       if (isCurrentProject && this.project) {
-        this.project.status = targetVerified ? 'verified' : 'needs_review';
+        this.project.status = updated.status;
         this.isDirty.value = false;
       }
 
@@ -1575,6 +1636,73 @@ class ProjectStore {
     } catch (err) {
       console.error('Failed to toggle project review state:', err);
       return false;
+    }
+  }
+
+  /**
+   * Renames a local project (and optionally its reciter) on disk or in the
+   * browser vault, keeping any matching open in-memory project in sync.
+   */
+  public async renameLocalProject(
+    fileName: string,
+    updates: { projectName: string; reciter?: string },
+  ): Promise<{ success: boolean; project_name?: string; reciter?: string; updated_at?: string; error?: string }> {
+    const nextName = updates.projectName.trim();
+    if (!nextName) {
+      return { success: false, error: 'Project name cannot be empty.' };
+    }
+
+    try {
+      const isCurrentProject = this.isActiveLocalProject(fileName);
+
+      const applyRename = (data: AlignerProject) => {
+        const prevName = String(data.project_name || '').trim();
+        const prevReciter = String(data.reciter ?? data.settings?.reciter_name ?? '').trim();
+        let nextReciter = prevReciter;
+        if (updates.reciter !== undefined) {
+          nextReciter = updates.reciter.trim();
+        } else if (prevReciter && prevReciter === prevName) {
+          nextReciter = nextName;
+        }
+
+        data.project_name = nextName;
+        data.reciter = nextReciter;
+        if (data.settings && (data.settings.reciter_name !== undefined || updates.reciter !== undefined)) {
+          if (nextReciter) data.settings.reciter_name = nextReciter;
+          else delete data.settings.reciter_name;
+        }
+      };
+
+      const updated = await this.updateLocalProjectDocument(fileName, applyRename);
+      if (!updated) {
+        return { success: false, error: 'Project file could not be found.' };
+      }
+
+      if (isCurrentProject && this.project) {
+        this.project.project_name = updated.project_name;
+        this.project.reciter = updated.reciter;
+        if (this.project.settings) {
+          if (updated.settings?.reciter_name) {
+            this.project.settings.reciter_name = updated.settings.reciter_name;
+          } else {
+            delete this.project.settings.reciter_name;
+          }
+        }
+        this.project.updated_at = updated.updated_at;
+      }
+
+      return {
+        success: true,
+        project_name: updated.project_name,
+        reciter: updated.reciter ?? '',
+        updated_at: updated.updated_at,
+      };
+    } catch (err) {
+      console.error('Failed to rename project:', err);
+      return {
+        success: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
     }
   }
 
@@ -1605,6 +1733,7 @@ class ProjectStore {
         this.project.surahs.push(newSurahObj);
       }
     }
+    this.project.surahs.sort((a, b) => (a.surah_number ?? 0) - (b.surah_number ?? 0));
 
     if (firstAddedSurahNum !== null) {
       this.activeSurahNumber.value = null;
@@ -1625,7 +1754,7 @@ class ProjectStore {
 
     this.isDirty.value = true;
     this.scheduleAutosave();
-    this.flushAutosave().catch(() => {});
+    this.flushAutosave().catch(() => { });
     return { surahs, firstAddedSurahNum, warnings };
   }
 
@@ -1638,7 +1767,7 @@ class ProjectStore {
     document: unknown,
     riwayah?: string,
   ): Promise<{ surahs: SurahItem[]; firstAddedSurahNum: number | null; warnings: string[] } | null> {
-    await this.flushAutosave().catch(() => {});
+    await this.flushAutosave().catch(() => { });
     this.resetProject();
     this.project.project_name = name.trim() || 'Imported timings';
     // Persisting/uploading requires a riwayah; Hafs is the engine default.
@@ -1656,8 +1785,10 @@ class ProjectStore {
     this.activeWordLocation.value = null;
     this.activeAudioUrl.value = null;
     this.activeAudioFilePath.value = null;
+    this.pendingSurahPlayback = null;
     this.resetKaraokeCursor();
     this.requestSeek(0);
+    this.surahTransitionRevision.value++;
   }
 
   public deleteSurah(surahNum: number) {
@@ -1690,7 +1821,7 @@ class ProjectStore {
         }
       },
     });
-    this.flushAutosave().catch(() => {});
+    this.flushAutosave().catch(() => { });
   }
 
   // Create New Project — desktop writes via Tauri IPC, browser via the vault
@@ -1755,8 +1886,8 @@ class ProjectStore {
         }
         if (!vaultData?.project) {
           const list = await vaultList();
-          const match = list.find((item: any) => 
-            item.file_name === fileName || 
+          const match = list.find((item: any) =>
+            item.file_name === fileName ||
             item.project_name === fileName.replace(/\.qproj$/i, '') ||
             safeProjectFileName(item.project_name) === safeProjectFileName(fileName)
           );
@@ -1789,17 +1920,18 @@ class ProjectStore {
       if (data) {
         data.file_name = fileName;
         this.loadProject(data);
-        if (data.surahs && data.surahs.length > 0) {
-          this.selectSurah(data.surahs[0].surah_number);
+          await this.splitSharedSurahAudio().catch(() => 0);
+          if (this.project.surahs && this.project.surahs.length > 0) {
+            this.selectSurah(this.project.surahs[0].surah_number);
+          }
+          this.currentTab.value = 'studio';
+          return true;
         }
-        this.currentTab.value = 'studio';
-        return true;
+      } catch (err) {
+        console.error('Failed to open project file:', err);
       }
-    } catch (err) {
-      console.error('Failed to open project file:', err);
+      return false;
     }
-    return false;
-  }
 
   // Reset in-memory project to clean empty slate
   public resetProject() {
@@ -1919,6 +2051,68 @@ class ProjectStore {
       this.resetKaraokeCursor();
       this.requestSeek(0);
     }
+  }
+
+  private sharedSplitPromise: Promise<number> | null = null;
+
+  /**
+   * Splits any shared multi-surah local audio file into individual sample-accurate
+   * per-surah MP3 files and shifts each surah's timings to 0-based coordinates.
+   */
+  public async splitSharedSurahAudio(onStatus?: (message: string) => void): Promise<number> {
+    if (!isTauriEnvironment()) return 0;
+    if (this.sharedSplitPromise) return this.sharedSplitPromise;
+
+    const run = async (): Promise<number> => {
+      const groups = planSharedAudioClips(this.project.surahs || []).filter(
+        group => group.filePath.length > 0 && /[\\/:]/.test(group.filePath),
+      );
+      if (groups.length === 0) return 0;
+
+      let totalSplit = 0;
+      for (const group of groups) {
+        onStatus?.(`Splitting shared audio into ${group.segments.length} per-surah MP3 files…`);
+        const results = await splitAudioSegments(
+          group.filePath,
+          group.segments.map(seg => ({
+            surah_number: seg.surahNumber,
+            start: seg.start,
+            end: seg.end,
+          })),
+        );
+        const bySurah = new Map(results.map(r => [r.surah_number, r] as const));
+        for (const seg of group.segments) {
+          const cut = bySurah.get(seg.surahNumber);
+          const target = this.project.surahs.find(s => s.surah_number === seg.surahNumber);
+          if (!cut || !target) continue;
+          const shifted = shiftSurahTimingsForClip(target, seg.start, seg.end, {
+            audio_file: cut.path,
+            audio_url: getAudioStreamUrl(cut.path),
+            duration_seconds: cut.duration_seconds,
+          });
+          Object.assign(target, shifted);
+          if (!shifted.audio_embedded) delete target.audio_embedded;
+          if (!shifted.waveform_url) delete target.waveform_url;
+          if (!shifted.peaks) delete target.peaks;
+          if (this.activeSurahNumber.value === target.surah_number) {
+            this.activeAudioFilePath.value = target.audio_file ?? null;
+            this.activeAudioUrl.value = target.audio_url ?? null;
+          }
+          totalSplit++;
+        }
+      }
+
+      if (totalSplit > 0) {
+        this.autosave.markDirty();
+        await this.saveActiveProject().catch(() => false);
+      }
+      return totalSplit;
+    };
+
+    this.sharedSplitPromise = run().finally(() => {
+      this.sharedSplitPromise = null;
+    });
+    return this.sharedSplitPromise;
   }
 }
 

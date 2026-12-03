@@ -245,10 +245,50 @@ export async function resolveRemoteAudioProxyUrl(url: string, token?: string): P
   }
 }
 
+export interface AudioSplitSegmentInput {
+  surah_number: number;
+  start: number;
+  end: number;
+}
+
+export interface AudioSplitSegmentResult {
+  surah_number: number;
+  path: string;
+  duration_seconds: number;
+  size_bytes: number;
+}
+
+/**
+ * Splits a multi-surah audio recording into sample-accurate per-surah MP3 files
+ * cached in the app data directory (desktop only).
+ */
+export async function splitAudioSegments(
+  filePath: string,
+  segments: AudioSplitSegmentInput[],
+): Promise<AudioSplitSegmentResult[]> {
+  const invoke = await getInvoke();
+  return invoke<AudioSplitSegmentResult[]>('split_audio_segments', {
+    filePath,
+    segments,
+  });
+}
+
 // ── System ────────────────────────────────────────────────────────────────────
 
 export async function revealInExplorer(path: string): Promise<void> {
   const invoke = await getInvoke();
   await invoke('reveal_in_explorer', { request: { path } });
+}
+
+/**
+ * Queries byte lengths for local file paths via native stat without reading file contents.
+ */
+export async function getLocalFileSizes(paths: string[]): Promise<Array<number | null>> {
+  if (paths.length === 0 || !isTauriEnvironment()) {
+    return paths.map(() => null);
+  }
+  const invoke = await getInvoke();
+  const sizes = await invoke<Array<number | null>>('get_file_sizes', { paths });
+  return Array.isArray(sizes) ? sizes : paths.map(() => null);
 }
 

@@ -210,7 +210,8 @@
             v-for="item in filteredCloudProjects" 
             :key="item.id"
             class="project-card cloud-card"
-            @click="handleOpenHfProject(item)"
+            :class="{ 'is-renaming': isRenamingCloud(item) }"
+            @click="!isRenamingCloud(item) && handleOpenHfProject(item)"
           >
             <!-- Top Row: Dataset folder on Right -->
             <div class="card-header-row">
@@ -220,6 +221,15 @@
                   <span>{{ item.folder || item.id || 'dataset root' }}</span>
                 </span>
                 <div v-if="hfTokenPresent" class="card-actions-dock cloud-actions" @click.stop>
+                  <button
+                    class="btn-card-action btn-rename"
+                    :class="{ 'is-active': isRenamingCloud(item) }"
+                    @click="startCloudRename(item)"
+                    :title="`Rename ${item.project_name} on Hugging Face`"
+                    aria-label="Rename project"
+                  >
+                    <Edit3 :size="12" />
+                  </button>
                   <button
                     class="btn-card-action btn-delete"
                     @click="requestCloudDelete(item)"
@@ -233,8 +243,20 @@
 
             <!-- Card Body: Clear, Prominent Project Name -->
             <div class="card-body">
-              <h3 class="card-name" :title="item.project_name" dir="auto">{{ item.project_name }}</h3>
-              <p v-if="item.reciter && item.reciter !== item.project_name" class="card-reciter" :title="item.reciter">{{ item.reciter }}</p>
+              <InlineRenameForm
+                v-if="isRenamingCloud(item)"
+                :project-name="item.project_name"
+                :reciter-name="item.reciter"
+                :show-reciter="Boolean(renamingCard?.showReciter)"
+                :saving="isRenamingSave"
+                :error="renameError"
+                @save="confirmRename"
+                @cancel="cancelRename"
+              />
+              <template v-else>
+                <h3 class="card-name" :title="item.project_name" dir="auto">{{ item.project_name }}</h3>
+                <p v-if="item.reciter && item.reciter !== item.project_name" class="card-reciter" :title="item.reciter">{{ item.reciter }}</p>
+              </template>
 
               <div class="card-meta-line">
                 <span class="meta-tag surah-count-pill">
@@ -251,9 +273,9 @@
               </div>
             </div>
 
-            <!-- Card Footer: Time / Open Hint -->
+            <!-- Card Footer: First Upload Date / Open Hint -->
             <div class="card-footer-row">
-              <span class="time-text">{{ item.updated_at ? formatDateRelative(item.updated_at) : 'Hugging Face' }}</span>
+              <span class="time-text" :title="hfUploadDateTooltip(item)">{{ formatHfUploadDate(item) }}</span>
               <span class="open-hint">
                 <RefreshCw v-if="openingProjectId === item.id" :size="11" class="spin" />
                 <span v-if="openingProjectId === item.id">{{ openingProjectProgress || 'Opening…' }}</span>
@@ -315,7 +337,8 @@
             v-for="p in filteredProjects" 
             :key="p.file_name"
             class="project-card"
-            @click="openProject(p)"
+            :class="{ 'is-renaming': isRenamingLocal(p) }"
+            @click="!isRenamingLocal(p) && openProject(p)"
           >
             <!-- Top Row: Status Chip on Left + Quick Actions Dock on Right -->
             <div class="card-header-row">
@@ -332,6 +355,15 @@
 
               <!-- Quick Action Icons -->
               <div class="card-actions-dock" @click.stop>
+                <button
+                  class="btn-card-action btn-rename"
+                  :class="{ 'is-active': isRenamingLocal(p) }"
+                  @click="startLocalRename(p)"
+                  title="Rename"
+                  aria-label="Rename project"
+                >
+                  <Edit3 :size="12" />
+                </button>
                 <button class="btn-card-action" @click="duplicateProject(p)" title="Duplicate">
                   <Copy :size="12" />
                 </button>
@@ -353,8 +385,20 @@
 
             <!-- Card Body: Clear, Prominent Project Name -->
             <div class="card-body">
-              <h3 class="card-name" :title="p.project_name">{{ p.project_name }}</h3>
-              <p v-if="p.reciter && p.reciter !== p.project_name" class="card-reciter" :title="p.reciter">{{ p.reciter }}</p>
+              <InlineRenameForm
+                v-if="isRenamingLocal(p)"
+                :project-name="p.project_name"
+                :reciter-name="p.reciter"
+                :show-reciter="Boolean(renamingCard?.showReciter)"
+                :saving="isRenamingSave"
+                :error="renameError"
+                @save="confirmRename"
+                @cancel="cancelRename"
+              />
+              <template v-else>
+                <h3 class="card-name" :title="p.project_name">{{ p.project_name }}</h3>
+                <p v-if="p.reciter && p.reciter !== p.project_name" class="card-reciter" :title="p.reciter">{{ p.reciter }}</p>
+              </template>
 
               <div class="card-meta-line">
                 <span v-if="p.cloud_origin" class="meta-tag hf-origin-pill" title="Imported from Hugging Face dataset">
@@ -749,6 +793,7 @@ import { projectStore } from '../services/projectStore';
 import { listProjects, loadProject, revealInExplorer, isTauriEnvironment, saveFileToPath } from '../services/api';
 import { vaultList, vaultLoad } from '../services/projectVault';
 import type { ProjectSummary, CloudReciterProject } from '../types/aligner';
+import InlineRenameForm from './projects/InlineRenameForm.vue';
 import { 
   FolderKanban,
   FolderOpen, 
@@ -757,6 +802,7 @@ import {
   Copy,
   Download, 
   Trash2,
+  Edit3,
   Search,
   RefreshCw,
   Circle,
@@ -774,6 +820,7 @@ import {
   fetchCloudProjects as apiFetchCloudProjects, 
   openAndImportHfProject,
   deleteHfProject,
+  renameHfProject,
   getHfRepo, 
   setHfRepo, 
   getHfToken, 
@@ -860,6 +907,14 @@ const hfTestOk = ref(false);
 const cloudProjectToDelete = ref<CloudReciterProject | null>(null);
 const isDeletingCloud = ref(false);
 const cloudDeleteError = ref('');
+
+type RenameTarget =
+  | { kind: 'local'; key: string; project: ProjectSummary; showReciter: boolean }
+  | { kind: 'cloud'; key: string; project: CloudReciterProject; showReciter: boolean };
+
+const renamingCard = ref<RenameTarget | null>(null);
+const isRenamingSave = ref(false);
+const renameError = ref('');
 const toastMessage = ref('');
 const copiedManifest = ref(false);
 const copiedSurahJson = ref(false);
@@ -919,6 +974,7 @@ function refreshHfTokenState() {
 
 function switchViewMode(mode: 'local' | 'cloud') {
   if (activeViewMode.value !== mode) {
+    cancelRename();
     activeViewMode.value = mode;
     // Reset status/search filters across Local <-> Hugging Face so a filter like
     // Verified on Local never hides unverified Hugging Face projects as "not found".
@@ -1071,6 +1127,7 @@ async function confirmCloudDelete() {
       const matches = (item: CloudReciterProject) =>
         item.folder === target.folder && item.id === target.id;
       cloudProjects.value = cloudProjects.value.filter(item => !matches(item));
+      if (currentHfRepo.value) writeCloudCache(currentHfRepo.value, cloudProjects.value);
       cloudProjectToDelete.value = null;
       showToast(`Deleted "${target.project_name}" from Hugging Face.`);
     } else {
@@ -1080,6 +1137,121 @@ async function confirmCloudDelete() {
     cloudDeleteError.value = errorMessage(err);
   } finally {
     isDeletingCloud.value = false;
+  }
+}
+
+function cloudCardKey(item: CloudReciterProject): string {
+  return `${item.folder || ''}::${item.id}`;
+}
+
+function hasVisibleReciter(projectName?: string, reciter?: string): boolean {
+  const r = String(reciter || '').trim();
+  const n = String(projectName || '').trim();
+  return r.length > 0 && r !== n;
+}
+
+function isRenamingLocal(p: ProjectSummary): boolean {
+  return renamingCard.value?.kind === 'local' && renamingCard.value.key === getProjectFileName(p);
+}
+
+function isRenamingCloud(item: CloudReciterProject): boolean {
+  return renamingCard.value?.kind === 'cloud' && renamingCard.value.key === cloudCardKey(item);
+}
+
+function startLocalRename(p: ProjectSummary) {
+  if (isRenamingSave.value) return;
+  const key = getProjectFileName(p);
+  if (!key) return;
+  if (renamingCard.value?.kind === 'local' && renamingCard.value.key === key) {
+    cancelRename();
+    return;
+  }
+  renameError.value = '';
+  renamingCard.value = {
+    kind: 'local',
+    key,
+    project: p,
+    showReciter: hasVisibleReciter(p.project_name, p.reciter),
+  };
+}
+
+function startCloudRename(item: CloudReciterProject) {
+  if (!hfTokenPresent.value || isRenamingSave.value) return;
+  const key = cloudCardKey(item);
+  if (renamingCard.value?.kind === 'cloud' && renamingCard.value.key === key) {
+    cancelRename();
+    return;
+  }
+  renameError.value = '';
+  renamingCard.value = {
+    kind: 'cloud',
+    key,
+    project: item,
+    showReciter: hasVisibleReciter(item.project_name, item.reciter),
+  };
+}
+
+function cancelRename() {
+  if (isRenamingSave.value) return;
+  renamingCard.value = null;
+  renameError.value = '';
+}
+
+async function confirmRename(payload: { projectName: string; reciterName?: string }) {
+  const target = renamingCard.value;
+  if (!target || isRenamingSave.value) return;
+
+  const unchangedName = payload.projectName === String(target.project.project_name || '').trim();
+  const unchangedReciter = !target.showReciter
+    || (payload.reciterName ?? '').trim() === String(target.project.reciter || '').trim();
+  if (unchangedName && unchangedReciter) {
+    renamingCard.value = null;
+    renameError.value = '';
+    return;
+  }
+
+  isRenamingSave.value = true;
+  renameError.value = '';
+  try {
+    if (target.kind === 'local') {
+      const result = await projectStore.renameLocalProject(target.key, {
+        projectName: payload.projectName,
+        ...(target.showReciter ? { reciter: payload.reciterName ?? '' } : {}),
+      });
+      if (!result.success) {
+        renameError.value = result.error || 'Could not rename project.';
+        return;
+      }
+      target.project.project_name = result.project_name ?? payload.projectName;
+      if (result.reciter !== undefined) target.project.reciter = result.reciter;
+      if (result.updated_at) target.project.updated_at = result.updated_at;
+      try {
+        localStorage.setItem(CACHE_KEY, JSON.stringify(projectsList.value));
+      } catch (error) {
+        console.warn('Could not cache project list:', error);
+      }
+      renamingCard.value = null;
+      showToast(`Renamed to "${target.project.project_name}".`);
+    } else {
+      const result = await renameHfProject(target.project, {
+        projectName: payload.projectName,
+        ...(target.showReciter ? { reciter: payload.reciterName ?? '' } : {}),
+      });
+      if (!result.success || !result.project) {
+        renameError.value = result.error || 'Could not rename project on Hugging Face.';
+        return;
+      }
+      const updated = result.project;
+      cloudProjects.value = cloudProjects.value.map(entry =>
+        cloudCardKey(entry) === target.key ? { ...entry, ...updated } : entry);
+      if (currentHfRepo.value) writeCloudCache(currentHfRepo.value, cloudProjects.value);
+      renamingCard.value = null;
+      showToast(`Renamed "${updated.project_name}" on Hugging Face.`);
+    }
+  } catch (err) {
+    renameError.value = errorMessage(err);
+  } finally {
+    isRenamingSave.value = false;
   }
 }
 
@@ -1235,9 +1407,9 @@ const filteredCloudProjects = computed(() => {
       return isReviewB - isReviewA;
     }
     if (sortKey.value === 'updated') {
-      if (a.updated_at && b.updated_at) {
-        return new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime();
-      }
+      const ta = new Date(a.created_at || a.updated_at || 0).getTime() || 0;
+      const tb = new Date(b.created_at || b.updated_at || 0).getTime() || 0;
+      return tb - ta;
     }
     return 0;
   });
@@ -1269,6 +1441,8 @@ onMounted(() => {
         projectToDelete.value = null;
       } else if (cloudProjectToDelete.value) {
         cancelCloudDelete();
+      } else if (renamingCard.value) {
+        cancelRename();
       } else if (showGuideModal.value) {
         showGuideModal.value = false;
       } else if (showNewModal.value) {
@@ -1714,6 +1888,26 @@ function isClonedLocally(item: any): boolean {
 
     return false;
   });
+}
+
+function formatHfUploadDate(item: CloudReciterProject): string {
+  const raw = item.created_at || item.updated_at;
+  if (!raw) return 'Hugging Face';
+  const parsed = new Date(raw);
+  if (Number.isNaN(parsed.getTime())) return 'Hugging Face';
+  return `Uploaded ${parsed.toLocaleDateString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+  })}`;
+}
+
+function hfUploadDateTooltip(item: CloudReciterProject): string {
+  const raw = item.created_at || item.updated_at;
+  if (!raw) return 'Hugging Face dataset project';
+  const parsed = new Date(raw);
+  if (Number.isNaN(parsed.getTime())) return 'Hugging Face dataset project';
+  return `First uploaded: ${parsed.toLocaleString()}`;
 }
 
 function formatDateRelative(dateStr: string): string {

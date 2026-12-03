@@ -105,6 +105,8 @@ export interface CloudReciterProject {
   available_surahs?: number[];
   total_surahs?: number;
   description?: string;
+  /** ISO timestamp when this project was first uploaded to Hugging Face. */
+  created_at?: string;
   updated_at?: string;
 }
 
@@ -174,6 +176,9 @@ export interface ProjectSummary {
   size_bytes: number;
   cloud_origin?: boolean;
   cloud_repo?: string;
+  cloud_folder?: string;
+  cloud_id?: string;
+  cloud_project_id?: string;
 }
 
 export type IssueSeverity = 'critical' | 'warning' | 'info';

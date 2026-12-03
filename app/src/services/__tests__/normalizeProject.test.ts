@@ -51,6 +51,31 @@ describe('normalizeProjectSummary', () => {
     expect(summary.reciter).toBe('');
     expect(summary.updated_at).toBe('');
   });
+
+  it('strips heavy surahs/settings blobs while keeping cloud link metadata', () => {
+    const summary = normalizeProjectSummary({
+      project_name: 'Cached Cloud Clone',
+      settings: {
+        snapping_tolerance_ms: 25,
+        auto_save_interval_s: 30,
+        cloud_origin: true,
+        cloud_repo: 'owner/ds',
+        cloud_folder: 'reciters/demo',
+        cloud_id: 'demo',
+        cloud_project_id: 'proj_1',
+        cloud_synced_files: { 'json/001.json': 'abc' },
+      },
+      surahs: [{ surah_number: 1, surah_name_arabic: 'الفاتحة', ayahs: [{}, {}] }],
+    });
+
+    expect((summary as any).surahs).toBeUndefined();
+    expect((summary as any).settings).toBeUndefined();
+    expect(summary.cloud_origin).toBe(true);
+    expect(summary.cloud_repo).toBe('owner/ds');
+    expect(summary.cloud_folder).toBe('reciters/demo');
+    expect(summary.cloud_id).toBe('demo');
+    expect(summary.cloud_project_id).toBe('proj_1');
+  });
 });
 
 describe('getProjectFileName', () => {

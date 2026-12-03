@@ -37,7 +37,7 @@ const REPO_OWNER = 'Iam-Muslim';
 const REPO_NAME = 'QuranReciteToText';
 const GITHUB_RELEASES_API = `https://api.github.com/repos/${REPO_OWNER}/${REPO_NAME}/releases?per_page=20`;
 const GITHUB_RELEASES_PAGE = `https://github.com/${REPO_OWNER}/${REPO_NAME}/releases`;
-const APP_VERSION = typeof packageJson.version === 'string' ? packageJson.version : '1.0.0';
+const APP_VERSION = typeof packageJson.version === 'string' ? packageJson.version : '1.1.0';
 const BASE_APP_TITLE = 'Quran Recite2Text';
 const DEFER_STORAGE_KEY = 'quran_recite_deferred_update';
 const DEFER_COOLDOWN_MS = 24 * 60 * 60 * 1000;

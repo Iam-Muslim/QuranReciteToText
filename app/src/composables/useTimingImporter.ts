@@ -571,6 +571,11 @@ export function useTimingImporter(
       return;
     }
     if (imported > 0 && imported === pairs.length) {
+      await projectStore.splitSharedSurahAudio(msg => { statusMessage.value = msg; })
+        .then(count => {
+          if (count > 0) addLog(`Split shared audio into ${count} individual surah MP3 files.`, 'success');
+        })
+        .catch(error => addLog(`Audio split skipped: ${errorMessageOf(error)}`, 'warn'));
       currentStage.value = 'completed';
       progressPercent.value = 100;
       statusMessage.value = `Imported timings for ${imported} recitation(s).`;

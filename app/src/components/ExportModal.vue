@@ -23,7 +23,7 @@
         <button class="mode-tab" :class="{ active: tab === 'download' }" @click="tab = 'download'">
           <Download :size="13" /><span>Download JSON</span>
         </button>
-        <button class="mode-tab" :class="{ active: tab === 'upload' }" @click="tab = 'upload'; resetUpload()">
+        <button class="mode-tab" :class="{ active: tab === 'upload' }" @click="switchToUploadTab">
           <span class="hf-emoji">🤗</span><span>Upload to Hugging Face</span>
         </button>
       </div>
@@ -68,12 +68,34 @@
       <!-- Hugging Face -->
       <div v-else class="tab-body">
         <div class="hf-card">
-          <div>
+          <div class="hf-card-main">
             <span class="card-label">Target dataset</span>
             <a :href="`https://huggingface.co/datasets/${currentHfRepo}`" target="_blank" rel="noopener" class="hf-link">
               {{ currentHfRepo }} <ExternalLink :size="11" />
             </a>
-            <div class="hf-folder">Folder: <code>{{ proposedFolder }}</code></div>
+            <div v-if="isCloudOrigin" class="hf-folder">Folder: <code>{{ activeTargetFolder }}</code></div>
+            <div v-else class="hf-folder-edit">
+              <span class="hf-folder-label">Folder:</span>
+              <input
+                v-model="targetFolderInput"
+                type="text"
+                class="folder-input"
+                placeholder="reciters/Reciter_Name"
+                :disabled="isBusy"
+                spellcheck="false"
+                @input="onFolderInputChange"
+              />
+              <button
+                v-if="userEditedFolder"
+                type="button"
+                class="folder-reset-btn"
+                :disabled="isBusy"
+                title="Reset to default folder"
+                @click="resetFolderInput"
+              >
+                Reset
+              </button>
+            </div>
           </div>
           <div class="hf-card-actions">
             <button
@@ -100,6 +122,88 @@
           <div><p class="notice-inline">{{ connectionMessage }}</p></div>
         </div>
 
+        <!-- Pre-upload Git commit plan & MB size preview -->
+        <div class="commit-plan-card">
+          <div class="commit-plan-head">
+            <div class="commit-plan-title">
+              <GitCommitHorizontal :size="14" class="commit-icon" />
+              <span>Commit Preview</span>
+              <span v-if="isPlanning" class="plan-badge plan-badge-muted">
+                <Loader2 :size="11" class="spin" /> Checking…
+              </span>
+              <span v-else-if="planUpToDate" class="plan-badge plan-badge-ok">Up to date</span>
+              <span v-else-if="uploadPlan?.conflict" class="plan-badge plan-badge-warn">Remote ahead</span>
+              <span v-else-if="uploadPlan?.collision" class="plan-badge plan-badge-warn">Folder taken</span>
+              <span v-else-if="uploadPlan && !uploadPlan.remoteChecked" class="plan-badge plan-badge-muted">Local estimate</span>
+              <span v-else-if="uploadPlan && displayUploadFileCount > 0" class="plan-badge plan-badge-ready">
+                {{ isCloudOrigin ? 'Ready to sync' : 'Ready to publish' }}
+              </span>
+            </div>
+
+            <div class="commit-plan-right">
+              <span class="size-pill" :class="{ 'size-pill-zero': displayTotalUploadBytes === 0 && planUpToDate }" :title="`${displayTotalUploadBytes.toLocaleString()} bytes`">
+                {{ isPlanning && !uploadPlan ? 'Calculating…' : formatMegabytes(displayTotalUploadBytes) }}
+              </span>
+              <button
+                type="button"
+                class="plan-refresh-btn"
+                :disabled="isPlanning || isBusy"
+                title="Recalculate diff & upload size"
+                @click="refreshUploadPlan()"
+              >
+                <RefreshCw :size="12" :class="{ spin: isPlanning }" />
+              </button>
+            </div>
+          </div>
+
+          <div class="commit-plan-stats">
+            <span>{{ projectName }} · {{ surahCount }} {{ surahCount === 1 ? 'surah' : 'surahs' }} · {{ ayahCount }} ayahs</span>
+            <span v-if="uploadPlan" class="commit-diff-summary">
+              <template v-if="displayAddedCount > 0">+{{ displayAddedCount }} new</template>
+              <template v-if="displayModifiedCount > 0">{{ displayAddedCount > 0 ? ' · ' : '' }}~{{ displayModifiedCount }} updated</template>
+              <template v-if="uploadPlan.deleteFileCount > 0">{{ (displayAddedCount + displayModifiedCount) > 0 ? ' · ' : '' }}-{{ uploadPlan.deleteFileCount }} removed</template>
+              <template v-if="displaySkippedCount > 0">{{ (displayAddedCount + displayModifiedCount + uploadPlan.deleteFileCount) > 0 ? ' · ' : '' }}{{ displaySkippedCount }} unchanged</template>
+              <template v-if="displayAddedCount + displayModifiedCount + uploadPlan.deleteFileCount + displaySkippedCount === 0">No changes detected</template>
+            </span>
+          </div>
+
+          <div v-if="uploadPlan && (displayTimingsAndManifestBytes > 0 || (includeAudio && uploadPlan.audioBytes > 0))" class="commit-size-breakdown">
+            <span>Timings &amp; manifest: {{ formatMegabytes(displayTimingsAndManifestBytes) }}</span>
+            <span v-if="audioAvailable && includeAudio"> · Audio: {{ formatMegabytes(uploadPlan.audioBytes) }}</span>
+            <span v-else-if="audioAvailable && !includeAudio" class="muted-note"> · Audio excluded</span>
+          </div>
+
+          <div v-if="uploadPlan?.error && !uploadPlan?.collision && !uploadPlan?.conflict" class="plan-error-line">
+            <AlertTriangle :size="12" />
+            <span>{{ uploadPlan.error }}</span>
+          </div>
+
+          <div v-if="displayChangedItems.length > 0" class="plan-files-toggle-wrap">
+            <button type="button" class="plan-files-toggle" @click="showPlanFiles = !showPlanFiles">
+              <ChevronDown :size="12" :class="{ 'rotated-180': showPlanFiles }" />
+              <span>{{ showPlanFiles ? 'Hide' : 'Show' }} staged files ({{ displayChangedItems.length }})</span>
+            </button>
+            <div v-if="showPlanFiles" class="plan-files-list">
+              <div v-for="item in displayChangedItems" :key="`${item.action}:${item.path}`" class="plan-file-row">
+                <span class="plan-action-tag" :class="`tag-${item.action}`">
+                  {{ item.action === 'add' ? '+' : item.action === 'modify' ? '~' : '-' }}
+                </span>
+                <code class="plan-file-path">{{ item.path }}</code>
+                <span class="plan-file-size">{{ item.action === 'delete' ? 'delete' : formatBytes(item.bytes) }}</span>
+              </div>
+            </div>
+          </div>
+
+          <input
+            v-model="commitMessageInput"
+            type="text"
+            class="commit-msg-input"
+            :disabled="isBusy"
+            :placeholder="defaultCommitPlaceholder"
+            aria-label="Commit message (optional)"
+          />
+        </div>
+
         <!-- Live upload progress: percent is weighted by file size. -->
         <div v-if="isUploading" class="upload-progress">
           <div class="progress-head">
@@ -113,33 +217,25 @@
           </div>
         </div>
 
-        <div class="hf-card">
-          <div>
-            <span class="card-label">{{ surahCount }} {{ surahCount === 1 ? 'surah' : 'surahs' }} · {{ ayahCount }} ayahs</span>
-            <div class="hf-folder">{{ projectName }} → json/001.json … json/{{ String(surahCount).padStart(3, '0') }}.json</div>
-          </div>
-          <span v-if="isCloudOrigin" class="token-pill"><CloudCheck :size="12" /><span>Synced</span></span>
-        </div>
-
         <label v-if="audioAvailable" class="audio-row">
           <input type="checkbox" v-model="includeAudio" :disabled="isUploading" />
           <span>
-            Upload audio files too (audio/001.mp3 …)
-            <small v-if="isCloudOrigin">— already-hosted files are detected and skipped automatically.</small>
+            Upload audio
+            <small v-if="isCloudOrigin">— already-hosted files are skipped automatically.</small>
           </span>
         </label>
 
-        <div v-if="collision" class="notice notice-warn">
+        <div v-if="activeCollision" class="notice notice-warn">
           <AlertTriangle :size="15" />
           <div>
-            <strong>A project with this name already exists on Hugging Face.</strong>
+            <strong>A project with this name or folder already exists on Hugging Face.</strong>
             <p>
-              <code>{{ collisionFolder }}</code> is already taken. Upload to a new folder
-              <code>{{ collisionSuggested }}</code> so nothing is overwritten.
+              <code>{{ activeCollision.folder }}</code> is already taken. Upload to a new folder
+              <code>{{ activeCollision.suggestedFolder }}</code> so nothing is overwritten.
             </p>
             <div class="notice-actions">
-              <button class="btn btn-warning" :disabled="isBusy" @click="upload(false, collisionSuggested)">
-                Upload to {{ collisionSuggested }}
+              <button class="btn btn-warning" :disabled="isBusy" @click="useSuggestedFolder(activeCollision.suggestedFolder)">
+                Upload to {{ activeCollision.suggestedFolder }}
               </button>
               <button class="btn btn-secondary" :disabled="isBusy" @click="collision = false">
                 Cancel
@@ -148,11 +244,11 @@
           </div>
         </div>
 
-        <div v-if="conflict" class="notice notice-warn">
+        <div v-if="activeConflict" class="notice notice-warn">
           <AlertTriangle :size="15" />
           <div>
             <strong>Hugging Face has a newer version of this project.</strong>
-            <p>{{ error || 'Syncing or pushing your edits is blocked while the remote dataset is newer. Refetch the latest version from Hugging Face first.' }}</p>
+            <p>{{ activeConflictMessage }}</p>
             <div class="notice-actions">
               <button class="btn btn-warning" :disabled="isBusy" @click="startSync()">
                 Refetch latest from Hugging Face
@@ -220,7 +316,9 @@
               {{
                 isUploading
                   ? (uploadTotalBytes > 0 ? `Syncing ${uploadPercent}%` : 'Syncing…')
-                  : (isCloudOrigin ? 'Sync Changes to Hugging Face' : 'Publish to Hugging Face')
+                  : (displayTotalUploadBytes > 0
+                    ? `${isCloudOrigin ? 'Sync Changes' : 'Publish'} (${formatMegabytes(displayTotalUploadBytes)})`
+                    : (isCloudOrigin ? 'Sync Changes to Hugging Face' : 'Publish to Hugging Face'))
               }}
             </span>
           </button>
@@ -253,11 +351,14 @@ import {
   syncProjectFromHf,
   inspectProjectAudioReachability,
   verifyHfConnection,
+  previewHfUploadPlan,
+  resolveTargetFolder,
   type CloudSyncStrategy,
+  type HfUploadPlan,
 } from '../services/cloudDataset';
 import {
   Download, UploadCloud, X, Copy, Check, FileText, Layers, Loader2, Minimize2,
-  ExternalLink, ShieldCheck, ShieldAlert, AlertTriangle, CloudCheck, RefreshCw,
+  ExternalLink, ShieldCheck, ShieldAlert, AlertTriangle, RefreshCw, GitCommitHorizontal, ChevronDown,
 } from 'lucide-vue-next';
 
 const visible = ref(false);
@@ -301,6 +402,15 @@ let uploadAbort: AbortController | null = null;
 const includeAudio = ref(false);
 const audioAvailable = ref(false);
 
+const targetFolderInput = ref('');
+const userEditedFolder = ref(false);
+const commitMessageInput = ref('');
+const isPlanning = ref(false);
+const uploadPlan = ref<HfUploadPlan | null>(null);
+const showPlanFiles = ref(false);
+let planAbort: AbortController | null = null;
+let folderPlanTimer: ReturnType<typeof setTimeout> | null = null;
+
 const project = computed(() => projectStore.project);
 const projectName = computed(() => project.value.project_name);
 const activeSurah = computed(() => projectStore.activeSurah.value);
@@ -311,10 +421,75 @@ const isCloudOrigin = computed(() => Boolean(project.value.settings?.cloud_origi
 const isBusy = computed(() => isUploading.value || isSyncing.value);
 
 const proposedFolder = computed(() => {
-  if (project.value.settings?.cloud_folder) return project.value.settings.cloud_folder;
-  const raw = project.value.reciter || project.value.settings?.reciter_name || projectName.value;
-  const clean = raw.replace(/[^a-zA-Z0-9_\u0600-\u06FF\s-]/g, '').trim().replace(/\s+/g, '_');
-  return `reciters/${clean}`;
+  try {
+    return resolveTargetFolder(project.value);
+  } catch {
+    return '';
+  }
+});
+
+const activeTargetFolder = computed(() => {
+  if (isCloudOrigin.value) return proposedFolder.value;
+  return targetFolderInput.value.trim().replace(/^\/+|\/+$/g, '') || proposedFolder.value;
+});
+
+const displayItems = computed(() => {
+  const plan = uploadPlan.value;
+  if (!plan) return [];
+  return includeAudio.value
+    ? plan.items
+    : plan.items.filter(item => item.kind !== 'audio');
+});
+
+const displayChangedItems = computed(() =>
+  displayItems.value.filter(item => item.action === 'add' || item.action === 'modify' || item.action === 'delete'));
+
+const displayAddedCount = computed(() => displayItems.value.filter(item => item.action === 'add').length);
+const displayModifiedCount = computed(() => displayItems.value.filter(item => item.action === 'modify').length);
+const displaySkippedCount = computed(() => displayItems.value.filter(item => item.action === 'unchanged').length);
+const displayUploadFileCount = computed(() => displayAddedCount.value + displayModifiedCount.value);
+const displayTimingsAndManifestBytes = computed(() => {
+  const plan = uploadPlan.value;
+  if (!plan) return 0;
+  return plan.timingsBytes + plan.peaksBytes + plan.manifestBytes;
+});
+const displayTotalUploadBytes = computed(() => {
+  const plan = uploadPlan.value;
+  if (!plan) return 0;
+  return displayTimingsAndManifestBytes.value + (includeAudio.value ? plan.audioBytes : 0);
+});
+const planUpToDate = computed(() => {
+  const plan = uploadPlan.value;
+  if (!plan || !plan.remoteChecked || plan.collision || plan.conflict) return false;
+  return displayUploadFileCount.value === 0 && plan.deleteFileCount === 0;
+});
+
+const activeCollision = computed(() => {
+  if (collision.value) {
+    return { folder: collisionFolder.value, suggestedFolder: collisionSuggested.value };
+  }
+  if (uploadPlan.value?.collision) {
+    return {
+      folder: uploadPlan.value.collision.folder,
+      suggestedFolder: uploadPlan.value.collision.suggestedFolder,
+    };
+  }
+  return null;
+});
+
+const activeConflict = computed(() => conflict.value || Boolean(uploadPlan.value?.conflict));
+const activeConflictMessage = computed(() => {
+  if (conflict.value && error.value) return error.value;
+  return uploadPlan.value?.conflict?.message
+    || 'Syncing or pushing your edits is blocked while the remote dataset is newer. Refetch the latest version from Hugging Face first.';
+});
+
+const defaultCommitPlaceholder = computed(() => {
+  const count = displayUploadFileCount.value;
+  const del = uploadPlan.value?.deleteFileCount ?? 0;
+  const verb = isCloudOrigin.value ? 'Sync' : 'Publish';
+  const name = projectName.value || 'Recitation';
+  return `Commit message (optional): ${verb} ${name}: ${count} updated, ${del} removed`;
 });
 
 const fileName = computed(() => {
@@ -364,7 +539,13 @@ async function open() {
   scope.value = activeSurah.value && surahCount.value === 1 ? 'current' : surahCount.value > 1 ? 'all' : 'current';
   currentHfRepo.value = getHfRepo();
   currentHfToken.value = getHfToken();
+  targetFolderInput.value = proposedFolder.value;
+  userEditedFolder.value = false;
+  commitMessageInput.value = '';
+  uploadPlan.value = null;
+  showPlanFiles.value = false;
   resetUpload();
+  await projectStore.splitSharedSurahAudio().catch(() => 0);
   try {
     const status = await inspectProjectAudioReachability(project.value);
     audioAvailable.value = status.reachableCount > 0;
@@ -551,6 +732,82 @@ function formatBytes(bytes: number): string {
   return `${value >= 10 || unit === 0 ? Math.round(value) : value.toFixed(1)} ${units[unit]}`;
 }
 
+function formatMegabytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0.00 MB';
+  const mb = bytes / (1024 * 1024);
+  if (mb >= 100) return `${mb.toFixed(0)} MB`;
+  if (mb >= 10) return `${mb.toFixed(1)} MB`;
+  if (mb >= 0.01) return `${mb.toFixed(2)} MB`;
+  const kb = Math.max(1, Math.round(bytes / 1024));
+  return `< 0.01 MB (${kb} KB)`;
+}
+
+function switchToUploadTab() {
+  tab.value = 'upload';
+  currentHfRepo.value = getHfRepo();
+  currentHfToken.value = getHfToken();
+  if (!userEditedFolder.value) {
+    targetFolderInput.value = proposedFolder.value;
+  }
+  resetUpload();
+  void refreshUploadPlan();
+}
+
+function onFolderInputChange() {
+  userEditedFolder.value = true;
+  collision.value = false;
+  if (folderPlanTimer) clearTimeout(folderPlanTimer);
+  folderPlanTimer = setTimeout(() => {
+    void refreshUploadPlan();
+  }, 420);
+}
+
+function resetFolderInput() {
+  userEditedFolder.value = false;
+  targetFolderInput.value = proposedFolder.value;
+  collision.value = false;
+  void refreshUploadPlan();
+}
+
+function useSuggestedFolder(suggested: string) {
+  targetFolderInput.value = suggested;
+  userEditedFolder.value = true;
+  collision.value = false;
+  void upload(false, suggested);
+}
+
+async function refreshUploadPlan(explicitFolder?: string) {
+  if (surahCount.value === 0) {
+    uploadPlan.value = null;
+    return;
+  }
+  planAbort?.abort();
+  const controller = new AbortController();
+  planAbort = controller;
+  isPlanning.value = true;
+
+  try {
+    await projectStore.splitSharedSurahAudio().catch(() => 0);
+    const folderOverride = explicitFolder ?? ((isCloudOrigin.value || userEditedFolder.value) ? activeTargetFolder.value : '');
+    const plan = await previewHfUploadPlan(project.value, {
+      repo: currentHfRepo.value,
+      token: currentHfToken.value,
+      ...(folderOverride ? { targetFolder: folderOverride } : {}),
+      projectId: projectIdentity(),
+      uploadAudio: audioAvailable.value,
+      abortSignal: controller.signal,
+    });
+    if (!controller.signal.aborted && planAbort === controller) {
+      uploadPlan.value = plan;
+    }
+  } finally {
+    if (planAbort === controller) {
+      isPlanning.value = false;
+      planAbort = null;
+    }
+  }
+}
+
 async function testConnection() {
   if (isTesting.value) return;
   isTesting.value = true;
@@ -589,13 +846,16 @@ async function startUpload() {
     error.value = 'Set a Hugging Face write token first.';
     return;
   }
-  // The upload service reads the manifest and returns a collision itself, so
-  // there is no separate round-trip just to check the folder. Only pass an
-  // explicit folder for already-linked projects or collision-suggested folders.
-  await upload(false, isCloudOrigin.value ? proposedFolder.value : '');
+  if (surahCount.value === 0) {
+    error.value = 'This project has no surahs to upload yet.';
+    return;
+  }
+  const explicitFolder = (isCloudOrigin.value || userEditedFolder.value) ? activeTargetFolder.value : '';
+  await upload(false, explicitFolder);
 }
 
 async function upload(overwrite: boolean, folder: string, force = false) {
+  planAbort?.abort();
   collision.value = false;
   conflict.value = false;
   error.value = '';
@@ -607,9 +867,11 @@ async function upload(overwrite: boolean, folder: string, force = false) {
   uploadAbort = new AbortController();
 
   try {
+    await projectStore.splitSharedSurahAudio(msg => { progress.value = msg; }).catch(() => 0);
     const result = await uploadProjectToHfDataset(project.value, {
       overwrite,
       ...(folder ? { targetFolder: folder } : {}),
+      ...(commitMessageInput.value.trim() ? { commitMessage: commitMessageInput.value.trim() } : {}),
       repo: currentHfRepo.value,
       token: currentHfToken.value,
       uploadAudio: includeAudio.value,
@@ -629,6 +891,9 @@ async function upload(overwrite: boolean, folder: string, force = false) {
       success.value = true;
       uploadedFiles.value = result.uploadedFiles ?? [];
       uploadedFolder.value = result.folder;
+      targetFolderInput.value = result.folder || targetFolderInput.value;
+      userEditedFolder.value = false;
+      commitMessageInput.value = '';
       syncSummary.value = result.upToDate
         ? null
         : {
@@ -640,6 +905,7 @@ async function upload(overwrite: boolean, folder: string, force = false) {
         syncOk.value = true;
         syncMessage.value = 'Already up to date — nothing to upload.';
       }
+      void refreshUploadPlan(result.folder);
     } else if (result.collision) {
       collision.value = true;
       collisionFolder.value = result.folder;
@@ -729,6 +995,7 @@ async function startSync(strategy?: CloudSyncStrategy) {
     } catch (err) {
       console.warn('Audio reachability check failed:', err);
     }
+    void refreshUploadPlan();
   } catch (err) {
     error.value = err instanceof Error ? err.message : String(err);
   } finally {
@@ -750,6 +1017,8 @@ function handleKeydown(event: KeyboardEvent) {
 }
 onMounted(() => window.addEventListener('keydown', handleKeydown));
 onUnmounted(() => {
+  planAbort?.abort();
+  if (folderPlanTimer) clearTimeout(folderPlanTimer);
   window.removeEventListener('keydown', handleKeydown);
   removeBackgroundDialog('export');
 });
@@ -913,11 +1182,203 @@ onUnmounted(() => {
   background: var(--bg-input);
 }
 
+.hf-card-main { min-width: 0; flex: 1; }
 .card-label { font-size: 11px; color: var(--text-muted); display: block; }
 .hf-link { display: inline-flex; align-items: center; gap: 4px; font-size: 13px; font-weight: 600; color: var(--accent-primary); text-decoration: none; }
 .hf-link:hover { text-decoration: underline; }
 .hf-folder { font-size: 11px; color: var(--text-muted); margin-top: 3px; }
 .hf-folder code { color: var(--accent-primary); }
+
+.hf-folder-edit {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 5px;
+}
+.hf-folder-label { font-size: 11px; color: var(--text-muted); white-space: nowrap; }
+.folder-input {
+  flex: 1;
+  min-width: 0;
+  padding: 4px 8px;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 11px;
+  color: var(--text-main);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+}
+.folder-input:focus { outline: none; border-color: var(--accent-primary); }
+.folder-reset-btn {
+  padding: 3px 7px;
+  font-size: 10.5px;
+  color: var(--text-muted);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+.folder-reset-btn:hover { color: var(--text-main); }
+
+.commit-plan-card {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-input);
+}
+.commit-plan-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.commit-plan-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-main);
+  flex-wrap: wrap;
+}
+.commit-icon { color: var(--accent-primary); }
+.commit-plan-right { display: flex; align-items: center; gap: 6px; }
+.plan-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  font-size: 10.5px;
+  font-weight: 600;
+  border-radius: var(--radius-pill);
+}
+.plan-badge-ready { background: rgba(56, 189, 248, 0.14); color: #38bdf8; }
+.plan-badge-ok { background: rgba(16, 185, 129, 0.14); color: #10b981; }
+.plan-badge-warn { background: rgba(245, 158, 11, 0.14); color: #f59e0b; }
+.plan-badge-muted { background: var(--bg-surface); color: var(--text-muted); border: 1px solid var(--border-subtle); }
+
+.size-pill {
+  padding: 3px 9px;
+  font-size: 11.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  border-radius: var(--radius-pill);
+  background: var(--accent-subtle);
+  border: 1px solid var(--accent-border);
+  color: var(--accent-primary);
+  white-space: nowrap;
+}
+.size-pill-zero {
+  background: rgba(16, 185, 129, 0.12);
+  border-color: rgba(16, 185, 129, 0.3);
+  color: #10b981;
+}
+.plan-refresh-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-muted);
+  cursor: pointer;
+}
+.plan-refresh-btn:hover:not(:disabled) { color: var(--text-main); border-color: var(--accent-border); }
+.plan-refresh-btn:disabled { opacity: 0.5; cursor: wait; }
+
+.commit-plan-stats {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.commit-diff-summary { font-weight: 600; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+.commit-size-breakdown { font-size: 11px; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+.muted-note { color: var(--text-muted); }
+
+.plan-error-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: #f59e0b;
+}
+
+.plan-files-toggle-wrap { display: flex; flex-direction: column; gap: 6px; }
+.plan-files-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  align-self: flex-start;
+  padding: 2px 0;
+  background: transparent;
+  border: none;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent-primary);
+  cursor: pointer;
+}
+.rotated-180 { transform: rotate(180deg); transition: transform 120ms ease; }
+.plan-files-list {
+  max-height: 120px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 6px 8px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+}
+.plan-file-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 10.5px;
+  line-height: 1.4;
+}
+.plan-action-tag {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
+  border-radius: 4px;
+  font-weight: 700;
+  font-family: 'JetBrains Mono', monospace;
+  flex-shrink: 0;
+}
+.tag-add { background: rgba(16, 185, 129, 0.16); color: #10b981; }
+.tag-modify { background: rgba(56, 189, 248, 0.16); color: #38bdf8; }
+.tag-delete { background: rgba(239, 68, 68, 0.16); color: #ef4444; }
+.plan-file-path {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-main);
+}
+.plan-file-size { color: var(--text-muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+.commit-msg-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 6px 9px;
+  font-size: 11.5px;
+  color: var(--text-main);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+}
+.commit-msg-input:focus { outline: none; border-color: var(--accent-primary); }
 
 .token-pill, .token-btn {
   display: inline-flex;

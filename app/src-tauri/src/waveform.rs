@@ -697,6 +697,207 @@ pub fn get_duration(app_handle: AppHandle, file_path: &str) -> Result<i64, Strin
     }
 }
 
+#[derive(serde::Deserialize)]
+pub struct AudioSplitSegment {
+    pub surah_number: u32,
+    pub start: f64,
+    pub end: f64,
+}
+
+#[derive(serde::Serialize)]
+pub struct AudioSplitResult {
+    pub surah_number: u32,
+    pub path: String,
+    pub duration_seconds: f64,
+    pub size_bytes: u64,
+}
+
+/// Splits one shared audio recording into sample-accurate per-surah MP3 files
+/// inside the app data cache (`audio_splits/<fingerprint>/NNN.mp3`).
+#[tauri::command]
+pub async fn split_audio_segments(
+    app_handle: AppHandle,
+    file_path: String,
+    segments: Vec<AudioSplitSegment>,
+) -> Result<Vec<AudioSplitResult>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        split_audio_segments_impl(&app_handle, file_path, segments)
+    })
+    .await
+    .map_err(|e| format!("Audio split task failed: {}", e))?
+}
+
+fn split_audio_segments_impl(
+    app_handle: &AppHandle,
+    file_path: String,
+    segments: Vec<AudioSplitSegment>,
+) -> Result<Vec<AudioSplitResult>, String> {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    let source = Path::new(&file_path);
+    if !source.is_file() {
+        return Err(format!("Audio file not found: {}", file_path));
+    }
+    if segments.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let ffmpeg_path = resolve_ffmpeg(Some(app_handle))
+        .ok_or_else(|| "ffmpeg binary not found".to_string())?;
+    let meta = std::fs::metadata(source)
+        .map_err(|e| format!("Failed to read audio metadata: {}", e))?;
+    let modified_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+
+    let mut hasher = DefaultHasher::new();
+    file_path.hash(&mut hasher);
+    meta.len().hash(&mut hasher);
+    modified_nanos.hash(&mut hasher);
+    for seg in &segments {
+        if !seg.start.is_finite() || !seg.end.is_finite() || seg.start < 0.0 || seg.end <= seg.start + 0.01 {
+            return Err(format!(
+                "Invalid split bounds for Surah {}: [{}, {}]",
+                seg.surah_number, seg.start, seg.end
+            ));
+        }
+        seg.surah_number.hash(&mut hasher);
+        ((seg.start * 1000.0).round() as i64).hash(&mut hasher);
+        ((seg.end * 1000.0).round() as i64).hash(&mut hasher);
+    }
+
+    let cache_dir = app_handle
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("Unable to resolve app data directory: {}", e))?
+        .join("audio_splits")
+        .join(format!("{:016x}", hasher.finish()));
+    std::fs::create_dir_all(&cache_dir)
+        .map_err(|e| format!("Failed to create audio split cache dir: {}", e))?;
+
+    let (codec, _, _, _, _, bit_rate) = probe_audio_for_retime(app_handle, &file_path);
+    let quality_args: [String; 2] = if codec == "mp3" && bit_rate > 0 {
+        ["-b:a".into(), bit_rate.clamp(64_000, 192_000).to_string()]
+    } else {
+        ["-q:a".into(), "3".into()]
+    };
+
+    let targets: Vec<(usize, &AudioSplitSegment, PathBuf, PathBuf)> = segments
+        .iter()
+        .enumerate()
+        .map(|(idx, seg)| {
+            let out = cache_dir.join(format!("{:03}.mp3", seg.surah_number));
+            let part = cache_dir.join(format!("{:03}.part.mp3", seg.surah_number));
+            (idx, seg, out, part)
+        })
+        .collect();
+
+    let mut missing: Vec<_> = targets
+        .iter()
+        .filter(|(_, _, out, _)| !out.is_file() || std::fs::metadata(out).map(|m| m.len() == 0).unwrap_or(true))
+        .collect();
+    missing.sort_by(|a, b| a.1.end.total_cmp(&b.1.end));
+
+    for chunk in missing.chunks(12) {
+        let batch_max_end = chunk.iter().map(|t| t.1.end).fold(0.0_f64, f64::max) + 0.5;
+        let mut filter = String::new();
+        if chunk.len() == 1 {
+            let seg = chunk[0].1;
+            filter.push_str(&format!(
+                "[0:a:0]atrim=start={:.3}:end={:.3},asetpts=PTS-STARTPTS[o0]",
+                seg.start, seg.end
+            ));
+        } else {
+            filter.push_str(&format!("[0:a:0]asplit={}", chunk.len()));
+            for i in 0..chunk.len() {
+                filter.push_str(&format!("[s{}]", i));
+            }
+            for (i, entry) in chunk.iter().enumerate() {
+                let seg = entry.1;
+                filter.push_str(&format!(
+                    ";[s{}]atrim=start={:.3}:end={:.3},asetpts=PTS-STARTPTS[o{}]",
+                    i, seg.start, seg.end, i
+                ));
+            }
+        }
+
+        let mut args: Vec<String> = vec![
+            "-hide_banner".into(),
+            "-loglevel".into(),
+            "error".into(),
+            "-nostats".into(),
+            "-t".into(),
+            format!("{:.3}", batch_max_end),
+            "-i".into(),
+            file_path.clone(),
+            "-filter_complex".into(),
+            filter,
+        ];
+
+        for (i, entry) in chunk.iter().enumerate() {
+            args.extend([
+                "-map".into(),
+                format!("[o{}]", i),
+                "-vn".into(),
+                "-c:a".into(),
+                "libmp3lame".into(),
+                quality_args[0].clone(),
+                quality_args[1].clone(),
+                "-write_xing".into(),
+                "1".into(),
+                "-f".into(),
+                "mp3".into(),
+                "-y".into(),
+                entry.3.to_string_lossy().to_string(),
+            ]);
+        }
+
+        let mut cmd = Command::new(&ffmpeg_path);
+        cmd.args(&args);
+        configure_command_no_window(&mut cmd);
+        let output = match cmd.output() {
+            Ok(out) => out,
+            Err(e) => {
+                for entry in chunk {
+                    let _ = std::fs::remove_file(&entry.3);
+                }
+                return Err(format!("Failed to execute FFmpeg: {}", e));
+            }
+        };
+        if !output.status.success() {
+            for entry in chunk {
+                let _ = std::fs::remove_file(&entry.3);
+            }
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!("FFmpeg split failed: {}", stderr.trim()));
+        }
+        for entry in chunk {
+            if let Err(e) = std::fs::rename(&entry.3, &entry.2) {
+                let _ = std::fs::remove_file(&entry.3);
+                return Err(format!("Failed to finalize split MP3 for Surah {}: {}", entry.1.surah_number, e));
+            }
+        }
+    }
+
+    let mut results = Vec::with_capacity(targets.len());
+    for (_, seg, out, _) in targets {
+        let size_bytes = std::fs::metadata(&out)
+            .map(|m| m.len())
+            .map_err(|e| format!("Missing split MP3 for Surah {}: {}", seg.surah_number, e))?;
+        results.push(AudioSplitResult {
+            surah_number: seg.surah_number,
+            path: out.to_string_lossy().to_string(),
+            duration_seconds: ((seg.end - seg.start) * 1000.0).round() / 1000.0,
+            size_bytes,
+        });
+    }
+    Ok(results)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{collect_media_tool_candidates, extract_peaks_from_pcm_s16le};

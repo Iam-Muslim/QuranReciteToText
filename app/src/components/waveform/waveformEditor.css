@@ -291,6 +291,11 @@
   flex-direction: column;
 }
 
+.waveform-slot {
+  position: relative;
+  height: 90px;
+}
+
 #waveform-mount {
   height: 90px;
   position: relative;
@@ -299,6 +304,37 @@
   /* Immediate 0ms touch scrubbing on Android Web and tablets without pan delay. */
   touch-action: none;
   cursor: crosshair;
+}
+
+#waveform-mount.is-hidden {
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.waveform-slot-center {
+  position: absolute;
+  inset: 0;
+  z-index: 45;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 8px 16px;
+  pointer-events: none;
+}
+
+.waveform-slot-center .empty-audio-dropzone {
+  pointer-events: auto;
+  margin: 0;
+  max-width: 100%;
+}
+
+.waveform-slot-loading {
+  cursor: default;
+}
+
+.waveform-slot-loading:hover {
+  border-color: var(--border-medium);
+  background: var(--hover-overlay);
 }
 
 /* One continuous playhead line across waveform, ayah segments, and word boxes in viewport space. */

@@ -63,12 +63,13 @@ export function normalizeProjectSummary(p: any): ProjectSummary {
   const chosenName = rawProjectName && rawProjectName !== '.' ? rawProjectName : cleanBase;
   const projectName = cleanProjectDisplayName(chosenName);
 
+  const settings = p.settings && typeof p.settings === 'object' ? p.settings : undefined;
+
   return {
-    ...p,
     file_name: fileName,
     project_name: projectName,
-    reciter: readOptionalString(p.reciter) ?? readOptionalString(p.settings?.reciter_name) ?? '',
-    riwayah: readOptionalString(p.riwayah) ?? readOptionalString(p.settings?.riwayah) ?? '',
+    reciter: readOptionalString(p.reciter) ?? readOptionalString(settings?.reciter_name) ?? '',
+    riwayah: readOptionalString(p.riwayah) ?? readOptionalString(settings?.riwayah) ?? '',
     status,
     surahs_count: surahsCount,
     surah_numbers: Array.isArray(p.surah_numbers)
@@ -80,7 +81,10 @@ export function normalizeProjectSummary(p: any): ProjectSummary {
     created_at: readOptionalString(p.created_at),
     updated_at: readOptionalString(p.updated_at) ?? readOptionalString(p.created_at) ?? '',
     size_bytes: typeof p.size_bytes === 'number' ? p.size_bytes : 0,
-    cloud_origin: Boolean(p.settings?.cloud_origin || p.cloud_origin),
-    cloud_repo: readOptionalString(p.settings?.cloud_repo) ?? readOptionalString(p.cloud_repo) ?? '',
+    cloud_origin: Boolean(settings?.cloud_origin || p.cloud_origin),
+    cloud_repo: readOptionalString(settings?.cloud_repo) ?? readOptionalString(p.cloud_repo) ?? '',
+    cloud_folder: readOptionalString(settings?.cloud_folder) ?? readOptionalString(p.cloud_folder),
+    cloud_id: readOptionalString(settings?.cloud_id) ?? readOptionalString(p.cloud_id),
+    cloud_project_id: readOptionalString(settings?.cloud_project_id) ?? readOptionalString(p.cloud_project_id),
   };
 }

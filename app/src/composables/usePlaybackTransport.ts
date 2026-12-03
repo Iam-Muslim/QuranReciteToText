@@ -143,7 +143,12 @@ export function usePlaybackTransport(
   ayahTrackViewport: Ref<HTMLElement | null>,
   wordTrackViewport: Ref<HTMLElement | null>,
   onLoopCheck?: (t: number) => void,
-  onScrollSync?: (scrollLeft: number) => void
+  onScrollSync?: (scrollLeft: number) => void,
+  callbacks?: {
+    onPlayStart?: (t: number) => void;
+    onSeeked?: (t: number) => void;
+    onMediaEnded?: () => void;
+  },
 ) {
   let wavesurfer: WaveSurfer | null = null;
   let minimapPlugin: any = null;
@@ -157,6 +162,7 @@ export function usePlaybackTransport(
   const zoomLevel = ref(120);
   const playbackRate = ref(1.0);
   const hasAudioLoaded = ref(false);
+  const isAudioLoading = ref(false);
   const viewportClientWidth = ref(800);
 
   let lastDisplayTime = 0;
@@ -270,6 +276,7 @@ export function usePlaybackTransport(
     updatePlayheadDirect(target);
     syncProgressOverlay(target);
     lastProgressRenderAt = performance.now();
+    callbacks?.onSeeked?.(target);
   }
 
   function startPlaybackClock() {
@@ -710,6 +717,12 @@ export function usePlaybackTransport(
       // immediately instead of suspending at HAVE_METADATA and stalling on first Play.
       mediaElement.preload = 'auto';
       mediaElement.setAttribute('playsinline', '');
+      mediaElement.addEventListener('error', () => {
+        if (!mediaElement.getAttribute('src')) return;
+        failedLoadGen = activeLoadGeneration;
+        currentlyLoadedAudioUrl = null;
+        hasAudioLoaded.value = false;
+      });
       mediaElement.addEventListener('loadedmetadata', () => {
         if (Number.isFinite(mediaElement.duration) && mediaElement.duration > 0) {
           duration.value = mediaElement.duration;
@@ -751,10 +764,13 @@ export function usePlaybackTransport(
 
     if (import.meta.env.DEV) (window as unknown as { __ws?: WaveSurfer }).__ws = wavesurfer;
 
+    let suppressFinishAdvance = false;
+
     // UI selections (Mushaf, phoneme inspector, ayah list) seek through here.
     projectStore.setPlaybackSeekHandler(seekToTime);
 
     wavesurfer.on('play', () => {
+      suppressFinishAdvance = false;
       if (mediaElement && mediaElement.preload !== 'auto') {
         mediaElement.preload = 'auto';
       }
@@ -771,6 +787,7 @@ export function usePlaybackTransport(
       hasAudioLoaded.value = true;
       isPlaying.value = true;
       projectStore.isPlaying.value = true;
+      callbacks?.onPlayStart?.(wavesurfer!.getCurrentTime());
       startPlaybackClock();
       updateMediaSession();
       if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
@@ -785,6 +802,10 @@ export function usePlaybackTransport(
     });
 
     wavesurfer.on('pause', () => {
+      const wasRange = activePlaybackRange !== null;
+      if (wasRange && mediaElement?.ended) {
+        suppressFinishAdvance = true;
+      }
       stopTimeRange();
       isPlaying.value = false;
       projectStore.isPlaying.value = false;
@@ -800,6 +821,14 @@ export function usePlaybackTransport(
       syncMediaSessionPosition();
     });
 
+    wavesurfer.on('finish', () => {
+      if (suppressFinishAdvance) {
+        suppressFinishAdvance = false;
+        return;
+      }
+      callbacks?.onMediaEnded?.();
+    });
+
     wavesurfer.on('timeupdate', (t: number) => {
       // While playing, the animation clock owns the cursor and the loop check.
       if (isPlaying.value) return;
@@ -813,6 +842,7 @@ export function usePlaybackTransport(
       currentTime.value = t;
       projectStore.updateCurrentTime(t, true);
       updatePlayheadDirect(t);
+      callbacks?.onSeeked?.(t);
     });
 
     // A click or a drag maps the pointer to a time. Show that time at once:
@@ -865,6 +895,9 @@ export function usePlaybackTransport(
 
     wavesurfer.on('error', (err) => {
       console.error('WaveSurfer audio load error:', err, 'for streamUrl:', currentlyLoadedAudioUrl);
+      failedLoadGen = activeLoadGeneration;
+      currentlyLoadedAudioUrl = null;
+      hasAudioLoaded.value = false;
     });
 
     wavesurfer.on('scroll', () => {
@@ -875,6 +908,7 @@ export function usePlaybackTransport(
   let inFlightLoadUrl: string | null = null;
   let inFlightLoadPromise: Promise<void> | null = null;
   let activeLoadGeneration = 0;
+  let failedLoadGen = -1;
   let pendingPlayAfterLoad = false;
 
   function validatePeaks(value: unknown): number[] {
@@ -1079,12 +1113,50 @@ export function usePlaybackTransport(
     await wavesurfer?.load(streamUrl);
   }
 
+  function resolveAudioStreamUrl(url: string, filePath?: string | null): string | null {
+    try {
+      return resolveStreamUrl(url, filePath);
+    } catch {
+      return null;
+    }
+  }
+
+  function isStreamUrlLoaded(streamUrl: string): boolean {
+    return currentlyLoadedAudioUrl === streamUrl && hasAudioLoaded.value;
+  }
+
+  function isLoadingAudio(): boolean {
+    return inFlightLoadPromise !== null;
+  }
+
+  function setPendingPlayAfterLoad(play: boolean) {
+    pendingPlayAfterLoad = play;
+  }
+
+  function clearLoadedAudio() {
+    activeLoadGeneration++;
+    inFlightLoadUrl = null;
+    inFlightLoadPromise = null;
+    pendingPlayAfterLoad = false;
+    currentlyLoadedAudioUrl = null;
+    hasAudioLoaded.value = false;
+    isAudioLoading.value = false;
+    stopTimeRange();
+    if (wavesurfer && (isPlaying.value || projectStore.isPlaying.value)) {
+      try { wavesurfer.pause(); } catch { /* ignore */ }
+    }
+    isPlaying.value = false;
+    projectStore.isPlaying.value = false;
+    stopPlaybackClock();
+  }
+
   async function loadAudioUrl(
     url: string,
     filePath?: string | null,
     waveformUrl?: string | null,
     knownDuration?: number | null,
     precomputedPeaks?: number[] | null,
+    initialSeekTime?: number,
   ) {
     if (!wavesurfer) return;
 
@@ -1097,7 +1169,10 @@ export function usePlaybackTransport(
 
     inFlightLoadUrl = streamUrl;
     const loadGen = ++activeLoadGeneration;
-    const requestedSeek = projectStore.currentTime.value > 0 ? projectStore.currentTime.value : 0;
+    isAudioLoading.value = true;
+    const requestedSeek = initialSeekTime !== undefined && Number.isFinite(initialSeekTime)
+      ? Math.max(0, initialSeekTime)
+      : (projectStore.currentTime.value > 0 ? projectStore.currentTime.value : 0);
 
     const loadTask = (async () => {
       // A real audio load must normalise against its own decoded buffer.
@@ -1159,31 +1234,42 @@ export function usePlaybackTransport(
         } else {
           await loadRemoteFromPeaks(playbackUrl, waveformUrl, seconds);
         }
-        if (loadGen !== activeLoadGeneration) return;
+        if (loadGen !== activeLoadGeneration || failedLoadGen === loadGen || media?.error) {
+          currentlyLoadedAudioUrl = null;
+          hasAudioLoaded.value = false;
+          return;
+        }
         currentlyLoadedAudioUrl = streamUrl;
         hasAudioLoaded.value = true;
 
         // Re-apply any cursor position set before WaveSurfer's player.setSrc() cleared pendingTime.
-        const preserveTime = projectStore.currentTime.value > 0
-          ? projectStore.currentTime.value
-          : requestedSeek;
+        const preserveTime = initialSeekTime !== undefined && Number.isFinite(initialSeekTime)
+          ? Math.max(0, initialSeekTime)
+          : (projectStore.currentTime.value > 0 ? projectStore.currentTime.value : requestedSeek);
         if (preserveTime > 0) {
-          wavesurfer!.setTime(preserveTime);
-          updatePlayheadDirect(preserveTime);
+          seekToTime(preserveTime);
         }
 
         if (pendingPlayAfterLoad) {
           pendingPlayAfterLoad = false;
-          void wavesurfer!.play();
+          void wavesurfer!.play().catch(() => {
+            isPlaying.value = false;
+            projectStore.isPlaying.value = false;
+          });
         }
       } catch (loadError) {
         if (!(loadError instanceof Error && loadError.name === 'AbortError')) {
           console.error('Failed to load audio:', loadError);
+          currentlyLoadedAudioUrl = null;
+          hasAudioLoaded.value = false;
         }
       } finally {
         if (inFlightLoadUrl === streamUrl) {
           inFlightLoadUrl = null;
           inFlightLoadPromise = null;
+        }
+        if (loadGen === activeLoadGeneration) {
+          isAudioLoading.value = false;
         }
       }
     })();
@@ -1357,9 +1443,15 @@ export function usePlaybackTransport(
     zoomLevel,
     playbackRate,
     hasAudioLoaded,
+    isAudioLoading,
     viewportClientWidth,
     initWaveSurfer,
     loadAudioUrl,
+    resolveAudioStreamUrl,
+    isStreamUrlLoaded,
+    isLoadingAudio,
+    setPendingPlayAfterLoad,
+    clearLoadedAudio,
     togglePlay,
     skipBackward,
     skipForward,
