@@ -137,6 +137,18 @@ jobs:
             echo "::error::Missing repository secret TAURI_SIGNING_PRIVATE_KEY. Add it in GitHub Settings -> Secrets and variables -> Actions so signed updater artifacts and latest.json can be generated."
             exit 1
           fi
+          node -e '
+            const raw = (process.env.SIGNING_KEY || "").trim();
+            const decoded = Buffer.from(raw, "base64").toString("utf8");
+            if (decoded.includes("minisign public key")) {
+              console.error("::error::TAURI_SIGNING_PRIVATE_KEY contains the PUBLIC key (.key.pub), not the PRIVATE key (.key). Replace it with the contents of quran-recite2text.key.");
+              process.exit(1);
+            }
+            if (!decoded.startsWith("untrusted comment: rsign encrypted secret key") && !raw.startsWith("untrusted comment: rsign encrypted secret key")) {
+              console.error("::error::TAURI_SIGNING_PRIVATE_KEY is not a valid Tauri/rsign encrypted secret key.");
+              process.exit(1);
+            }
+          '
 
       - name: Sync release version from tag
         shell: bash
@@ -182,16 +194,23 @@ jobs:
         env:
           CI: 'true'
         run: npm test
-      - name: Build Frontend Assets
+      - name: Verify Tauri updater signing works
         working-directory: app
-        run: npm run build
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
+        run: |
+          trap 'rm -f .signing-check .signing-check.sig' EXIT
+          printf 'signing-check' > .signing-check
+          npx tauri signer sign .signing-check
 
       - name: Build & Publish Tauri Release
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
         with:
           projectPath: './app'
           tagName: ${{ inputs.tag || github.ref_name }}
