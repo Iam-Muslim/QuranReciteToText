@@ -42,7 +42,7 @@
 <br />
 
 <p>
-  <img src=".github/assets/showcase-cover.png" alt="QuranRecite2Text Studio — Desktop & Android Showcase: Align Audio, Revise & Edit Timings, and Sync to Hugging Face" width="900" />
+  <img src=".github/assets/showcase-cover.png" alt="Quran Recite2Text — Desktop & Android Showcase: Align Audio, Revise & Edit Timings, and Sync to Hugging Face" width="900" />
 </p>
 
 </div>
