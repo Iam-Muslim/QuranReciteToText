@@ -75,18 +75,18 @@ export function deriveTimingEnvelopePeaks(
   }
   if (intervals.length === 0) return null;
 
-  const buckets = Math.max(240, Math.min(maxBuckets, Math.round(durationSeconds * 24)));
+  const buckets = Math.max(480, Math.min(maxBuckets, Math.round(durationSeconds * 60)));
   const peaks = new Array<number>(buckets).fill(0);
   for (const { start, end } of intervals) {
     const from = Math.max(0, Math.floor((start / durationSeconds) * buckets));
     const to = Math.min(buckets - 1, Math.floor((end / durationSeconds) * buckets));
     const span = Math.max(1, to - from);
     for (let i = from; i <= to; i++) {
-      // Syllabic articulation modulation inside active speech only; silence stays 0.
+      // Smooth speech-activity contour inside active words only; silence stays 0.
       const progress = to > from ? (i - from) / span : 0.5;
-      const edgeTaper = Math.sin(Math.PI * progress);
-      const syllablePulse = 0.65 + 0.35 * Math.abs(Math.sin(Math.PI * progress * 3));
-      const shape = Math.min(0.88, (0.22 + 0.58 * edgeTaper) * syllablePulse);
+      const edgeTaper = Math.pow(Math.sin(Math.PI * progress), 0.75);
+      const syllablePulse = 0.72 + 0.28 * Math.abs(Math.sin(Math.PI * progress * 3));
+      const shape = Math.min(0.85, 0.78 * edgeTaper * syllablePulse);
       if (shape > peaks[i]) peaks[i] = Number(shape.toFixed(3));
     }
   }

@@ -41,12 +41,13 @@
           </button>
           <button 
             class="workspace-tab" 
-            :class="{ 'active': activeViewMode === 'cloud' }"
+            :class="{ 'active': activeViewMode === 'cloud', 'has-discovery-pill': showHfDiscoveryBadge }"
             @click="switchViewMode('cloud')"
           >
             <span style="font-size: 13px;">🤗</span>
             <span>Hugging Face</span>
-            <span v-if="cloudProjectsLoaded" class="tab-badge tab-badge-cloud">{{ cloudProjects.length }}</span>
+            <span v-if="showHfDiscoveryBadge" class="tab-discovery-pill">New</span>
+            <span v-else-if="cloudProjectsLoaded" class="tab-badge tab-badge-cloud">{{ cloudProjects.length }}</span>
           </button>
         </div>
 
@@ -833,6 +834,18 @@ import { getProjectFileName, normalizeProjectSummary } from '../services/project
 const CACHE_KEY = 'quran_studio_projects_cache';
 const CLOUD_CACHE_KEY_PREFIX = 'quran_studio_cloud_projects_cache::';
 const CLONED_HF_KEY = 'quran_cloned_hf_projects';
+const HF_TAB_SEEN_KEY = 'quran_studio_hf_tab_seen';
+
+function hasSeenHfTab(): boolean {
+  if (typeof localStorage === 'undefined') return true;
+  try {
+    return localStorage.getItem(HF_TAB_SEEN_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+const showHfDiscoveryBadge = ref(!hasSeenHfTab());
 
 function readCloudCache(repo: string): CloudReciterProject[] | null {
   if (!repo) return null;
@@ -982,6 +995,16 @@ function switchViewMode(mode: 'local' | 'cloud') {
     searchQuery.value = '';
   }
   if (mode === 'cloud') {
+    if (showHfDiscoveryBadge.value) {
+      showHfDiscoveryBadge.value = false;
+      if (typeof localStorage !== 'undefined') {
+        try {
+          localStorage.setItem(HF_TAB_SEEN_KEY, '1');
+        } catch {
+          // ignore storage quota errors
+        }
+      }
+    }
     const repo = getHfRepo();
     currentHfRepo.value = repo;
     if (cloudProjects.value.length === 0 && repo) {

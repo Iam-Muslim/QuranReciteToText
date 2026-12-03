@@ -23,6 +23,10 @@ const NATIVE_PEAKS_PER_SECOND = 200;
 const waveformJsonCache = new Map<string, { peaks: number[]; duration: number }>();
 /** Session cache of FFmpeg-extracted native waveform peaks so switching surahs is instant. */
 const nativeWaveformCache = new Map<string, { peaks: number[]; duration: number }>();
+/** Session cache of background-decoded remote waveforms so revisiting a surah is instant. */
+const remoteDecodedWaveformCache = new Map<string, { peaks: number[]; duration: number }>();
+/** Cap background remote waveform decoding at 25 MB to protect bandwidth/RAM on huge recitations. */
+const MAX_REMOTE_DECODE_BYTES = 25 * 1024 * 1024;
 
 function peakCountFor(duration: number, scale = 1): number {
   if (!(duration > 0)) return MAX_STORED_PEAKS;
@@ -910,6 +914,14 @@ export function usePlaybackTransport(
   let activeLoadGeneration = 0;
   let failedLoadGen = -1;
   let pendingPlayAfterLoad = false;
+  let remoteDecodeController: AbortController | null = null;
+
+  function cancelRemoteDecode() {
+    if (remoteDecodeController) {
+      remoteDecodeController.abort();
+      remoteDecodeController = null;
+    }
+  }
 
   function validatePeaks(value: unknown): number[] {
     if (!Array.isArray(value) || value.length === 0 || value.some(peak =>
@@ -919,13 +931,25 @@ export function usePlaybackTransport(
     return value as number[];
   }
 
-  async function fetchRemotePeaks(waveformUrl: string): Promise<{ peaks: number[]; duration: number }> {
+  /** Fetches public or HF-token-authenticated assets, retrying unauthenticated if a token triggers CORS/auth failure. */
+  async function fetchHfAware(url: string, init: RequestInit = {}): Promise<Response> {
     const token = getHfToken().trim();
-    const headers: Record<string, string> = {};
-    if (token && /^https:\/\/([^/]+\.)?(huggingface\.co|hf\.co)\//i.test(waveformUrl)) {
-      headers.Authorization = `Bearer ${token}`;
+    const isHf = /^https:\/\/([^/]+\.)?(huggingface\.co|hf\.co)\//i.test(url);
+    if (!token || !isHf) return fetch(url, init);
+
+    const headers = new Headers(init.headers);
+    headers.set('Authorization', `Bearer ${token}`);
+    try {
+      const response = await fetch(url, { ...init, headers });
+      if (response.status !== 401 && response.status !== 403) return response;
+    } catch (error) {
+      if (init.signal?.aborted) throw error;
     }
-    const response = await fetch(waveformUrl, Object.keys(headers).length ? { headers } : undefined);
+    return fetch(url, init);
+  }
+
+  async function fetchRemotePeaks(waveformUrl: string): Promise<{ peaks: number[]; duration: number }> {
+    const response = await fetchHfAware(waveformUrl);
     if (!response.ok) throw new Error(`Could not read waveform peaks (HTTP ${response.status}).`);
     const data: unknown = await response.json();
 
@@ -995,29 +1019,119 @@ export function usePlaybackTransport(
     }
   }
 
+  async function decodeAudioBytesToPeaks(bytes: ArrayBuffer, peakScale = 2): Promise<{ peaks: number[]; seconds: number } | null> {
+    const AudioContextCtor = window.AudioContext ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioContextCtor) return null;
+    const context = new AudioContextCtor();
+    try {
+      const buffer = await context.decodeAudioData(bytes);
+      const channel = buffer.getChannelData(0);
+      const seconds = Number(buffer.duration.toFixed(3));
+      const peaks = downsamplePeaks(channel, peakCountFor(seconds, peakScale));
+      return { peaks, seconds };
+    } finally {
+      void context.close().catch(() => {});
+    }
+  }
+
   /** Local/blob audio is already on disk: decode it once for a true waveform. */
   async function decodeLocalPeaks(streamUrl: string) {
     try {
       const response = await fetch(streamUrl);
       if (!response.ok) return null;
-      const bytes = await response.arrayBuffer();
-      const AudioContextCtor = window.AudioContext ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-      if (!AudioContextCtor) return null;
-      const context = new AudioContextCtor();
-      try {
-        const buffer = await context.decodeAudioData(bytes);
-        const channel = buffer.getChannelData(0);
-        const seconds = Number(buffer.duration.toFixed(3));
-        const displayPeaks = downsamplePeaks(channel, peakCountFor(seconds, 2));
-        const storagePeaks = downsamplePeaksForStorage(displayPeaks, seconds);
-        projectStore.recordPeaksForAudioUrl(streamUrl, storagePeaks, seconds);
-        return { peaks: displayPeaks, seconds };
-      } finally {
-        void context.close().catch(() => {});
-      }
+      const decoded = await decodeAudioBytesToPeaks(await response.arrayBuffer(), 2);
+      if (!decoded) return null;
+      const storagePeaks = downsamplePeaksForStorage(decoded.peaks, decoded.seconds);
+      projectStore.recordPeaksForAudioUrl(streamUrl, storagePeaks, decoded.seconds);
+      return decoded;
     } catch (error) {
       console.warn('Local audio could not be decoded for peaks:', error);
       return null;
+    }
+  }
+
+  /** Updates both main canvas and Minimap in place without reloading or glitching the active <audio> element. */
+  function applyPeaksInPlace(peaks: number[], seconds: number) {
+    if (!wavesurfer || !(seconds > 0) || peaks.length < 2) return;
+    const buffer = peaksToBuffer(peaks, seconds);
+    renderSourceBuffer = buffer;
+    const samples = buffer.getChannelData(0);
+    wavesurfer.setOptions({ peaks: [samples], duration: seconds });
+    (wavesurfer as unknown as { emit: (event: string, ...args: unknown[]) => void }).emit('decode', seconds);
+    syncProgressOverlay(wavesurfer.getCurrentTime());
+  }
+
+  async function readBoundedResponseBytes(response: Response, maxBytes: number, controller: AbortController): Promise<ArrayBuffer | null> {
+    const lengthHeader = Number(response.headers.get('content-length') ?? '0');
+    if (Number.isFinite(lengthHeader) && lengthHeader > maxBytes) {
+      controller.abort();
+      return null;
+    }
+    if (!response.body) {
+      const buf = await response.arrayBuffer();
+      return buf.byteLength <= maxBytes ? buf : null;
+    }
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          controller.abort();
+          return null;
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    const combined = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const chunk of chunks) {
+      combined.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return combined.buffer;
+  }
+
+  /** Replaces a timing-derived placeholder envelope with real decoded audio peaks once fetched within the size cap. */
+  async function refineRemotePeaksInBackground(
+    playbackUrl: string,
+    cacheKeyUrl: string,
+    fallbackSeconds: number,
+    loadGen: number,
+  ) {
+    cancelRemoteDecode();
+    const controller = new AbortController();
+    remoteDecodeController = controller;
+    try {
+      const response = await fetchHfAware(playbackUrl, { signal: controller.signal });
+      if (!response.ok || loadGen !== activeLoadGeneration || controller.signal.aborted) return;
+      const bytes = await readBoundedResponseBytes(response, MAX_REMOTE_DECODE_BYTES, controller);
+      if (!bytes || loadGen !== activeLoadGeneration || controller.signal.aborted) return;
+
+      const decoded = await decodeAudioBytesToPeaks(bytes, 2);
+      if (!decoded || loadGen !== activeLoadGeneration || controller.signal.aborted) return;
+      if (decoded.peaks.length < 2 || isDegeneratePeaks(decoded.peaks)) return;
+
+      const resolvedSeconds = fallbackSeconds > 0 ? fallbackSeconds : decoded.seconds;
+      remoteDecodedWaveformCache.set(cacheKeyUrl, { peaks: decoded.peaks, duration: resolvedSeconds });
+      if (!(duration.value > 0) && resolvedSeconds > 0) {
+        duration.value = resolvedSeconds;
+      }
+      applyPeaksInPlace(decoded.peaks, resolvedSeconds);
+    } catch (error) {
+      if (!(error instanceof Error && error.name === 'AbortError')) {
+        console.warn('Background remote waveform decode skipped:', error);
+      }
+    } finally {
+      if (remoteDecodeController === controller) {
+        remoteDecodeController = null;
+      }
     }
   }
 
@@ -1087,30 +1201,50 @@ export function usePlaybackTransport(
   }
 
   /**
-   * Remote audio is NEVER downloaded in full to build peaks. Use stored peaks,
-   * the dataset waveform JSON, or a lightweight envelope from word timings, so
-   * `<audio>` streams only 512 KB range chunks around the playback cursor.
+   * Streams remote audio via range requests (`<audio>`) immediately using cached,
+   * sidecar (`peaks/NNN.json`), or timing-envelope peaks. When sidecar peaks are
+   * unavailable, upgrades the placeholder envelope asynchronously from the real
+   * audio stream (within the 25 MB cap) without interrupting playback.
    */
-  async function loadRemoteFromPeaks(streamUrl: string, waveformUrl: string | null | undefined, seconds: number) {
-    const remote = waveformUrl ? await fetchCachedPeaks(waveformUrl) : null;
-    const total = seconds || remote?.duration || 0;
-    const timingEnvelope = total > 0
-      ? deriveTimingEnvelopePeaks(projectStore.activeSurah.value, total)
-      : null;
-    const peaks = choosePeaks(remote?.peaks, total) ?? timingEnvelope;
+  async function loadRemoteFromPeaks(
+    playbackUrl: string,
+    cacheKeyUrl: string,
+    waveformUrl: string | null | undefined,
+    seconds: number,
+    loadGen: number,
+  ) {
+    const decodedCached = remoteDecodedWaveformCache.get(cacheKeyUrl);
+    if (decodedCached && choosePeaks(decodedCached.peaks, seconds || decodedCached.duration)) {
+      const resolved = seconds || decodedCached.duration;
+      if (resolved > 0) {
+        await loadWithPeaks(playbackUrl, decodedCached.peaks, resolved);
+        return;
+      }
+    }
 
-    if (peaks && total > 0) {
-      await loadWithPeaks(streamUrl, peaks, total);
+    const remote = waveformUrl ? await fetchCachedPeaks(waveformUrl) : null;
+    if (loadGen !== activeLoadGeneration) return;
+    const total = seconds || remote?.duration || 0;
+    const remotePeaks = choosePeaks(remote?.peaks, total);
+    if (remotePeaks && total > 0) {
+      await loadWithPeaks(playbackUrl, remotePeaks, total);
       return;
     }
 
+    const timingEnvelope = total > 0
+      ? deriveTimingEnvelopePeaks(projectStore.activeSurah.value, total)
+      : null;
+
     if (total > 0) {
-      await loadWithPeaks(streamUrl, [0.0001, 0.0001], total);
+      await loadWithPeaks(playbackUrl, timingEnvelope ?? [0.0001, 0.0001], total);
+      if (loadGen === activeLoadGeneration) {
+        void refineRemotePeaksInBackground(playbackUrl, cacheKeyUrl, total, loadGen);
+      }
       return;
     }
 
     // Last resort when even duration could not be probed from metadata.
-    await wavesurfer?.load(streamUrl);
+    await wavesurfer?.load(playbackUrl);
   }
 
   function resolveAudioStreamUrl(url: string, filePath?: string | null): string | null {
@@ -1135,6 +1269,7 @@ export function usePlaybackTransport(
 
   function clearLoadedAudio() {
     activeLoadGeneration++;
+    cancelRemoteDecode();
     inFlightLoadUrl = null;
     inFlightLoadPromise = null;
     pendingPlayAfterLoad = false;
@@ -1169,6 +1304,7 @@ export function usePlaybackTransport(
 
     inFlightLoadUrl = streamUrl;
     const loadGen = ++activeLoadGeneration;
+    cancelRemoteDecode();
     isAudioLoading.value = true;
     const requestedSeek = initialSeekTime !== undefined && Number.isFinite(initialSeekTime)
       ? Math.max(0, initialSeekTime)
@@ -1232,7 +1368,7 @@ export function usePlaybackTransport(
         } else if (plan.strategy === 'stored-peaks' && storedPeaks) {
           await loadWithPeaks(playbackUrl, storedPeaks, seconds);
         } else {
-          await loadRemoteFromPeaks(playbackUrl, waveformUrl, seconds);
+          await loadRemoteFromPeaks(playbackUrl, streamUrl, waveformUrl, seconds, loadGen);
         }
         if (loadGen !== activeLoadGeneration || failedLoadGen === loadGen || media?.error) {
           currentlyLoadedAudioUrl = null;
@@ -1424,6 +1560,8 @@ export function usePlaybackTransport(
   }
 
   function destroy() {
+    activeLoadGeneration++;
+    cancelRemoteDecode();
     cancelScrub();
     projectStore.setPlaybackSeekHandler(null);
     stopTimeRange();

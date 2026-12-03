@@ -949,4 +949,63 @@ describe('uploadProjectToHfDataset git-style diff', () => {
     expect(plan.audioBytes).toBe(52428800);
     expect(plan.totalUploadBytes).toBeGreaterThan(52428800);
   });
+
+  it('excludes HF LFS-deduplicated files from remaining upload byte progress', async () => {
+    const local = project([1, 2]);
+    local.surahs[0].audio_embedded = {
+      name: '001.mp3',
+      mime: 'audio/mpeg',
+      base64: btoa('A'.repeat(240)),
+    };
+    local.surahs[1].audio_embedded = {
+      name: '002.mp3',
+      mime: 'audio/mpeg',
+      base64: btoa('B'.repeat(680)),
+    };
+
+    listCommits.mockReset().mockImplementation(() => (async function* () {
+      yield { oid: HEAD, title: 'head commit', message: '', authors: [], date: new Date() };
+    })());
+    setMissingFolder();
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/api/whoami-v2')) return new Response(JSON.stringify({ name: 'tester' }), { status: 200 });
+      if (url.includes('/api/datasets/')) return new Response(JSON.stringify({ id: 'owner/dataset' }), { status: 200 });
+      if (url.includes('/projects.json')) return new Response(JSON.stringify([], null, 2), { status: 200 });
+      return new Response('', { status: 404 });
+    }));
+
+    const events: Array<{ percent: number; uploadedBytes: number; totalBytes: number; label: string }> = [];
+    commitIter.mockReset().mockImplementation(async function* () {
+      yield { event: 'phase', phase: 'uploadingLargeFiles' };
+      // Surah 1 already exists on HF LFS: commitIter immediately yields progress: 1 with zero network bytes.
+      yield { event: 'fileProgress', path: 'reciters/Ahmed/audio/001.mp3', progress: 1, state: 'uploading' };
+      // Surah 2 genuinely starts transferring over XHR: starts at 0, then 50%, then 100%.
+      yield { event: 'fileProgress', path: 'reciters/Ahmed/audio/002.mp3', progress: 0, state: 'uploading' };
+      yield { event: 'fileProgress', path: 'reciters/Ahmed/audio/002.mp3', progress: 0.5, state: 'uploading' };
+      yield { event: 'fileProgress', path: 'reciters/Ahmed/audio/002.mp3', progress: 1, state: 'uploading' };
+      yield { event: 'phase', phase: 'committing' };
+      return { commit: { oid: 'new_commit', url: 'https://huggingface.co/datasets/owner/dataset/commit/new_commit' } };
+    });
+
+    const result = await uploadProjectToHfDataset(local, {
+      repo: 'owner/dataset',
+      token: 'hf_test_token',
+      projectId: 'p1',
+      uploadAudio: true,
+      onUploadProgress: progress => events.push({ ...progress }),
+    });
+
+    expect(result.success).toBe(true);
+    const dedupEvent = events.find(e => e.label.includes('already on HF'));
+    expect(dedupEvent).toBeDefined();
+    expect(dedupEvent!.uploadedBytes).toBe(0);
+    expect(dedupEvent!.totalBytes).toBeLessThan(events[0].totalBytes);
+    expect(events[events.length - 1]).toMatchObject({
+      percent: 100,
+      uploadedBytes: dedupEvent!.totalBytes,
+      totalBytes: dedupEvent!.totalBytes,
+      label: 'Committed',
+    });
+  });
 });

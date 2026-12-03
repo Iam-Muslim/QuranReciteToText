@@ -56,4 +56,25 @@ describe('drawPeakEnvelope', () => {
     const verticalBars = ops.filter(op => op.w === 1 && op.h > 1);
     expect(verticalBars).toHaveLength(0);
   });
+
+  it('smoothly interpolates outer peak heights when zoomed past 1 sample per pixel', () => {
+    const { ctx, ops } = createMockContext(9, 100);
+    // Zero silence -> slope up 0.2 -> 0.8 -> 0.2 -> silence
+    const peaks = new Float32Array([0, 0, 0.2, 0.8, 0.2, 0, 0]);
+
+    drawPeakEnvelope([peaks], ctx, 1);
+
+    const outerByX = new Map<number, number>();
+    for (const op of ops) {
+      if (op.w === 1 && op.alpha < 0.6) outerByX.set(op.x, op.h);
+    }
+
+    // Distinct interpolated heights rather than identical staircase repeats across columns
+    const middleHeights = [3, 4, 5].map(x => outerByX.get(x) ?? 0);
+    expect(middleHeights[0]).toBeLessThan(middleHeights[1]);
+    expect(middleHeights[1]).toBeGreaterThan(middleHeights[2]);
+    // Pure silence ends stay on the zero line
+    expect(outerByX.get(0) ?? 0).toBe(0);
+    expect(outerByX.get(8) ?? 0).toBe(0);
+  });
 });

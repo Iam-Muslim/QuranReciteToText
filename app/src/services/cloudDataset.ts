@@ -1567,9 +1567,20 @@ function operationSize(operation: CommitOperation): number {
 }
 
 interface UploadProgressHint {
+  path?: string;
   progressCallback: (progress: number) => void;
   part?: number;
   numParts?: number;
+}
+
+export function formatMegabytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0.00 MB';
+  const mb = bytes / (1024 * 1024);
+  if (mb >= 100) return `${mb.toFixed(0)} MB`;
+  if (mb >= 10) return `${mb.toFixed(1)} MB`;
+  if (mb >= 0.01) return `${mb.toFixed(2)} MB`;
+  const kb = Math.max(1, Math.round(bytes / 1024));
+  return `< 0.01 MB (${kb} KB)`;
 }
 
 const multipartUploadTracking = new WeakMap<
@@ -1750,7 +1761,10 @@ async function commitOperationsWithProgress(
   const totalBytes = operations.reduce((sum, op) => sum + operationSize(op), 0);
   const sizeByPath = new Map(operations.map(op => [operationPath(op), operationSize(op)]));
   const sent = new Map<string, number>();
+  const activeTransferPaths = new Set<string>();
+  const dedupedPaths = new Set<string>();
   let reportedPercent = -1;
+  let reportedTotalBytes = -1;
   let lastActivityAt = Date.now();
   let stalled = false;
 
@@ -1773,17 +1787,32 @@ async function commitOperationsWithProgress(
 
   const publish = (label: string, force = false) => {
     if (!onUploadProgress) return;
+    let dedupedBytes = 0;
+    for (const path of dedupedPaths) dedupedBytes += sizeByPath.get(path) ?? 0;
+    const networkTotalBytes = Math.max(0, totalBytes - dedupedBytes);
     let uploadedBytes = 0;
-    for (const [path, value] of sent) uploadedBytes += (sizeByPath.get(path) ?? 0) * value;
-    const percent = totalBytes > 0
-      ? Math.min(99, Math.round((uploadedBytes / totalBytes) * 100))
+    for (const [path, value] of sent) {
+      if (!dedupedPaths.has(path)) uploadedBytes += (sizeByPath.get(path) ?? 0) * value;
+    }
+    const percent = networkTotalBytes > 0
+      ? Math.min(99, Math.round((uploadedBytes / networkTotalBytes) * 100))
       : 0;
-    if (!force && percent === reportedPercent) return;
+    if (!force && percent === reportedPercent && networkTotalBytes === reportedTotalBytes) return;
     reportedPercent = percent;
-    onUploadProgress({ percent, uploadedBytes: Math.round(uploadedBytes), totalBytes, label });
+    reportedTotalBytes = networkTotalBytes;
+    const effectiveLabel = dedupedBytes > 0 && label === 'Uploading files…'
+      ? (networkTotalBytes > 0
+          ? `Uploading files… (${formatMegabytes(dedupedBytes)} already on HF)`
+          : 'Already on Hugging Face — finalizing commit…')
+      : label;
+    onUploadProgress({ percent, uploadedBytes: Math.round(uploadedBytes), totalBytes: networkTotalBytes, label: effectiveLabel });
   };
 
-  const trackedFetch: typeof fetch = (input, init) => fetchWithUploadProgress(input, init, touchActivity);
+  const trackedFetch: typeof fetch = (input, init) => {
+    const hint = (init as (RequestInit & { progressHint?: UploadProgressHint }) | undefined)?.progressHint;
+    if (hint?.path) activeTransferPaths.add(hint.path);
+    return fetchWithUploadProgress(input, init, touchActivity);
+  };
 
   let result: CommitOutput | undefined;
   try {
@@ -1825,8 +1854,23 @@ async function commitOperationsWithProgress(
         publish('Hashing files…');
         continue;
       }
-      sent.set(event.path, Math.max(0, Math.min(1, event.progress)));
-      publish('Uploading files…');
+      const clampedProgress = Math.max(0, Math.min(1, event.progress));
+      if (clampedProgress < 1) {
+        activeTransferPaths.add(event.path);
+        dedupedPaths.delete(event.path);
+        sent.set(event.path, clampedProgress);
+        publish('Uploading files…');
+      } else if (!activeTransferPaths.has(event.path)) {
+        // When HF's LFS batch endpoint omits actions.upload (blob already stored on HF),
+        // @huggingface/hub emits progress: 1 with zero network bytes transferred.
+        // Subtract it from remaining network bytes instead of jumping uploadedBytes ahead.
+        dedupedPaths.add(event.path);
+        sent.delete(event.path);
+        publish('Uploading files…', true);
+      } else {
+        sent.set(event.path, 1);
+        publish('Uploading files…');
+      }
     }
   } catch (error) {
     if (stalled) {
@@ -1838,7 +1882,10 @@ async function commitOperationsWithProgress(
     abortSignal?.removeEventListener('abort', onCallerAbort);
   }
 
-  onUploadProgress?.({ percent: 100, uploadedBytes: totalBytes, totalBytes, label: 'Committed' });
+  let dedupedBytes = 0;
+  for (const path of dedupedPaths) dedupedBytes += sizeByPath.get(path) ?? 0;
+  const finalTotalBytes = Math.max(0, totalBytes - dedupedBytes);
+  onUploadProgress?.({ percent: 100, uploadedBytes: finalTotalBytes, totalBytes: finalTotalBytes, label: 'Committed' });
   return result;
 }
 

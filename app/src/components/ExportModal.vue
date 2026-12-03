@@ -353,6 +353,7 @@ import {
   verifyHfConnection,
   previewHfUploadPlan,
   resolveTargetFolder,
+  formatMegabytes,
   type CloudSyncStrategy,
   type HfUploadPlan,
 } from '../services/cloudDataset';
@@ -732,16 +733,6 @@ function formatBytes(bytes: number): string {
   return `${value >= 10 || unit === 0 ? Math.round(value) : value.toFixed(1)} ${units[unit]}`;
 }
 
-function formatMegabytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return '0.00 MB';
-  const mb = bytes / (1024 * 1024);
-  if (mb >= 100) return `${mb.toFixed(0)} MB`;
-  if (mb >= 10) return `${mb.toFixed(1)} MB`;
-  if (mb >= 0.01) return `${mb.toFixed(2)} MB`;
-  const kb = Math.max(1, Math.round(bytes / 1024));
-  return `< 0.01 MB (${kb} KB)`;
-}
-
 function switchToUploadTab() {
   tab.value = 'upload';
   currentHfRepo.value = getHfRepo();
@@ -862,6 +853,10 @@ async function upload(overwrite: boolean, folder: string, force = false) {
   syncSummary.value = null;
   syncMessage.value = '';
   syncOk.value = false;
+  uploadPercent.value = 0;
+  uploadLabel.value = '';
+  uploadedBytes.value = 0;
+  uploadTotalBytes.value = 0;
   isUploading.value = true;
   progress.value = 'Preparing files…';
   uploadAbort = new AbortController();
