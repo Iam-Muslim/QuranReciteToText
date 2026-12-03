@@ -201,7 +201,7 @@ jobs:
           prerelease: ${{ inputs.prerelease || false }}
           args: ${{ matrix.args }}
           assetNamePattern: ${{ matrix.assetNamePattern }}
-          uploadUpdaterJson: true
+          includeUpdaterJson: true
           updaterJsonPreferNsis: true
           retryAttempts: 3
         timeout-minutes: 60
