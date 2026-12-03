@@ -28,6 +28,7 @@ function generateProjectId(): string {
  * read is guarded and falls back to the default size.
  */
 function readStoredFontSize(): number {
+  if (typeof localStorage === 'undefined') return 1.95;
   try {
     return Number(localStorage.getItem('quran_mushaf_font_size')) || 1.95;
   } catch (error) {
@@ -128,6 +129,7 @@ class ProjectStore {
   public setMushafFontSize(size: number) {
     const clamped = Math.max(1.3, Math.min(3.2, Number(size.toFixed(2))));
     this.mushafFontSize.value = clamped;
+    if (typeof localStorage === 'undefined') return;
     try { localStorage.setItem('quran_mushaf_font_size', String(clamped)); } catch (error) { console.warn('Could not save mushaf font size:', error); }
   }
 

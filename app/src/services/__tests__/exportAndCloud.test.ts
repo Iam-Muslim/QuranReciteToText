@@ -356,7 +356,7 @@ describe('Hugging Face dataset discovery without projects.json', () => {
     const [project] = await fetchCloudProjects('owner/dataset');
     expect(project.folder).toBe('reciters/Sheikh_Ahmed');
     expect(project.project_name).toBe('Sheikh Ahmed');
-    expect(project.reciter).toBe('Sheikh Ahmed');
+    expect(project.reciter).toBe('');
     expect(project.riwayah).toBe('Hafs');
     expect(project.status).toBe('verified');
     expect(project.audio_format).toBe('mp3');

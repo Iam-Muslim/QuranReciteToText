@@ -167,6 +167,7 @@ const AUDIO_EXTENSIONS = ['mp3', 'wav', 'm4a', 'ogg', 'flac', 'aac', 'opus'];
 const AUDIO_EXTENSION_PATTERN = AUDIO_EXTENSIONS.join('|');
 
 function readSetting(key: string): string {
+  if (typeof localStorage === 'undefined') return '';
   try {
     return localStorage.getItem(key) ?? '';
   } catch (error) {
@@ -176,6 +177,7 @@ function readSetting(key: string): string {
 }
 
 function writeSetting(key: string, value: string): void {
+  if (typeof localStorage === 'undefined') return;
   try {
     localStorage.setItem(key, value);
   } catch (error) {

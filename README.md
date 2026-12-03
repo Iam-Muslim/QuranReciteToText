@@ -12,8 +12,9 @@
 
 [![Web Editor](https://img.shields.io/badge/Web%20App-quranrecite.pages.dev-10b981?style=flat-square)](https://quranrecite.pages.dev)
 [![Desktop Releases](https://img.shields.io/badge/Desktop%20App-.exe%20%7C%20Linux-0f172a?style=flat-square&logo=github)](https://github.com/Iam-Muslim/QuranReciteToText/releases)
-[![Python](https://img.shields.io/badge/Python-3.11+-3776AB?style=flat-square&logo=python&logoColor=white)](https://python.org)
-[![Engine](https://img.shields.io/badge/ONNX-Zipformer%20INT8%20(CPU)-005CED?style=flat-square)]([https://onnxruntime.ai](https://huggingface.co/Quran-Lab/zipformer_p-arabic-v3))
+[![Engine](https://img.shields.io/badge/ONNX-Zipformer%20INT8%20(CPU)-005CED?style=flat-square)](https://huggingface.co/Quran-Lab/zipformer_p-arabic-v3)
+
+
 
 <p>
   <a href="#aligner-studio-web--desktop">App</a> &bull;
@@ -28,7 +29,7 @@
 
 ---
 
-Fast, offline Quranic forced alignment on **CPU** powered by **Zipformer INT8 ONNX** (`zipformer_p_arabic_v3.int8.onnx`) and **Silero VAD**. Aligns any recitation audio or video down to **word-level and letter/phoneme-level timestamps**—built for **word-by-word Mushaf highlighting** and **creating reciter training datasets**.
+Fast, offline Quranic forced alignment on **CPU** powered by **Zipformer INT8 ONNX** (`zipformer_p_arabic_v3.int8.onnx`) and **Silero VAD**. Aligns any recitation audio or video down to **word-level and letter/phoneme-level timestamps**—built for **word-by-word Mushaf highlighting** and **making reciter training datasets**.
 
 ## Aligner Studio (Web & Desktop)
 
@@ -57,28 +58,7 @@ You do not need to use the CLI or edit JSON by hand:
 - **Tajweed-Aware VAD**: Silero VAD paired with a Madd periodicity guard prevents premature cuts on held vowels (*Madd*) and stop closures (*Qalqalah*).
 - **Cross-Qiraat Support**: Maps verse numbers, splits, and merges across Hafs, Warsh, Qalun, Al-Duri, Al-Susi, Al-Bazzi, Qunbul, Shu'bah, Hisham, and Ibn Wardan (`data/mappings/`).
 
----
 
-## Building the App
-
-Requires **Node.js 20+**. For the Tauri desktop build, also install **Rust** (`rustup`) and place `ffmpeg` / `ffprobe` in `app/src-tauri/binaries/` (see [`.github/workflows/release.yml`](.github/workflows/release.yml)).
-
-```bash
-cd app
-npm install
-
-# Run web editor locally (desktop & mobile responsive)
-npm run dev
-
-# Build static web app -> app/dist
-npm run build
-
-# Run or package Tauri desktop app (.exe / AppImage / .deb)
-npm run tauri dev
-npm run tauri build
-```
-
----
 
 ## CLI & Python API
 
