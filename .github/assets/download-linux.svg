@@ -1,0 +1,107 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="232" height="48" viewBox="0 0 232 48" fill="none" role="img" aria-label="Download for Linux">
+  <defs>
+    <linearGradient id="lin-bg" x1="0" y1="0" x2="232" y2="48" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#160b18"/>
+      <stop offset="60%" stop-color="#1f0f21"/>
+      <stop offset="100%" stop-color="#291428"/>
+    </linearGradient>
+
+    <linearGradient id="lin-border" x1="0" y1="0" x2="232" y2="48" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fb923c" stop-opacity="0.82"/>
+      <stop offset="50%" stop-color="#E95420" stop-opacity="0.48"/>
+      <stop offset="100%" stop-color="#f97316" stop-opacity="0.85"/>
+    </linearGradient>
+
+    <linearGradient id="lin-icon-bg" x1="9" y1="9" x2="39" y2="39" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E95420" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#f97316" stop-opacity="0.14"/>
+    </linearGradient>
+
+    <linearGradient id="lin-shimmer" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0"/>
+      <stop offset="50%" stop-color="#fed7aa" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+
+    <radialGradient id="lin-glow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#E95420" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#E95420" stop-opacity="0"/>
+    </radialGradient>
+
+    <clipPath id="lin-card-clip">
+      <rect x="1.5" y="1.5" width="229" height="45" rx="12"/>
+    </clipPath>
+
+    <style>
+      .lin-shimmer-bar {
+        animation: linSweep 4s cubic-bezier(0.4, 0, 0.2, 1) 0.5s infinite;
+      }
+      .lin-arrow {
+        animation: linBounce 1.8s ease-in-out 0.3s infinite;
+      }
+      .lin-pulse-ring {
+        transform-origin: 207px 24px;
+        animation: linRing 2.4s ease-out 0.4s infinite;
+      }
+      .lin-glow-orb {
+        animation: linOrb 3.2s ease-in-out 0.4s infinite;
+      }
+
+      @keyframes linSweep {
+        0%   { transform: translateX(-110px) skewX(-22deg); }
+        45%  { transform: translateX(300px) skewX(-22deg); }
+        100% { transform: translateX(300px) skewX(-22deg); }
+      }
+      @keyframes linBounce {
+        0%, 100% { transform: translateY(-1px); }
+        50%      { transform: translateY(1.4px); }
+      }
+      @keyframes linRing {
+        0%   { transform: scale(0.92); opacity: 0.68; }
+        70%  { transform: scale(1.36); opacity: 0; }
+        100% { transform: scale(1.36); opacity: 0; }
+      }
+      @keyframes linOrb {
+        0%, 100% { opacity: 0.5; }
+        50%      { opacity: 0.95; }
+      }
+    </style>
+  </defs>
+
+  <!-- Pill Body -->
+  <rect x="1.5" y="1.5" width="229" height="45" rx="12" fill="url(#lin-bg)"/>
+
+  <!-- Ambient Glow & Shimmer -->
+  <g clip-path="url(#lin-card-clip)">
+    <ellipse class="lin-glow-orb" cx="24" cy="24" rx="46" ry="32" fill="url(#lin-glow)"/>
+    <rect class="lin-shimmer-bar" x="0" y="0" width="70" height="48" fill="url(#lin-shimmer)"/>
+  </g>
+
+  <!-- Border & Top Highlight -->
+  <rect x="1.5" y="1.5" width="229" height="45" rx="12" stroke="url(#lin-border)" stroke-width="1.2"/>
+  <path d="M16 2.3 H216" stroke="#ffffff" stroke-opacity="0.14" stroke-width="0.8" stroke-linecap="round"/>
+
+  <!-- Ubuntu Circle of Friends Logo -->
+  <rect x="9" y="9" width="30" height="30" rx="8" fill="url(#lin-icon-bg)" stroke="#fb923c" stroke-opacity="0.34" stroke-width="0.9"/>
+  <g transform="translate(24, 24)">
+    <circle cx="0" cy="0" r="8.8" fill="#E95420"/>
+    <!-- 3 ring segments separated by subtle gaps at 0, 120, 240 deg -->
+    <circle cx="0" cy="0" r="4.8" stroke="#ffffff" stroke-width="1.85" stroke-dasharray="7.2 2.9" stroke-dashoffset="1.45" fill="none"/>
+    <!-- 3 nodes (heads) -->
+    <circle cx="0" cy="-5.8" r="1.4" fill="#ffffff" stroke="#E95420" stroke-width="0.55"/>
+    <circle cx="5.02" cy="2.9" r="1.4" fill="#ffffff" stroke="#E95420" stroke-width="0.55"/>
+    <circle cx="-5.02" cy="2.9" r="1.4" fill="#ffffff" stroke="#E95420" stroke-width="0.55"/>
+  </g>
+
+  <!-- Minimal Label -->
+  <text x="48" y="28.3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.4" font-weight="600" letter-spacing="-0.1" fill="#f8fafc">Download for Linux</text>
+
+  <!-- Download Arrow -->
+  <circle class="lin-pulse-ring" cx="207" cy="24" r="10.5" stroke="#fb923c" stroke-width="1.1" fill="none"/>
+  <circle cx="207" cy="24" r="10.5" fill="#E95420" fill-opacity="0.16" stroke="#fb923c" stroke-opacity="0.4" stroke-width="0.9"/>
+  <g class="lin-arrow" stroke="#f8fafc" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+    <line x1="207" y1="18.8" x2="207" y2="25.6"/>
+    <polyline points="203.9,22.8 207,26 210.1,22.8"/>
+  </g>
+  <line x1="203.2" y1="28.7" x2="210.8" y2="28.7" stroke="#fb923c" stroke-width="1.45" stroke-linecap="round"/>
+</svg>

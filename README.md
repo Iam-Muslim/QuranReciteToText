@@ -11,7 +11,7 @@
 <div align="center">
 
 [![Web Editor](https://img.shields.io/badge/Web%20App-quranrecite.pages.dev-10b981?style=flat-square)](https://quranrecite.pages.dev)
-[![Desktop Releases](https://img.shields.io/badge/Desktop%20App-.exe%20%7C%20Linux-0f172a?style=flat-square&logo=github)](https://github.com/Iam-Muslim/QuranReciteToText/releases)
+[![Desktop Releases](https://img.shields.io/badge/Desktop%20App-.exe%20%7C%20Linux-0f172a?style=flat-square&logo=github)](https://github.com/Iam-Muslim/QuranReciteToText/releases/latest)
 [![Engine](https://img.shields.io/badge/ONNX-Zipformer%20INT8%20(CPU)-005CED?style=flat-square)](https://huggingface.co/Quran-Lab/zipformer_p-arabic-v3)
 
 
@@ -23,6 +23,20 @@
   <a href="#cli--python-api">CLI &amp; Python</a> &bull;
   <a href="#output-schema">Output Schema</a> &bull;
   <a href="#license-لوجه-الله-تعالى">License</a>
+</p>
+
+<p>
+  <a href="https://github.com/Iam-Muslim/QuranReciteToText/releases/latest/download/QuranRecite2Text.Windows.exe">
+    <img src=".github/assets/download-windows.svg" alt="Download for Windows" width="232" height="48" />
+  </a>
+  &nbsp;&nbsp;
+  <a href="https://github.com/Iam-Muslim/QuranReciteToText/releases/latest/download/QuranRecite2Text.Linux.AppImage">
+    <img src=".github/assets/download-linux.svg" alt="Download for Linux" width="232" height="48" />
+  </a>
+  &nbsp;&nbsp;
+  <a href="https://quranrecite.pages.dev">
+    <img src=".github/assets/open-web.svg" alt="Open on Web" width="232" height="48" />
+  </a>
 </p>
 
 </div>
@@ -37,8 +51,8 @@ You do not need to use the CLI or edit JSON by hand:
 
 - **Web App (Desktop & Mobile)**: [**quranrecite.pages.dev**](https://quranrecite.pages.dev)
   Mobile-friendly aligner editor in the browser. Load audio and timing JSON, inspect every word and letter on the waveform, fix flagged boundaries, export datasets, and **sync directly with Hugging Face**.
-- **Desktop App (`.exe` / Linux)**: [**GitHub Releases**](https://github.com/Iam-Muslim/QuranReciteToText/releases)
-  Download the Tauri desktop build (`QuranRecite2Text.Windows` / `QuranRecite2Text.Linux`) to run the local CPU alignment engine directly from the UI with live progress.
+- **Desktop App (`.exe` / Linux)**: [**Latest Release**](https://github.com/Iam-Muslim/QuranReciteToText/releases/latest)
+  Instant-download the Tauri desktop build — [**Windows (`.exe`)**](https://github.com/Iam-Muslim/QuranReciteToText/releases/latest/download/QuranRecite2Text.Windows.exe) &bull; [**Linux (`.AppImage`)**](https://github.com/Iam-Muslim/QuranReciteToText/releases/latest/download/QuranRecite2Text.Linux.AppImage) &bull; [**Linux (`.deb`)**](https://github.com/Iam-Muslim/QuranReciteToText/releases/latest/download/QuranRecite2Text.Linux.deb) — to run the local CPU alignment engine directly from the UI with live progress.
 
 ### Studio Features
 
@@ -197,3 +211,4 @@ Before viewing, using, distributing, or modifying any part of this repository, y
 
 - [Qiraat Mapping](https://github.com/Iam-Muslim/ReciteQuran/pull/5)   
 - Projects using this pipeline: [QuranCaption](https://github.com/zonetecde/QuranCaption) &bull; [Qalun-Timing](https://github.com/Jawad18750/qalun-timing)
+- Acoustic Model: [zipformer_p-arabic-v3](https://huggingface.co/Quran-Lab/zipformer_p-arabic-v3) (`zipformer_p_arabic_v3.int8.onnx`) at [Quranlab.ai](https://quranlab.ai)
