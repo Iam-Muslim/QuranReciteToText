@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest';
 import {
-  WORD_TOO_LONG_RATIO,
   auditSurah,
   deriveMillisecondsPerPhoneme,
   referencePhonemeTokens,
@@ -92,29 +91,20 @@ describe('tempo and timing thresholds', () => {
     expect(deriveMillisecondsPerPhoneme(surah)).toBeCloseTo(200, 6);
   });
 
-  it('uses a strict word_too_long boundary at 1.8x', () => {
-    const atBoundary = surahWithWords([
-      plain('1:1:91', 0),
-      plain('1:1:92', 0.6),
-      plain('1:1:93', 1.2),
-      plain('1:1:94', 1.8),
-      plain('1:1:95', 2.4),
-      word('1:1:1', 3.0, 3.0 + WORD_TOO_LONG_RATIO * 0.6, ['بِ', 'س', 'مِ']),
-    ]);
-    const aboveBoundary = surahWithWords([
-      plain('1:1:91', 0),
-      plain('1:1:92', 0.6),
-      plain('1:1:93', 1.2),
-      plain('1:1:94', 1.8),
-      plain('1:1:95', 2.4),
-      word('1:1:1', 3.0, 3.0 + (WORD_TOO_LONG_RATIO + 0.05) * 0.6, ['بِ', 'س', 'مِ']),
+  it('does not flag stretched words (madd/slow recitation) as revise issues', () => {
+    const stretched = surahWithWords([
+      plain('1:1:1', 0),
+      plain('1:1:2', 0.6),
+      plain('1:1:3', 1.2),
+      plain('1:1:4', 1.8),
+      plain('1:1:5', 2.4),
+      word('1:1:6', 3.0, 5.5, ['بِ', 'س', 'مِ']),
     ]);
 
-    expect(auditSurah(atBoundary, new Set()).some((issue) => issue.type === 'word_too_long')).toBe(false);
-    expect(auditSurah(aboveBoundary, new Set()).some((issue) => issue.type === 'word_too_long')).toBe(true);
+    expect(auditSurah(stretched, new Set())).toEqual([]);
   });
 
-  it('still detects word_too_long and interior missing_word when ref and matched_ref are stripped (cloud/export shape)', () => {
+  it('still detects interior missing_word without flagging slow matching words when ref and matched_ref are stripped (cloud/export shape)', () => {
     const stripRef = (w: AlignedWord): AlignedWord => ({ ...w, ref: undefined });
     const surah: SurahItem = {
       surah_number: 1,
@@ -143,7 +133,7 @@ describe('tempo and timing thresholds', () => {
     };
     const issues = auditSurah(surah, new Set());
     expect(issues.some((i) => i.type === 'missing_word' && i.location === '1:1:5')).toBe(true);
-    expect(issues.some((i) => i.type === 'word_too_long' && i.location === '1:1:7')).toBe(true);
+    expect(issues.some((i) => i.location === '1:1:7')).toBe(false);
   });
 
   it('does not mutate the surah while deriving tempo', () => {
