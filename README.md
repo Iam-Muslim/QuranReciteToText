@@ -219,4 +219,4 @@ Before viewing, using, distributing, or modifying any part of this repository, y
 - Projects using this pipeline: [QuranCaption](https://github.com/zonetecde/QuranCaption) &bull; [Qalun-Timing](https://github.com/Jawad18750/qalun-timing)
 - Acoustic Model: [zipformer_p-arabic-v3](https://huggingface.co/Quran-Lab/zipformer_p-arabic-v3) (`zipformer_p_arabic_v3.int8.onnx`) at [Quranlab.ai](https://quranlab.ai)
 
-- APP is built using most of codes of Quran Caption App   [QuranCaption](https://github.com/zonetecde/QuranCaption) , Brother RAYANE <3
+- Editor App is built with mostly reference to codes of  [QuranCaption](https://github.com/zonetecde/QuranCaption) , Brother Rayane <3
