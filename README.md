@@ -49,7 +49,7 @@
 
 ---
 
-Fast, offline Quranic forced alignment on **CPU** powered by **Zipformer INT8 ONNX** (`zipformer_p_arabic_v3.int8.onnx`) and **Silero VAD**. Aligns any recitation audio or video down to **word-level and letter/phoneme-level timestamps**—built for **word-by-word Mushaf highlighting** and **making reciter training datasets**.
+Fast, offline Quran Karim forced alignment on **CPU** powered by **Zipformer INT8 ONNX** (`zipformer_p_arabic_v3.int8.onnx`) and **Silero VAD**. Aligns any recitation audio or video down to **word-level and letter/phoneme-level timestamps**—built for **word-by-word Mushaf highlighting** and **making reciter training datasets**.
 
 ## Aligner Studio (Web & Desktop)
 
