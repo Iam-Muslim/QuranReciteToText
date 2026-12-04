@@ -6,6 +6,7 @@ import {
   removeBackgroundDialog,
   restoreBackgroundDialog,
   stopBackgroundDialog,
+  toggleBackgroundDialogPause,
   upsertBackgroundDialog,
 } from '../backgroundDialogs';
 
@@ -81,5 +82,28 @@ describe('backgroundDialogs store', () => {
 
     removeBackgroundDialog('alignment');
     expect(backgroundDialogs.value).toHaveLength(0);
+  });
+
+  it('toggles pause/resume for a running dialog', () => {
+    const onTogglePause = vi.fn();
+    upsertBackgroundDialog({
+      id: 'alignment',
+      title: '002.mp3',
+      subtitle: 'Paused · 40%',
+      percent: 40,
+      status: 'running',
+      paused: true,
+      canStop: true,
+      onRestore: vi.fn(),
+      onStop: vi.fn(),
+      onTogglePause,
+    });
+
+    toggleBackgroundDialogPause('alignment');
+    expect(onTogglePause).toHaveBeenCalledTimes(1);
+
+    // Unknown ids are a safe no-op.
+    toggleBackgroundDialogPause('missing');
+    expect(onTogglePause).toHaveBeenCalledTimes(1);
   });
 });

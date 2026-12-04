@@ -1,5 +1,5 @@
 <template>
-  <div class="waveform-editor glass-panel">
+  <div class="waveform-editor glass-panel" :class="{ 'is-web': !isTauri }">
     <!-- Overview Minimap Track -->
     <div class="minimap-container" v-show="hasAudioLoaded">
       <div id="waveform-minimap" ref="minimapMount"></div>
@@ -297,7 +297,7 @@
       <!-- Left: Playback Transport & Timecode -->
       <div class="control-bar-left">
         <button
-          class="bar-btn"
+          class="bar-btn prev-ayah-btn"
           @click="projectStore.jumpToPrevAyah()"
           title="Previous Ayah ([)"
           :disabled="!hasAudioLoaded && timelineSegments.length === 0"
@@ -316,7 +316,7 @@
         </button>
 
         <button
-          class="bar-btn"
+          class="bar-btn next-ayah-btn"
           @click="projectStore.jumpToNextAyah()"
           title="Next Ayah (])"
           :disabled="!hasAudioLoaded && timelineSegments.length === 0"

@@ -1712,7 +1712,8 @@ class ProjectStore {
     audioPath?: string,
     audioUrl?: string,
     expectedAudioDurationSeconds?: number,
-    strict: boolean = false
+    strict: boolean = false,
+    options: { autosave?: boolean } = {},
   ) {
     if (!canonicalOutput) return null;
 
@@ -1753,8 +1754,15 @@ class ProjectStore {
     }
 
     this.isDirty.value = true;
-    this.scheduleAutosave();
-    this.flushAutosave().catch(() => { });
+    if (options.autosave === false) {
+      // Batch alignment owns persistence: it saves as soon as the result is
+      // ingested, so a crash or close cannot lose a finished audio.
+      this.autosave.markDirty();
+      this.autosave.clearDebounce();
+    } else {
+      this.scheduleAutosave();
+      this.flushAutosave().catch(() => { });
+    }
     return { surahs, firstAddedSurahNum, warnings };
   }
 
@@ -2104,6 +2112,9 @@ class ProjectStore {
 
       if (totalSplit > 0) {
         this.autosave.markDirty();
+        // Persist immediately: the alignment runner checkpoints the ingested
+        // result first, but a crash during post-processing must not lose the
+        // split files that are already on disk.
         await this.saveActiveProject().catch(() => false);
       }
       return totalSplit;

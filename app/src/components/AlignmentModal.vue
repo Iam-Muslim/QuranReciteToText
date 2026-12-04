@@ -4,7 +4,7 @@
     <div v-show="visible && !isMinimized" class="align-overlay" @click.self="handleOverlayClick">
       <section
         class="align-dialog alignment-modal"
-        :class="{ 'is-running': isRunning, 'is-complete': isComplete }"
+        :class="{ 'is-running': isRunning, 'is-complete': isComplete, 'is-paused': isPaused }"
         role="dialog"
         aria-modal="true"
         aria-labelledby="alignment-dialog-title"
@@ -465,8 +465,9 @@
           <div v-if="isRunning" class="run-pane">
             <div class="run-top">
               <div class="run-eyebrow">
-                <span class="live-dot" aria-hidden="true"></span>
+                <span class="live-dot" :class="{ paused: isPaused }" aria-hidden="true"></span>
                 <span>{{ currentStageLabel }}</span>
+                <span v-if="isPaused" class="paused-chip">Paused</span>
                 <span v-if="filesQueue.length > 1" class="run-queue">
                   {{ currentQueueIndex + 1 }} / {{ filesQueue.length }}
                 </span>
@@ -598,6 +599,17 @@
               <Square :size="11" />
               <span>Stop</span>
             </button>
+            <button
+              v-if="activeMode === 'align'"
+              type="button"
+              class="btn-pause"
+              :class="{ 'is-paused': isPaused }"
+              @click="togglePause"
+            >
+              <Play v-if="isPaused" :size="12" />
+              <Pause v-else :size="12" />
+              <span>{{ isPaused ? 'Resume' : 'Pause' }}</span>
+            </button>
             <div class="footer-spacer"></div>
             <button type="button" class="btn-soft" @click="minimize">
               <Minimize2 :size="13" />
@@ -698,7 +710,9 @@ import {
   Minimize2,
   ArrowRight,
   ClipboardCopy,
-  Save
+  Save,
+  Pause,
+  Play
 } from 'lucide-vue-next';
 
 const isTauri = isTauriEnvironment();
@@ -801,6 +815,7 @@ const {
   scannedFiles,
   scannedTotalBytes,
   queueTotalBytes,
+  isPaused,
   startElapsedTimer,
   stopElapsedTimer,
   pickDirectory,
@@ -809,9 +824,16 @@ const {
   removeQueueItem,
   clearQueue,
   stopBatch,
+  pauseBatch,
+  resumeBatch,
   startFilesAlignmentQueue,
   startDirAlignment,
 } = alignment;
+
+function togglePause() {
+  if (isPaused.value) void resumeBatch();
+  else void pauseBatch();
+}
 
 function onDropFiles(e: DragEvent) {
   isDragging.value = false;
@@ -918,6 +940,7 @@ function open() {
   isRunning.value = false;
   isComplete.value = false;
   isAborted.value = false;
+  isPaused.value = false;
   errorMessage.value = '';
   progressPercent.value = 0;
   consoleLogs.value = [];
@@ -997,7 +1020,7 @@ watchEffect(() => {
   const subtitle = isComplete.value
     ? `${projectStore.project.surahs.length} surah(s) ready — click to open`
     : isRunning.value
-      ? `${currentStageLabel.value} · ${progressPercent.value.toFixed(0)}%`
+      ? `${isPaused.value ? 'Paused' : currentStageLabel.value} · ${progressPercent.value.toFixed(0)}%`
       : errorMessage.value
         ? 'Click to view details'
         : 'Minimized — click to reopen';
@@ -1014,9 +1037,11 @@ watchEffect(() => {
     subtitle,
     percent,
     status,
+    paused: isRunning.value && activeMode.value === 'align' && isPaused.value,
     canStop: isRunning.value,
     onRestore: restoreModal,
     onStop: stopBatch,
+    onTogglePause: isRunning.value && activeMode.value === 'align' ? togglePause : undefined,
     onDismiss: () => {
       isMinimized.value = false;
       visible.value = false;

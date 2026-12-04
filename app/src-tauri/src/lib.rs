@@ -75,6 +75,20 @@ fn stop_align() {
     engine_manager::stop_engine();
 }
 
+/// Freezes the active alignment job in place (any pipeline stage).
+/// Returns true when the worker process was actually suspended; false when the
+/// job is between files, in which case the frontend holds the queue.
+#[tauri::command]
+fn pause_align() -> Result<bool, String> {
+    engine_manager::pause_engine()
+}
+
+/// Resumes a paused alignment job without restarting it.
+#[tauri::command]
+fn resume_align() -> Result<bool, String> {
+    engine_manager::resume_engine()
+}
+
 // ── Project management (direct disk, no HTTP) ─────────────────────────────────
 
 fn get_projects_dir(app_handle: &AppHandle) -> Result<PathBuf, String> {
@@ -544,6 +558,8 @@ pub fn run() {
             run_align,
             warm_align,
             stop_align,
+            pause_align,
+            resume_align,
             // Projects
             list_projects,
             load_project,

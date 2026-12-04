@@ -3,6 +3,8 @@ import { projectStore } from '../services/projectStore';
 import {
   runAlign,
   stopAlign,
+  pauseAlign,
+  resumeAlign,
   scanAudioDir,
   getAudioStreamUrl,
   isTauriEnvironment,
@@ -21,6 +23,8 @@ export interface QueueItem {
   size: number;
   status: 'pending' | 'aligning' | 'completed' | 'error';
   errorMessage?: string;
+  /** Surahs committed to the project by this audio, shown as soon as they save. */
+  completedSurahs?: number[];
 }
 
 export interface ScannedAudioFile {
@@ -119,6 +123,12 @@ export function useAlignmentRunner(
   let nextQueueId = 1;
   /** Rejects the in-flight run so a stopped batch can never hang forever. */
   let abortRunning: ((error: Error) => void) | null = null;
+  /**
+   * Pause/resume IPC calls are serialized: a rapid Pause→Resume click must
+   * never let the native freeze land *after* the thaw. The queue guarantees
+   * the last requested state is always the last one applied.
+   */
+  let pauseTransition: Promise<unknown> = Promise.resolve();
 
   const currentStage = ref<'idle' | 'loading' | 'vad' | 'transcribing' | 'aligning' | 'matching' | 'completed'>('idle');
   const progressPercent = ref(0);
@@ -126,6 +136,8 @@ export function useAlignmentRunner(
   const statusMessage = ref('Ready');
   const runStartedAt = ref(0);
   const elapsedSeconds = ref(0);
+  const isPaused = ref(false);
+  let pausedAtMs = 0;
 
   const consoleLogs = ref<LogEntry[]>([]);
   const showLogs = ref(false);
@@ -177,6 +189,7 @@ export function useAlignmentRunner(
     runStartedAt.value = Date.now();
     elapsedSeconds.value = 0;
     elapsedTimer = setInterval(() => {
+      if (isPaused.value) return;
       elapsedSeconds.value = Math.floor((Date.now() - runStartedAt.value) / 1000);
     }, 1000);
   }
@@ -327,9 +340,109 @@ export function useAlignmentRunner(
     filesQueue.value = [];
   }
 
+  /** Holds the batch before the next file while the user has paused. */
+  function waitWhilePaused(): Promise<void> {
+    if (!isPaused.value) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      const tick = () => {
+        if (!isPaused.value || isAborted.value) resolve();
+        else setTimeout(tick, 120);
+      };
+      tick();
+    });
+  }
+
+  function enqueuePauseTransition(task: () => Promise<void>): Promise<void> {
+    const run = pauseTransition.then(task, task);
+    pauseTransition = run.catch(() => undefined);
+    return run;
+  }
+
+  function pauseBatch(): Promise<void> {
+    if (!isRunning.value || isPaused.value) return Promise.resolve();
+
+    // Flip the UI first so the queue cannot start another file while the
+    // native pause command is in flight.
+    isPaused.value = true;
+    pausedAtMs = Date.now();
+    statusMessage.value = 'Pausing alignment safely…';
+    addLog('Pause requested — freezing the active step without discarding data.', 'info');
+
+    return enqueuePauseTransition(async () => {
+      // A resume or stop may have arrived before this task ran.
+      if (!isPaused.value) return;
+
+      try {
+        const suspended = await pauseAlign();
+        if (!isPaused.value || isAborted.value) {
+          // Resume/stop won the race after the native call started: thaw the
+          // worker so it can never be left frozen in the background.
+          await resumeAlign().catch(() => false);
+          return;
+        }
+        statusMessage.value = suspended
+          ? 'Paused — the engine is frozen in place. Resume continues from the exact point.'
+          : 'Paused — the queue is waiting at a safe point.';
+        addLog(
+          suspended
+            ? 'Engine frozen in place. All partial work is preserved.'
+            : 'Queue paused at the file boundary.',
+          'success',
+        );
+      } catch (error) {
+        if (!isPaused.value || isAborted.value) return;
+        // Even if the OS freeze is unavailable, the queue still stops safely at
+        // the next file boundary; nothing is restarted or discarded.
+        statusMessage.value = 'Paused — the queue will stop at the next safe point.';
+        addLog(`Engine could not be frozen mid-step; pausing at the next boundary. ${messageOf(error)}`, 'warn');
+      }
+    });
+  }
+
+  function resumeBatch(): Promise<void> {
+    if (!isRunning.value || !isPaused.value) return Promise.resolve();
+
+    statusMessage.value = 'Resuming alignment…';
+    return enqueuePauseTransition(async () => {
+      if (!isPaused.value) return;
+
+      try {
+        const resumed = await resumeAlign();
+        if (!isPaused.value) return;
+        if (pausedAtMs > 0) {
+          runStartedAt.value += Date.now() - pausedAtMs;
+        }
+        pausedAtMs = 0;
+        isPaused.value = false;
+        addLog(
+          resumed
+            ? 'Alignment resumed exactly where it paused.'
+            : 'Queue resumed.',
+          'success',
+        );
+      } catch (error) {
+        pausedAtMs = 0;
+        isPaused.value = false;
+        errorMessage.value = `Could not resume the alignment engine: ${messageOf(error)}`;
+        addLog(errorMessage.value, 'error');
+        // A frozen worker that cannot be thawed would leave the batch hanging.
+        // Stopping preserves every surah that was already committed.
+        stopBatch();
+      }
+    });
+  }
+
   function stopBatch() {
+    isPaused.value = false;
+    pausedAtMs = 0;
     isAborted.value = true;
-    stopAlign().catch(error => addLog(`Could not stop alignment: ${messageOf(error)}`, 'warn'));
+    // Thaw before the force-kill so even a suspended worker is guaranteed to
+    // terminate; stop_align still runs if resuming reports an error.
+    resumeAlign()
+      .catch(() => false)
+      .finally(() => {
+        stopAlign().catch(error => addLog(`Could not stop alignment: ${messageOf(error)}`, 'warn'));
+      });
     abortRunning?.(new Error('Stopped by user'));
     cleanupListeners();
 
@@ -432,12 +545,30 @@ export function useAlignmentRunner(
           return;
         }
 
+        // A pause requested during timestamp normalization holds here, before
+        // the engine is dispatched, so the file starts only after resume.
+        await waitWhilePaused();
+        if (isAborted.value) {
+          cleanupListeners();
+          return;
+        }
+
         statusMessage.value = 'Launching alignment engine…';
         await runAlign({
           audio_path: audioPath,
           fast: fastMode.value,
           qiraat: normalizeRiwayahKey(selectedRiwayah.value).toLowerCase(),
         });
+
+        // Covers the tiny window where pause landed while the worker was still
+        // starting. The transition queue keeps this from racing a resume/stop.
+        if (isPaused.value && !isAborted.value) {
+          await enqueuePauseTransition(async () => {
+            if (!isPaused.value || isAborted.value) return;
+            await pauseAlign().catch(() => false);
+            if (!isPaused.value) await resumeAlign().catch(() => false);
+          });
+        }
 
         await completion;
       } catch (error) {
@@ -482,14 +613,51 @@ export function useAlignmentRunner(
           }
           // Non-strict: the engine's own output is repaired/skipped word by word
           // instead of being rejected as a whole.
-          const ingested = projectStore.loadAlignedSurah(event.result, audioPath, getAudioStreamUrl(audioPath));
+          const ingested = projectStore.loadAlignedSurah(
+            event.result,
+            audioPath,
+            getAudioStreamUrl(audioPath),
+            undefined,
+            false,
+            { autosave: false },
+          );
           if (!ingested) {
             throw new Error('Alignment result contained no usable surah data.');
           }
           for (const warning of ingested.warnings) addLog(warning, 'warn');
 
+          // Commit the finished audio immediately, before the optional
+          // per-surah MP3 split. A crash or close during post-processing can
+          // then never lose the alignment result itself.
+          currentStage.value = 'completed';
+          progressPercent.value = 100;
+          statusMessage.value = 'Saving aligned surahs…';
+          const saved = await projectStore.saveActiveProject();
+          if (isAborted.value) return;
+
+          const queueItem = filesQueue.value[currentQueueIndex.value];
+          const surahNumbers = ingested.surahs
+            .map(surah => surah.surah_number)
+            .filter((num): num is number => typeof num === 'number');
+          const markCommitted = () => {
+            if (queueItem) {
+              queueItem.completedSurahs = [
+                ...new Set([...(queueItem.completedSurahs ?? []), ...surahNumbers]),
+              ];
+            }
+            const label = surahNumbers.length === 1
+              ? `Surah ${surahNumbers[0]}`
+              : `${surahNumbers.length} surahs`;
+            addLog(`${label} saved to the project.`, 'success');
+          };
+          if (saved) markCommitted();
+          else addLog('Alignment finished, but this audio could not be saved yet. It will retry before the batch ends.', 'warn');
+
           if (ingested.surahs.length > 1) {
             statusMessage.value = 'Splitting audio into per-surah MP3 files…';
+            // The split owns its own save (only when it actually changed
+            // surah audio), so the pre-split save above remains the durable
+            // checkpoint if splitting is interrupted.
             await projectStore.splitSharedSurahAudio(msg => { statusMessage.value = msg; })
               .then(count => {
                 if (count > 0) addLog(`Split audio into ${count} individual surah MP3 files.`, 'success');
@@ -497,16 +665,22 @@ export function useAlignmentRunner(
               .catch(error => addLog(`Audio split skipped: ${messageOf(error)}`, 'warn'));
           }
 
-          currentStage.value = 'completed';
-          progressPercent.value = 100;
-          statusMessage.value = 'Alignment complete!';
-          projectStore.saveActiveProject()
-            .then(() => addLog('Project saved.', 'success'))
-            .catch(error => addLog(`Could not save project: ${messageOf(error)}`, 'error'));
+          // `isDirty` is the source of truth: a failed pre-split save may
+          // still have been recovered by the split's own save.
+          const persisted = !projectStore.isDirty.value;
+          if (persisted && !saved) markCommitted();
+          if (!persisted) {
+            addLog('This audio is in the project but not on disk yet. It will retry before the batch ends.', 'warn');
+          }
+          statusMessage.value = persisted ? 'Alignment complete!' : 'Alignment complete — save pending.';
           projectStore.currentTab.value = 'studio';
         }
 
         function handleProgressEvent(data: AlignmentProgressEvent) {
+          // Events already queued before the process froze must not overwrite
+          // the paused status text.
+          if (isPaused.value) return;
+
           const message = typeof data.message === 'string' && data.message.length > 0 ? data.message : '';
           if (message.length > 0) statusMessage.value = message;
 
@@ -582,9 +756,15 @@ export function useAlignmentRunner(
           currentStage.value = 'loading';
           progressPercent.value = 0;
           speedX.value = 0;
+          isPaused.value = false;
+          pausedAtMs = 0;
           statusMessage.value = 'Preparing alignment…';
 
           for (let index = 0; index < filesQueue.value.length; index++) {
+            if (isAborted.value) break;
+            // A paused batch holds here, between files. The active file (if
+            // any) is frozen separately at the OS level by pauseBatch().
+            await waitWhilePaused();
             if (isAborted.value) break;
 
             currentQueueIndex.value = index;
@@ -596,6 +776,7 @@ export function useAlignmentRunner(
               }
 
               item.status = 'aligning';
+              item.completedSurahs = undefined;
               currentStage.value = 'loading';
               progressPercent.value = 0;
               speedX.value = 0;
@@ -617,6 +798,14 @@ export function useAlignmentRunner(
             }
           }
 
+          // A pause requested right as the last file finished must not leave
+          // the warm worker frozen after the batch is over.
+          if (isPaused.value) {
+            isPaused.value = false;
+            pausedAtMs = 0;
+            await resumeAlign().catch(() => false);
+          }
+
           isRunning.value = false;
           if (isAborted.value) return;
 
@@ -631,9 +820,15 @@ export function useAlignmentRunner(
             addLog(errorMessage.value, 'error');
           }
 
-          projectStore.saveActiveProject()
-            .then(() => addLog('Project saved.', 'success'))
-            .catch(error => addLog(`Could not save project: ${messageOf(error)}`, 'error'));
+          // Each finished audio was already saved. This is only a safety net
+          // for edits that happened after the last commit or a failed save.
+          if (projectStore.isDirty.value) {
+            projectStore.saveActiveProject()
+              .then(saved => {
+                if (saved) addLog('Project saved.', 'success');
+              })
+              .catch(error => addLog(`Could not save project: ${messageOf(error)}`, 'error'));
+          }
 
           if (filesQueue.value.length === 1 && added === 1 && onSingleSuccessCallback) {
             setTimeout(() => {
@@ -683,6 +878,7 @@ export function useAlignmentRunner(
           scannedFiles,
           scannedTotalBytes,
           queueTotalBytes,
+          isPaused,
           startElapsedTimer,
           stopElapsedTimer,
           addLog,
@@ -694,6 +890,8 @@ export function useAlignmentRunner(
           removeQueueItem,
           clearQueue,
           stopBatch,
+          pauseBatch,
+          resumeBatch,
           startFilesAlignmentQueue,
           startDirAlignment,
           cleanup,

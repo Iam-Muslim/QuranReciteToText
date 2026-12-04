@@ -72,6 +72,8 @@ struct EngineGlobalState {
     worker_seq: AtomicU64,
     ready: AtomicBool,
     installing: AtomicBool,
+    /// True while the active alignment process is frozen (OS-level suspend).
+    paused: AtomicBool,
     progress: Mutex<u8>,
     python_exe: Mutex<String>,
     status_message: Mutex<String>,
@@ -85,6 +87,7 @@ lazy_static! {
         worker_seq: AtomicU64::new(1),
         ready: AtomicBool::new(false),
         installing: AtomicBool::new(false),
+        paused: AtomicBool::new(false),
         progress: Mutex::new(0),
         python_exe: Mutex::new(String::new()),
         status_message: Mutex::new("Engine uninitialized".to_string()),
@@ -2000,7 +2003,135 @@ fn extract_json_payload(stdout_buffer: &str) -> Result<serde_json::Value, String
     Err("Aligner script returned no JSON output".to_string())
 }
 
+/// Freezes or thaws every thread in the running alignment worker.
+///
+/// Pausing at the OS level is the only way to stop the engine at *any* point
+/// (VAD, ASR, CTC alignment, Quran matching or model warm-up) without losing
+/// partial state: the Python process keeps its memory, models and in-flight
+/// computations untouched, and simply continues when resumed.
+#[cfg(target_os = "windows")]
+fn set_process_suspended(pid: u32, suspend: bool) -> Result<(), String> {
+    use std::ffi::c_void;
+
+    type Handle = *mut c_void;
+    const PROCESS_SUSPEND_RESUME: u32 = 0x0800;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> Handle;
+        fn CloseHandle(handle: Handle) -> i32;
+    }
+
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtSuspendProcess(process_handle: Handle) -> i32;
+        fn NtResumeProcess(process_handle: Handle) -> i32;
+    }
+
+    unsafe {
+        let handle = OpenProcess(PROCESS_SUSPEND_RESUME, 0, pid);
+        if handle.is_null() {
+            return Err(format!(
+                "Could not open the alignment process (PID {}): {}",
+                pid,
+                std::io::Error::last_os_error()
+            ));
+        }
+        let status = if suspend {
+            NtSuspendProcess(handle)
+        } else {
+            NtResumeProcess(handle)
+        };
+        let _ = CloseHandle(handle);
+        if status < 0 {
+            return Err(format!(
+                "Could not {} the alignment process (NTSTATUS 0x{:08X}).",
+                if suspend { "pause" } else { "resume" },
+                status as u32
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn set_process_suspended(pid: u32, suspend: bool) -> Result<(), String> {
+    let signal = if suspend {
+        libc::SIGSTOP
+    } else {
+        libc::SIGCONT
+    };
+    let result = unsafe { libc::kill(pid as libc::pid_t, signal) };
+    if result != 0 {
+        return Err(format!(
+            "Could not {} the alignment process (PID {}): {}",
+            if suspend { "pause" } else { "resume" },
+            pid,
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "windows", unix)))]
+fn set_process_suspended(_pid: u32, _suspend: bool) -> Result<(), String> {
+    Err("Pause and resume are not supported on this platform.".to_string())
+}
+
+fn active_worker_pid(worker: &WarmWorker) -> Option<u32> {
+    let lock = lock_or_recover!(worker.child);
+    lock.as_ref().map(|child| child.id())
+}
+
+/// Pauses the currently running alignment job in place.
+///
+/// Returns `Ok(false)` when no job is active (for example between two queued
+/// files); the frontend then simply holds the queue before starting the next
+/// file. `Ok(true)` means the worker process is frozen.
+pub fn pause_engine() -> Result<bool, String> {
+    let worker = lock_or_recover!(STATE.worker).clone();
+    let Some(worker) = worker else {
+        return Ok(false);
+    };
+    if !worker.shared.active_job.load(Ordering::Acquire) {
+        return Ok(false);
+    }
+    if STATE.paused.swap(true, Ordering::AcqRel) {
+        return Ok(true);
+    }
+
+    let Some(pid) = active_worker_pid(&worker) else {
+        STATE.paused.store(false, Ordering::Release);
+        return Ok(false);
+    };
+
+    if let Err(error) = set_process_suspended(pid, true) {
+        STATE.paused.store(false, Ordering::Release);
+        return Err(error);
+    }
+    Ok(true)
+}
+
+/// Thaws the alignment worker after [`pause_engine`]. Safe to call repeatedly.
+pub fn resume_engine() -> Result<bool, String> {
+    if !STATE.paused.swap(false, Ordering::AcqRel) {
+        return Ok(false);
+    }
+
+    let worker = lock_or_recover!(STATE.worker).clone();
+    let Some(worker) = worker else {
+        return Ok(false);
+    };
+    let Some(pid) = active_worker_pid(&worker) else {
+        return Ok(false);
+    };
+
+    set_process_suspended(pid, false)?;
+    Ok(true)
+}
+
 fn kill_worker_process(worker: &WarmWorker) {
+    STATE.paused.store(false, Ordering::Release);
     worker.shared.cancelled.store(true, Ordering::Release);
     worker.shared.active_job.store(false, Ordering::Release);
     *lock_or_recover!(worker.stdin) = None;
@@ -2458,6 +2589,7 @@ pub fn run_alignment(
 // ── Stop / cleanup ────────────────────────────────────────────────────────────
 
 pub fn stop_engine() {
+    STATE.paused.store(false, Ordering::Release);
     let worker_opt = {
         let mut slot = lock_or_recover!(STATE.worker);
         slot.take()

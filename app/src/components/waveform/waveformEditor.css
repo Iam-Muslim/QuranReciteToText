@@ -149,7 +149,7 @@
     gap: 3px;
   }
 
-  .zoom-slider {
+  .waveform-editor:not(.is-web) .zoom-slider {
     display: none;
   }
 }
@@ -1162,6 +1162,23 @@ html[data-theme='light'] .divider-time-tooltip {
   .zoom-cluster {
     display: none !important;
   }
+  /* Web mobile keeps the zoom slider on this same row. The previous/next
+     ayah buttons give up their space instead of forcing a second line. */
+  .waveform-editor.is-web .prev-ayah-btn,
+  .waveform-editor.is-web .next-ayah-btn {
+    display: none;
+  }
+  .waveform-editor.is-web .zoom-cluster {
+    display: flex !important;
+    flex: 0 1 64px;
+    min-width: 40px;
+    max-width: 64px;
+  }
+  .waveform-editor.is-web .zoom-slider {
+    display: block;
+    width: 100%;
+    min-width: 0;
+  }
   .bar-btn,
   .bar-play-btn {
     min-width: 30px;
@@ -1207,5 +1224,10 @@ html[data-theme='light'] .divider-time-tooltip {
   .stepper-val {
     min-width: 24px;
     font-size: 9px;
+  }
+  .waveform-editor.is-web .zoom-cluster {
+    flex-basis: 48px;
+    min-width: 36px;
+    max-width: 48px;
   }
 }

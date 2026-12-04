@@ -66,6 +66,24 @@ export async function stopAlign(): Promise<void> {
 }
 
 /**
+ * Freezes the running alignment worker exactly where it is (VAD, ASR, CTC or
+ * matching). The engine keeps all partial state in memory and continues from
+ * the same point on resume.
+ *
+ * Returns false when the engine is between files; the caller should then hold
+ * the batch queue instead of suspending the (idle) worker.
+ */
+export async function pauseAlign(): Promise<boolean> {
+  const invoke = await getInvoke();
+  return invoke<boolean>('pause_align');
+}
+
+export async function resumeAlign(): Promise<boolean> {
+  const invoke = await getInvoke();
+  return invoke<boolean>('resume_align');
+}
+
+/**
  * True when the local alignment engine (Python + models) is installed.
  * Import-Timing workflows work fully without it.
  */

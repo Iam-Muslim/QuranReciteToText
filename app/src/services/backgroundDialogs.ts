@@ -8,9 +8,13 @@ export interface BackgroundDialogEntry {
   subtitle: string;
   percent: number | null;
   status: BackgroundDialogStatus;
+  /** True while the task is safely paused but still active. */
+  paused?: boolean;
   canStop?: boolean;
   onRestore: () => void;
   onStop?: () => void;
+  /** Toggles pause/resume for tasks that support being frozen in place. */
+  onTogglePause?: () => void;
   onDismiss?: () => void;
 }
 
@@ -56,6 +60,14 @@ export function restoreBackgroundDialog(id: string): void {
 export function stopBackgroundDialog(id: string): void {
   const entry = entries.value.find((item) => item.id === id);
   entry?.onStop?.();
+}
+
+/**
+ * Toggles pause/resume for a background task that supports safe in-place pausing.
+ */
+export function toggleBackgroundDialogPause(id: string): void {
+  const entry = entries.value.find((item) => item.id === id);
+  entry?.onTogglePause?.();
 }
 
 /**

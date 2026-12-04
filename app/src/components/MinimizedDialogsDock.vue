@@ -8,7 +8,7 @@
       v-for="item in backgroundDialogs"
       :key="item.id"
       class="bg-dock-card"
-      :class="`status-${item.status}`"
+      :class="[`status-${item.status}`, { 'is-paused': item.paused }]"
       role="status"
       tabindex="0"
       :title="`Click to open ${item.title}`"
@@ -24,6 +24,7 @@
         <div class="bg-dock-ring-inner">
           <Check v-if="item.status === 'done'" :size="14" />
           <AlertTriangle v-else-if="item.status === 'error'" :size="14" />
+          <Pause v-else-if="item.status === 'running' && item.paused" :size="13" />
           <span v-else-if="item.status === 'running'" class="bg-dock-spinner" />
           <Maximize2 v-else :size="13" />
         </div>
@@ -35,6 +36,18 @@
       </div>
 
       <div class="bg-dock-actions" @click.stop>
+        <button
+          v-if="item.status === 'running' && item.onTogglePause"
+          type="button"
+          class="bg-dock-icon"
+          :title="item.paused ? 'Resume' : 'Pause'"
+          :aria-label="item.paused ? 'Resume' : 'Pause'"
+          @click="toggleBackgroundDialogPause(item.id)"
+        >
+          <Play v-if="item.paused" :size="12" />
+          <Pause v-else :size="12" />
+        </button>
+
         <button
           v-if="item.status === 'running' && item.canStop && item.onStop"
           type="button"
@@ -72,12 +85,13 @@
 </template>
 
 <script setup lang="ts">
-import { AlertTriangle, Check, Maximize2, Square, X } from 'lucide-vue-next';
+import { AlertTriangle, Check, Maximize2, Pause, Play, Square, X } from 'lucide-vue-next';
 import {
   backgroundDialogs,
   dismissBackgroundDialog,
   restoreBackgroundDialog,
   stopBackgroundDialog,
+  toggleBackgroundDialogPause,
   type BackgroundDialogEntry,
 } from '../services/backgroundDialogs';
 
@@ -129,6 +143,20 @@ function ringStyle(item: BackgroundDialogEntry): Record<string, string> {
 
 .bg-dock-card.status-error {
   border-color: rgba(248, 113, 113, 0.4);
+}
+
+.bg-dock-card.is-paused {
+  border-color: rgba(245, 158, 11, 0.38);
+}
+
+.bg-dock-card.is-paused .bg-dock-ring {
+  background: conic-gradient(#f59e0b var(--dock-progress, 0%), rgba(255, 255, 255, 0.08) 0);
+  animation: none;
+}
+
+.bg-dock-card.is-paused .bg-dock-ring-inner {
+  color: #fbbf24;
+  animation: none;
 }
 
 .bg-dock-ring {
