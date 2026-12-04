@@ -1,5 +1,12 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { exportCanonicalJson, exportAllCanonicalJson, exportPeaksJson, cleanPhonemes, cleanWordItem } from '../exporters';
+import {
+  exportCanonicalJson,
+  exportAllCanonicalJson,
+  exportAllCanonicalJsonPreview,
+  exportPeaksJson,
+  cleanPhonemes,
+  cleanWordItem,
+} from '../exporters';
 import {
   normalizeHfRepoInput,
   normalizeRawAyahsToStudio,
@@ -192,6 +199,80 @@ describe('Canonical JSON Exporter & Cloud Helpers', () => {
     expect(normalizeHfRepoInput('https://huggingface.co/datasets/MyOrg/my-recitations/tree/main')).toBe('MyOrg/my-recitations');
     expect(normalizeHfRepoInput('user123/dataset456')).toBe('user123/dataset456');
     expect(normalizeHfRepoInput('')).toBe('TheGreatQuran/Quran-recite2text');
+  });
+
+  it('bounds the export-dialog preview for a 114-surah project', () => {
+    const surahs = Array.from({ length: 114 }, (_, index) => ({
+      ...dummySurah,
+      surah_number: index + 1,
+    }));
+    const project: AlignerProject = {
+      project_name: 'Full Mushaf',
+      reciter: 'Test Reciter',
+      app_version: '1.1.0',
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+      settings: { snapping_tolerance_ms: 50, auto_save_interval_s: 30, riwayah: 'Hafs' },
+      surahs,
+    };
+
+    const preview = exportAllCanonicalJsonPreview(project);
+
+    expect(preview.truncated).toBe(true);
+    expect(preview.text).toContain('"total_surahs":114');
+    expect(preview.text).toContain('preview limited to the first 2 of 114 surahs');
+    expect(preview.text).not.toContain('"surah":3,');
+    expect(preview.text.length).toBeLessThan(90_000);
+  });
+
+  it('returns the complete combined JSON when the project is small', () => {
+    const project: AlignerProject = {
+      project_name: 'Small Project',
+      reciter: 'Test Reciter',
+      app_version: '1.1.0',
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+      settings: { snapping_tolerance_ms: 50, auto_save_interval_s: 30, riwayah: 'Hafs' },
+      surahs: [dummySurah],
+    };
+
+    const preview = exportAllCanonicalJsonPreview(project);
+
+    expect(preview.truncated).toBe(false);
+    const parsed = JSON.parse(preview.text) as { total_surahs: number; surahs: unknown[] };
+    expect(parsed.total_surahs).toBe(1);
+    expect(parsed.surahs).toHaveLength(1);
+  });
+
+  it('caps preview characters even when the surah count is small', () => {
+    const longSurah: SurahItem = {
+      ...dummySurah,
+      ayahs: [{
+        ...dummySurah.ayahs[0],
+        segments: [{
+          ...dummySurah.ayahs[0].segments[0],
+          words: [{
+            ...dummySurah.ayahs[0].segments[0].words[0],
+            word: 'ا'.repeat(2_000),
+          }],
+        }],
+      }],
+    };
+    const project: AlignerProject = {
+      project_name: 'Long Surah',
+      reciter: 'Test Reciter',
+      app_version: '1.1.0',
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+      settings: { snapping_tolerance_ms: 50, auto_save_interval_s: 30, riwayah: 'Hafs' },
+      surahs: [longSurah],
+    };
+
+    const preview = exportAllCanonicalJsonPreview(project, { maxChars: 1_000 });
+
+    expect(preview.truncated).toBe(true);
+    expect(preview.text).toContain('preview truncated');
+    expect(preview.text.length).toBeLessThan(1_200);
   });
 
   it('correctly preserves phrases and is_repetition flags on repeated phrases and words', () => {

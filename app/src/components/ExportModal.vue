@@ -338,6 +338,7 @@ import { projectStore } from '../services/projectStore';
 import {
   exportCanonicalJson,
   exportAllCanonicalJson,
+  exportAllCanonicalJsonPreview,
   exportSurahsAsZip,
   downloadFile,
   downloadBlob,
@@ -504,12 +505,28 @@ const fileName = computed(() => {
 
 const canPreview = computed(() =>
   scope.value === 'current' ? Boolean(activeSurah.value) : allMode.value === 'combined');
+const PREVIEW_CHAR_LIMIT = 80_000;
+
+/** Keep the on-screen preview small; a 114-surah document is tens of MB. */
+function clipTextPreview(text: string): string {
+  if (text.length <= PREVIEW_CHAR_LIMIT) return text;
+  return `${text.slice(0, PREVIEW_CHAR_LIMIT)}\n\n… preview truncated. The full file is generated when you copy or download.`;
+}
+
 const preview = computed(() => {
+  if (scope.value === 'current') {
+    return activeSurah.value ? clipTextPreview(exportCanonicalJson(activeSurah.value)) : '';
+  }
+  return exportAllCanonicalJsonPreview(project.value).text;
+});
+
+/** The complete document, built only when the user copies or downloads. */
+function buildFullExportJson(): string {
   if (scope.value === 'current') {
     return activeSurah.value ? exportCanonicalJson(activeSurah.value) : '';
   }
   return exportAllCanonicalJson(project.value);
-});
+}
 const previewLabel = computed(() => {
   if (scope.value === 'current') return activeSurah.value ? `Surah ${String(activeSurah.value.surah_number).padStart(3, '0')}.json` : 'No active surah';
   return allMode.value === 'zip' ? 'Dataset ZIP' : 'Combined project JSON';
@@ -524,7 +541,9 @@ function setAllMode(next: 'combined' | 'zip') {
 
 async function copyPreview() {
   if (!canPreview.value) return;
-  await navigator.clipboard.writeText(preview.value);
+  // Yield first so the button state paints before a large document is built.
+  await new Promise<void>(resolve => setTimeout(resolve, 0));
+  await navigator.clipboard.writeText(buildFullExportJson());
   copied.value = true;
   setTimeout(() => { copied.value = false; }, 1500);
 }
@@ -682,9 +701,11 @@ async function handleDownload() {
   if (isExporting.value) return;
   isExporting.value = true;
   try {
+    // Let the "Packaging…" state paint before serializing a full mushaf.
+    await new Promise<void>(resolve => setTimeout(resolve, 0));
     if (scope.value === 'all' && allMode.value === 'zip') {
       downloadBlob(await exportSurahsAsZip(project.value), fileName.value);
-    } else if (!(await saveJson(preview.value, fileName.value))) {
+    } else if (!(await saveJson(buildFullExportJson(), fileName.value))) {
       return;
     }
     close();

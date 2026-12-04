@@ -187,16 +187,57 @@ export function exportCanonicalJson(surah: SurahItem, minify: boolean = true): s
   return minify ? JSON.stringify(doc) : JSON.stringify(doc, null, 2);
 }
 
-export function exportAllCanonicalJson(project: AlignerProject, minify: boolean = true): string {
-  const surahs = (project.surahs || []).map(canonicalSurahDocument);
-  const doc = {
+function buildCombinedDocument(
+  project: AlignerProject,
+  surahs: SurahItem[],
+  totalSurahs: number = surahs.length,
+) {
+  return {
     project_name: project.project_name,
     reciter: project.reciter,
     ...(project.settings?.riwayah ? { riwayah: project.settings.riwayah } : {}),
-    total_surahs: surahs.length,
-    surahs,
+    total_surahs: totalSurahs,
+    surahs: surahs.map(canonicalSurahDocument),
   };
+}
+
+export function exportAllCanonicalJson(project: AlignerProject, minify: boolean = true): string {
+  const doc = buildCombinedDocument(project, project.surahs || []);
   return minify ? JSON.stringify(doc) : JSON.stringify(doc, null, 2);
+}
+
+export interface CanonicalPreview {
+  text: string;
+  truncated: boolean;
+}
+
+/**
+ * Bounded preview for the export dialog. A full mushaf holds tens of thousands
+ * of words; serializing and rendering all of them inside a <pre> blocks the
+ * WebView before the dialog can even paint. Keep the real total_surahs but show
+ * only the first few surahs. The complete document is still produced by
+ * exportAllCanonicalJson() when the user copies or downloads.
+ */
+export function exportAllCanonicalJsonPreview(
+  project: AlignerProject,
+  options: { maxSurahs?: number; maxChars?: number } = {},
+): CanonicalPreview {
+  const maxSurahs = Math.max(1, options.maxSurahs ?? 2);
+  const maxChars = Math.max(1_000, options.maxChars ?? 80_000);
+  const surahs = project.surahs || [];
+  const sampleSurahs = surahs.slice(0, maxSurahs);
+  // Same document builder as the real export, so the preview shape cannot drift.
+  const text = JSON.stringify(buildCombinedDocument(project, sampleSurahs, surahs.length));
+  if (sampleSurahs.length >= surahs.length && text.length <= maxChars) {
+    return { text, truncated: false };
+  }
+  const reason = sampleSurahs.length < surahs.length
+    ? `… preview limited to the first ${sampleSurahs.length} of ${surahs.length} surahs.`
+    : '… preview truncated.';
+  return {
+    text: `${text.slice(0, maxChars)}\n\n${reason} The full file is generated when you copy or download.`,
+    truncated: true,
+  };
 }
 
 function manifestEntry(project: AlignerProject, folder: string, audioFormat: string) {
