@@ -49,7 +49,7 @@
 
 ---
 
-Fast, offline Quranic forced alignment on **CPU** powered by **Zipformer INT8 ONNX** (`zipformer_p_arabic_v3.int8.onnx`) and **Silero VAD**. Aligns any recitation audio or video down to **word-level and letter/phoneme-level timestamps**—built for **word-by-word Mushaf highlighting** and **making reciter training datasets**.
+Fast, offline Quran Karim forced alignment on **CPU** powered by **Zipformer INT8 ONNX** (`zipformer_p_arabic_v3.int8.onnx`) and **Silero VAD**. Aligns any recitation audio or video down to **word-level and letter/phoneme-level timestamps**—built for **word-by-word Mushaf highlighting** and **making reciter training datasets**.
 
 ## Aligner Studio (Web & Desktop)
 
@@ -218,3 +218,5 @@ Before viewing, using, distributing, or modifying any part of this repository, y
 - [Qiraat Mapping](https://github.com/Iam-Muslim/ReciteQuran/pull/5)   
 - Projects using this pipeline: [QuranCaption](https://github.com/zonetecde/QuranCaption) &bull; [Qalun-Timing](https://github.com/Jawad18750/qalun-timing)
 - Acoustic Model: [zipformer_p-arabic-v3](https://huggingface.co/Quran-Lab/zipformer_p-arabic-v3) (`zipformer_p_arabic_v3.int8.onnx`) at [Quranlab.ai](https://quranlab.ai)
+
+- Editor App is built with mostly reference to codes of  [QuranCaption](https://github.com/zonetecde/QuranCaption) which is coded by Brother Rayane <3
