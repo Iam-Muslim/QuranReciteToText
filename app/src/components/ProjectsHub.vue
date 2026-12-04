@@ -1296,15 +1296,49 @@ async function testHfConnection() {
     hfConfigError.value = 'Please provide a Hugging Face repository name.';
     return;
   }
+
+  let normalized: string;
+  try {
+    normalized = normalizeHfRepoInput(raw);
+  } catch (err) {
+    hfTestOk.value = false;
+    hfTestMessage.value = errorMessage(err);
+    return;
+  }
+  if (!normalized.includes('/')) {
+    hfTestOk.value = false;
+    hfTestMessage.value = 'Repository format must be "username/repository-name".';
+    return;
+  }
+
   hfTesting.value = true;
   try {
-    const status = await verifyHfConnection(raw, hfTokenInput.value.trim());
-    hfTestOk.value = status.ok;
-    hfTestMessage.value = !status.ok
-      ? (status.error ?? 'Connection failed.')
-      : status.repoExists
-        ? `Connected as ${status.user || 'your account'} — dataset found.`
-        : `Connected as ${status.user || 'your account'} — dataset will be created on first publish.`;
+    const token = hfTokenInput.value.trim();
+    // Test exactly the repository typed above. A missing token only means
+    // "public read probe"; the token check is skipped, not failed.
+    const status = await verifyHfConnection(
+      normalized,
+      token,
+      undefined,
+      { requireToken: false },
+    );
+    const target = status.repo || normalized;
+    if (!status.ok) {
+      hfTestOk.value = false;
+      hfTestMessage.value = status.error ?? 'Connection failed.';
+      return;
+    }
+    if (!status.repoExists) {
+      hfTestOk.value = false;
+      hfTestMessage.value = token
+        ? `Connected as ${status.user || 'your account'}, but dataset "${target}" does not exist yet. It will be created on first publish.`
+        : `Dataset "${target}" was not found, or it is private. Add a write token to create or access it.`;
+      return;
+    }
+    hfTestOk.value = true;
+    hfTestMessage.value = token
+      ? `Connected as ${status.user || 'your account'} — dataset "${target}" found.`
+      : `Dataset "${target}" is public and reachable. No token is needed to browse it; add a write token before publishing.`;
   } catch (err) {
     hfTestOk.value = false;
     hfTestMessage.value = errorMessage(err);
@@ -1320,7 +1354,13 @@ function saveHfSettings() {
     hfConfigError.value = 'Please provide a Hugging Face repository name.';
     return;
   }
-  const normalized = normalizeHfRepoInput(raw);
+  let normalized: string;
+  try {
+    normalized = normalizeHfRepoInput(raw);
+  } catch (err) {
+    hfConfigError.value = errorMessage(err);
+    return;
+  }
   if (!normalized.includes('/')) {
     hfConfigError.value = 'Repository format must be "username/repository-name".';
     return;
@@ -1333,6 +1373,12 @@ function saveHfSettings() {
   setHfRepo(normalized);
   setHfToken(token);
   currentHfRepo.value = getHfRepo();
+  // Drop the previous dataset's cards before loading the new repository.
+  // Otherwise a missing/empty dataset can look like it still contains the
+  // old default dataset's projects.
+  cloudProjects.value = [];
+  cloudProjectsLoaded.value = false;
+  cloudFetchError.value = '';
   showHfSettingsModal.value = false;
   showToast('Dataset configuration updated!');
   fetchCloudProjects();
