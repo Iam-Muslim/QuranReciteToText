@@ -72,7 +72,7 @@
 
     <!-- Desktop-only overlays (unmounted on mobile browser) -->
     <template v-if="isTauri">
-      <UpdateModal ref="updateModalRef" />
+      <UpdateModal ref="updateModalRef" @setup-closed="maybePromptAppUpdate" />
       <CommandPalette 
         @open-export-modal="exportModalRef?.open()" 
         @open-alignment-modal="alignmentModalRef?.open()" 
@@ -138,6 +138,8 @@ const exportModalRef = ref<InstanceType<typeof ExportModal> | null>(null);
 const alignmentModalRef = ref<InstanceType<typeof AlignmentModal> | null>(null);
 const updateModalRef = ref<InstanceType<typeof UpdateModal> | null>(null);
 let startupUpdateTimer: ReturnType<typeof setTimeout> | null = null;
+const FOCUS_RECHECK_INTERVAL_MS = 30 * 60 * 1000;
+let lastUpdateCheckAt = 0;
 
 /** Opened by the Rust side once Python setup is confirmed missing. */
 function openEngineSetup() {
@@ -150,6 +152,22 @@ function maybePromptAppUpdate() {
   if (updateModalRef.value?.isOpen()) return;
   versionService.markAutoPrompted();
   updateModalRef.value?.open('app_update');
+}
+
+/**
+ * Desktop apps are often left open for days. Re-check when the window becomes
+ * visible again (throttled) so a release published mid-session is noticed
+ * without waiting for the 4-hour background poll.
+ */
+function recheckForUpdatesOnFocus() {
+  if (!isTauri || document.visibilityState !== 'visible') return;
+  if (updateModalRef.value?.isOpen()) return;
+  const state = versionService.updateState.value;
+  if (state === 'downloading' || state === 'installing' || state === 'done') return;
+  const now = Date.now();
+  if (now - lastUpdateCheckAt < FOCUS_RECHECK_INTERVAL_MS) return;
+  lastUpdateCheckAt = now;
+  void versionService.checkForUpdates({ silent: true }).then(() => maybePromptAppUpdate());
 }
 
 watch(
@@ -182,27 +200,26 @@ onMounted(async () => {
     versionService.startBackgroundPolling();
     window.addEventListener('keydown', handleGlobalKeydown);
     window.addEventListener('quran-open-setup', openEngineSetup);
+    window.addEventListener('focus', recheckForUpdatesOnFocus);
+    document.addEventListener('visibilitychange', recheckForUpdatesOnFocus);
 
     try {
       const { invoke } = await import('@tauri-apps/api/core');
       const isInstalled = await invoke<boolean>('is_engine_installed');
       if (!isInstalled) {
         updateModalRef.value?.open('app_init');
-      } else {
-        await versionService.resolveCurrentVersion();
-        await versionService.syncWindowTitle();
-        startupUpdateTimer = setTimeout(() => {
-          startupUpdateTimer = null;
-          void versionService.checkForUpdates({ silent: true }).then(() => maybePromptAppUpdate());
-        }, 1200);
       }
     } catch (error) {
       console.warn('Engine install check failed:', error);
-      startupUpdateTimer = setTimeout(() => {
-        startupUpdateTimer = null;
-        void versionService.init().then(() => maybePromptAppUpdate());
-      }, 1200);
     }
+
+    // App updates must never depend on the Python engine being installed.
+    // Users who are still completing setup also need update notifications.
+    startupUpdateTimer = setTimeout(() => {
+      startupUpdateTimer = null;
+      lastUpdateCheckAt = Date.now();
+      void versionService.init().then(() => maybePromptAppUpdate());
+    }, 1200);
   }
 });
 
@@ -218,6 +235,8 @@ onUnmounted(() => {
   versionService.stopBackgroundPolling();
   window.removeEventListener('keydown', handleGlobalKeydown);
   window.removeEventListener('quran-open-setup', openEngineSetup);
+  window.removeEventListener('focus', recheckForUpdatesOnFocus);
+  document.removeEventListener('visibilitychange', recheckForUpdatesOnFocus);
 });
 
 function handleWordContextMenu(e: MouseEvent | TouchEvent, word: AlignedWord) {

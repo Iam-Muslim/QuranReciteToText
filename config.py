@@ -15,7 +15,7 @@ PROJECT_ROOT = Path(__file__).parent.absolute()
 DATA_PATH = PROJECT_ROOT / "data"
 
 ONNX_DIR = DATA_PATH / "onnx"
-MODEL_DIR = Path(os.environ.get("QC_WORD_TIMING_MODEL_DIR", ONNX_DIR))
+MODEL_DIR = Path(os.environ.get("QRT_MODEL_DIR", ONNX_DIR))
 DEFAULT_MODEL_PATH = str(MODEL_DIR / "zipformer_p_arabic_v3.int8.onnx")
 DEFAULT_SILERO_PATH = str(MODEL_DIR / "silero_vad_half.onnx")
 DEFAULT_TOKENS_PATH = str(ONNX_DIR / "tokens.txt")
@@ -24,6 +24,7 @@ DEFAULT_REF_NORM_PH_PATH = str(DATA_PATH / "ref_norm_ph.txt")
 DEFAULT_PH_INDEX_PATH = str(DATA_PATH / "ph_index.npy")
 DEFAULT_OUTPUT_DIR = str(PROJECT_ROOT / "output")
 EXPORT_ALL_ARTIFACTS: bool = True
+ENABLE_LETTER_TIMING: bool = True
 
 
 # ==============================================================================
@@ -103,7 +104,7 @@ DETECTOR_MIN_PHONEMES: int = 12             # Minimum phonemes required to trigg
 # ==============================================================================
 # Blank prior in the trellis (measured 9-surah / 3,821-word sweep: 4.0 paired with
 # 6.375-frame lookahead and held-blank attribution gives lowest overall MAE of 82.6 ms).
-CTC_BLANK_PENALTY: float = float(os.environ.get("QC_BLANK_PENALTY", 4.0))
+CTC_BLANK_PENALTY: float = 4.0
 
 # Acoustic anchor of an emitted CTC frame (the "lookahead delay").
 # The engine pushes a T_LEN window (61 fbank = 610 ms) every CHUNK_LEN step (48 fbank),
@@ -125,17 +126,11 @@ LOOKAHEAD_OFFSET_FRAMES: float = (
 )
 # Manual override in 40 ms encoder frames (None = use the geometric anchor above).
 # Positive = subtract more delay (shift every acoustic timestamp earlier).
-# QC_LOOKAHEAD_FRAMES lets the benchmark sweep the anchor without editing this file.
-LOOKAHEAD_OFFSET_OVERRIDE_FRAMES: Optional[float] = (
-    float(os.environ["QC_LOOKAHEAD_FRAMES"]) if os.environ.get("QC_LOOKAHEAD_FRAMES") else None
-)
+LOOKAHEAD_OFFSET_OVERRIDE_FRAMES: Optional[float] = None
 
 # Blank attribution inside the CTC trellis path (on by default so trailing blanks belong
-# to the preceding phoneme until the next phoneme onset, preventing ~175 ms early word ends;
-# set QC_HELD_ATTR=0 to preserve raw emitted phoneme end times).
-CTC_HELD_BLANK_ATTRIBUTION: bool = (
-    os.environ.get("QC_HELD_ATTR", "1") != "0"
-)
+# to the preceding phoneme until the next phoneme onset, preventing ~175 ms early word ends).
+CTC_HELD_BLANK_ATTRIBUTION: bool = True
 
 PAUSE_OVERLAP_MIN_S: float = 0.06            # minimum overlap to bind a gap to a VAD pause
 PAUSE_MATCH_MIN_DURATION_S: float = 0.15     # ... or the pause is at least this long

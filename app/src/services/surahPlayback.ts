@@ -440,6 +440,14 @@ function shiftWord(word: AlignedWord, offset: number): AlignedWord {
           }),
         }
       : {}),
+    ...(Array.isArray(word.letters)
+      ? {
+          letters: word.letters.map(([idx, lStartRaw, lEndRaw]) => {
+            const lStart = Math.max(0, roundMs(lStartRaw - offset));
+            return [idx, lStart, Math.max(lStart, roundMs(lEndRaw - offset))];
+          }),
+        }
+      : {}),
   };
 }
 

@@ -1463,7 +1463,7 @@ fn get_app_data_models_dir(app_handle: &AppHandle) -> Result<PathBuf, String> {
     Ok(app_data.join("models"))
 }
 
-/// Returns a directory override for `QC_WORD_TIMING_MODEL_DIR` when models live in `app_data/models`
+/// Returns a directory override for `QRT_MODEL_DIR` when models live in `app_data/models`
 /// rather than the bundled `project_root/data/onnx`.
 fn resolve_model_dir_override(app_handle: &AppHandle, project_root: &Path) -> Option<PathBuf> {
     let bundled_onnx = project_root.join("data").join("onnx");
@@ -2236,7 +2236,7 @@ fn build_worker_command(
     cmd.env("PYTHONPATH", &python_path);
     cmd.env("QURAN_PROJECT_ROOT", project_root.to_string_lossy().as_ref());
     if let Some(ref model_dir) = model_dir_override {
-        cmd.env("QC_WORD_TIMING_MODEL_DIR", model_dir.to_string_lossy().as_ref());
+        cmd.env("QRT_MODEL_DIR", model_dir.to_string_lossy().as_ref());
     }
     cmd.env("OMP_WAIT_POLICY", "PASSIVE");
     cmd.env("KMP_BLOCKTIME", "0");
@@ -2393,6 +2393,7 @@ pub fn run_alignment(
     audio_path: Option<String>,
     fast: bool,
     qiraat: Option<String>,
+    letter_timing: Option<bool>,
 ) -> Result<(), String> {
     let audio_path = audio_path.ok_or("audio_path must be provided.")?;
     let qiraat_clean = qiraat
@@ -2423,6 +2424,7 @@ pub fn run_alignment(
         "audio_path": audio_path,
         "fast": fast,
         "qiraat": qiraat_clean,
+        "letters": letter_timing.unwrap_or(true),
     })
     .to_string()
         + "\n";

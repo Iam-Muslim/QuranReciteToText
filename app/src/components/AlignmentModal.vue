@@ -125,6 +125,29 @@
                 <span class="toggle-thumb"></span>
               </span>
             </button>
+
+            <span class="setting-sep" aria-hidden="true"></span>
+
+            <button
+              type="button"
+              class="engine-toggle"
+              :class="{ active: letterTiming }"
+              role="switch"
+              :aria-checked="letterTiming"
+              title="Compute per-letter Uthmani timings from aligned phonemes"
+              @click="toggleLetterTiming"
+            >
+              <span class="engine-icon">
+                <Type :size="15" />
+              </span>
+              <span class="engine-copy">
+                <span class="setting-label">Uthmani letters</span>
+                <span class="engine-state">{{ letterTiming ? 'Letter timings' : 'Words only' }}</span>
+              </span>
+              <span class="toggle-track" aria-hidden="true">
+                <span class="toggle-thumb"></span>
+              </span>
+            </button>
           </div>
 
           <!-- Align: Individual MP3s / Batch folder -->
@@ -712,7 +735,8 @@ import {
   ClipboardCopy,
   Save,
   Pause,
-  Play
+  Play,
+  Type
 } from 'lucide-vue-next';
 
 const isTauri = isTauriEnvironment();
@@ -723,7 +747,13 @@ const alignInput = ref<'files' | 'dir'>('files');
 const timingInput = ref<'single' | 'batch'>('single');
 const isDragging = ref(false);
 const fastMode = ref(true);
+const letterTiming = ref((() => { try { return localStorage.getItem('quran_letter_timing') !== 'false'; } catch { return true; } })());
 const selectedRiwayah = ref<string>(projectStore.project?.settings?.riwayah ?? '');
+
+function toggleLetterTiming() {
+  letterTiming.value = !letterTiming.value;
+  try { localStorage.setItem('quran_letter_timing', String(letterTiming.value)); } catch { /* ignore */ }
+}
 const isRunning = ref(false);
 const isComplete = ref(false);
 const isAborted = ref(false);
@@ -794,6 +824,8 @@ const alignment = useAlignmentRunner(
   selectedRiwayah,
   fastMode,
   consoleBoxRef,
+  undefined,
+  letterTiming,
 );
 
 const {

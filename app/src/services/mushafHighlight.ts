@@ -50,7 +50,7 @@ export function resolveWordDomTarget(
   if (mode === 'ayah_studio') {
     return { kind: 'id', value: `verse_word_el_${word.location}` };
   }
-  if (mode === 'phoneme_inspector') {
+  if (mode === 'phoneme_inspector' || mode === 'letter_inspector') {
     return { kind: 'phAttr', value: wordDomKey(word) };
   }
   return null;

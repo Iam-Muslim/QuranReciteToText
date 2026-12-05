@@ -10,6 +10,7 @@ onnxruntime>=1.17,<2
 numba>=0.59,<0.66
 miniaudio>=1.60,<2
 scipy>=1.11,<2
+quran-transcript>=0.7.1,<0.8
 
 # Root CA bundle. Used by src/vad.py for the model download fallback so we
 # never have to disable TLS verification process-wide.

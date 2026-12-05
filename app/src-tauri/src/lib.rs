@@ -39,6 +39,7 @@ struct AlignRequest {
     audio_path: Option<String>,
     fast: Option<bool>,
     qiraat: Option<String>,
+    letter_timing: Option<bool>,
 }
 
 /// Starts alignment by spawning the Python segmenter directly.
@@ -53,6 +54,7 @@ async fn run_align(app_handle: AppHandle, request: AlignRequest) -> Result<(), S
             request.audio_path,
             request.fast.unwrap_or(false),
             request.qiraat,
+            request.letter_timing,
         )
     })
     .await

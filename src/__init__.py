@@ -122,6 +122,7 @@ class AudioPipeline:
         target_surah: Optional[int] = None,
         start_ayah: Optional[int] = None,
         qiraat: str = "hafs",
+        enable_letter_timing: Optional[bool] = None,
     ) -> PipelineResult:
         load_start = time.time()
         if on_progress_event:
@@ -141,6 +142,7 @@ class AudioPipeline:
             target_surah=target_surah,
             start_ayah=start_ayah,
             qiraat=qiraat,
+            enable_letter_timing=enable_letter_timing,
         )
 
     def process_directory(
@@ -151,6 +153,7 @@ class AudioPipeline:
         json_progress: bool = False,
         on_progress_event: Optional[Callable[[PipelineProgressEvent], None]] = None,
         qiraat: str = "hafs",
+        enable_letter_timing: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """Transcribes all audio files in a directory recursively, preserving folder hierarchy.
 
@@ -229,6 +232,7 @@ class AudioPipeline:
                     json_progress=json_progress,
                     on_progress_event=on_progress_event,
                     qiraat=qiraat,
+                    enable_letter_timing=enable_letter_timing,
                 )
                 out_dict = result.to_output_dict()
 
@@ -357,6 +361,7 @@ class AudioPipeline:
         target_surah: Optional[int] = None,
         start_ayah: Optional[int] = None,
         qiraat: str = "hafs",
+        enable_letter_timing: Optional[bool] = None,
     ) -> PipelineResult:
         overall_start = time.time()
         audio_duration = len(audio_pcm) / SAMPLE_RATE
@@ -541,6 +546,15 @@ class AudioPipeline:
             else:
                 for idx, sub in enumerate(seg.sub_segments):
                     sub.sub_segment_number = idx + 1
+
+        letter_timing_enabled = (
+            getattr(config, "ENABLE_LETTER_TIMING", True)
+            if enable_letter_timing is None
+            else bool(enable_letter_timing)
+        )
+        if letter_timing_enabled:
+            from src.dephonemizer import populate_letter_timings
+            populate_letter_timings(segments)
 
         result = PipelineResult(
             audio_duration_seconds=audio_duration,

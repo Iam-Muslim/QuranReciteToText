@@ -1353,8 +1353,9 @@ class ProjectStore {
           const oldEnd = original.end;
 
           const clonedCopy = JSON.parse(JSON.stringify(original)) as AlignedWord;
-          // Only the first word retains its phonemes after a split; the added half starts blank.
+          // Only the first word retains its phonemes and letters after a split; the added half starts blank.
           delete clonedCopy.phonemes;
+          delete clonedCopy.letters;
 
           const cloneWord: AlignedWord = {
             ...clonedCopy,

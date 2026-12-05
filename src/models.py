@@ -187,6 +187,7 @@ class QuranWord:
     end: Optional[float] = None
     score: Optional[float] = None
     phonemes: Optional[List[Dict[str, Any]]] = None
+    letters: Optional[List[List[Any]]] = None
     raw_start: Optional[float] = None
     raw_end: Optional[float] = None
     is_repetition: bool = False
@@ -201,6 +202,8 @@ class QuranWord:
             "score": round(self.score, 2) if self.score is not None else 0.0,
             "phonemes": self.phonemes if self.phonemes is not None else [],
         }
+        if self.letters is not None:
+            d["letters"] = self.letters
         if self.is_repetition:
             d["is_repetition"] = True
         return d
@@ -319,219 +322,6 @@ class PipelineResult:
     pause_timestamps: List[float] = field(default_factory=list)
     pause_intervals: List[PauseInterval] = field(default_factory=list)
 
-    def to_qurancaption_response(
-        self,
-        offset_s: float = 0.0,
-        start_segment_idx: int = 1,
-    ) -> List[Dict[str, Any]]:
-        """Direct native export to QuranCaption timeline segment format.
-
-        Extracts intro segments (Isti'adha/Basmala) and transforms each Ayah's
-        sub-segments into individual timeline segments with normalized relative word timings.
-        """
-        raw_segments: List[Dict[str, Any]] = []
-
-        def _process_intro_dict(intro_d: Dict[str, Any]) -> List[Dict[str, Any]]:
-            if not intro_d or not intro_d.get("words"):
-                return []
-            raw_intro_words = intro_d["words"]
-
-            def _get_intro_spec_type(w: Any) -> str:
-                loc = str(w.get("location", "") if isinstance(w, dict) else getattr(w, "location", ""))
-                if loc.startswith("0:2:"):
-                    return "Takbeer"
-                if loc.startswith("0:3:"):
-                    return "Tasmee"
-                if loc.startswith("0:1:"):
-                    return "Isti'adha"
-                return "Basmala"
-
-            groups_to_process = []
-            cur_type = None
-            cur_words = []
-            for w in raw_intro_words:
-                st = _get_intro_spec_type(w)
-                if st != cur_type:
-                    if cur_words and cur_type is not None:
-                        groups_to_process.append((cur_type, cur_words))
-                    cur_type = st
-                    cur_words = [w]
-                else:
-                    cur_words.append(w)
-            if cur_words and cur_type is not None:
-                groups_to_process.append((cur_type, cur_words))
-
-            if not groups_to_process and raw_intro_words:
-                text_peek = " ".join(
-                    str(w.get("word", "") if isinstance(w, dict) else getattr(w, "word", ""))
-                    for w in raw_intro_words
-                )
-                if any(x in text_peek for x in ("أَكْبَر", "اكبر")):
-                    spec = "Takbeer"
-                elif any(x in text_peek for x in ("سَمِعَ", "سمع")):
-                    spec = "Tasmee"
-                elif any(x in text_peek for x in ("أَعوذُ", "اعوذ", "أعوذ")):
-                    spec = "Isti'adha"
-                else:
-                    spec = "Basmala"
-                groups_to_process.append((spec, raw_intro_words))
-
-            intro_segs: List[Dict[str, Any]] = []
-            for spec_type, g_words in groups_to_process:
-                g_raw_starts = [
-                    float(w.get("start", intro_d.get("start", 0.0)) if isinstance(w, dict) else getattr(w, "start", 0.0))
-                    for w in g_words
-                ]
-                g_raw_ends = [
-                    float(w.get("end", intro_d.get("end", 0.0)) if isinstance(w, dict) else getattr(w, "end", 0.0))
-                    for w in g_words
-                ]
-                g_abs_s = round(min(g_raw_starts) + offset_s, 3)
-                g_abs_e = round(max(g_raw_ends) + offset_s, 3)
-                g_dur = max(0.0, round(g_abs_e - g_abs_s, 3))
-
-                w_list = []
-                for w in g_words:
-                    w_d = w if isinstance(w, dict) else (w.to_dict() if hasattr(w, "to_dict") else vars(w))
-                    ws = float(w_d.get("start", g_abs_s)) + offset_s
-                    we = float(w_d.get("end", g_abs_e)) + offset_s
-                    w_dict = {
-                        "word": str(w_d.get("word", "")),
-                        "location": str(w_d.get("location", "1:1:1")),
-                        "start": max(0.0, round(ws - g_abs_s, 3)),
-                        "end": min(g_dur, max(0.0, round(we - g_abs_s, 3))),
-                        "_abs_start": ws,
-                        "_abs_end": we,
-                    }
-                    if w_d.get("phonemes"):
-                        w_dict["phonemes"] = w_d["phonemes"]
-                    w_list.append(w_dict)
-
-                text = " ".join(w["word"] for w in w_list if w.get("word"))
-                intro_segs.append({
-                    "segment": 0,
-                    "time_from": g_abs_s,
-                    "time_to": g_abs_e,
-                    "ref_from": spec_type,
-                    "ref_to": spec_type,
-                    "special_type": spec_type,
-                    "matched_text": text,
-                    "confidence": 1.0,
-                    "error": None,
-                    "has_missing_words": False,
-                    "potentially_undersegmented": False,
-                    "words": w_list,
-                })
-            return intro_segs
-
-        # 1. Intros across all Surahs (Isti'adha / Basmalah at opening and inter-surah transitions)
-        for seg in self.segments:
-            intro = getattr(seg, "intro", None)
-            if intro and isinstance(intro, dict) and intro.get("words"):
-                raw_segments.extend(_process_intro_dict(intro))
-
-        # 2. Extract Ayahs and Sub-segments with pure acoustic word and phoneme timings
-        for seg in self.segments:
-            sub_segments = seg.sub_segments or [
-                AyahSubSegment(
-                    sub_segment_number=1,
-                    start_time=seg.start_time,
-                    end_time=seg.end_time,
-                    text=" ".join(w.word for w in seg.words),
-                    words_range=seg.matched_ref,
-                    words=seg.words,
-                )
-            ]
-
-            for sub in sub_segments:
-                sub_abs_s = round(float(sub.start_time) + offset_s, 3)
-                sub_abs_e = round(float(sub.end_time) + offset_s, 3)
-                sub_dur = max(0.0, round(sub_abs_e - sub_abs_s, 3))
-
-                words_list: List[Dict[str, Any]] = []
-                scores: List[float] = []
-
-                for w in sub.words:
-                    w_s = float(w.start if w.start is not None else sub.start_time) + offset_s
-                    w_e = float(w.end if w.end is not None else sub.end_time) + offset_s
-                    if w.score is not None:
-                        scores.append(float(w.score))
-                    w_dict = {
-                        "word": str(w.word or ""),
-                        "location": str(w.location or f"{seg.surah_number}:{seg.ayah}:1"),
-                        "start": max(0.0, round(w_s - sub_abs_s, 3)),
-                        "end": min(sub_dur, max(0.0, round(w_e - sub_abs_s, 3))),
-                        "_abs_start": w_s,
-                        "_abs_end": w_e,
-                    }
-                    if getattr(w, "phonemes", None):
-                        w_dict["phonemes"] = w.phonemes
-                    if getattr(w, "score", None) is not None:
-                        w_dict["score"] = round(float(w.score), 2)
-                    if getattr(w, "is_repetition", False):
-                        w_dict["is_repetition"] = True
-                    words_list.append(w_dict)
-
-                if words_list and words_list[0].get("location") and words_list[-1].get("location"):
-                    ref_from = words_list[0]["location"]
-                    ref_to = words_list[-1]["location"]
-                    matched_text = " ".join(w["word"] for w in words_list if w.get("word"))
-                elif sub.words_range:
-                    wr = str(sub.words_range)
-                    ref_from, ref_to = wr.split("-", 1) if "-" in wr else (wr, wr)
-                    matched_text = " ".join(w["word"] for w in words_list if w.get("word")) or sub.text
-                else:
-                    ref_str = str(seg.matched_ref or f"{seg.surah_number}:{seg.ayah}:1")
-                    ref_from, ref_to = ref_str.split("-", 1) if "-" in ref_str else (ref_str, ref_str)
-                    matched_text = " ".join(w["word"] for w in words_list if w.get("word")) or sub.text
-
-                conf = round(sum(scores) / max(1, len(scores)), 3) if scores else 1.0
-
-                raw_segments.append({
-                    "segment": 0,
-                    "time_from": sub_abs_s,
-                    "time_to": sub_abs_e,
-                    "ref_from": ref_from,
-                    "ref_to": ref_to,
-                    "matched_text": matched_text,
-                    "confidence": conf,
-                    "error": None,
-                    "has_missing_words": False,
-                    "potentially_undersegmented": False,
-                    **({"is_repetition": True} if getattr(sub, "is_repetition", False) else {}),
-                    "words": words_list,
-                })
-
-        # 3. Sort segments by time_from
-        raw_segments.sort(key=lambda s: s["time_from"])
-
-        # 3.1 Canonical Word-Anchored Segment Boundaries:
-        # NOTE FOR DEVELOPERS: DO NOT MODIFY OR ADD ARTIFICIAL LEAD-IN/BRIDGING HERE.
-        # In this pipeline, segment boundaries are strictly defined by the acoustic start of the
-        # first word and the acoustic end of the last word. Word 0 always starts at relative 0.000s.
-        for s in raw_segments:
-            words = s.get("words", [])
-            if words:
-                # Defensive fallback: intro segments historically lacked these keys.
-                seg_s = words[0].get("_abs_start", s["time_from"])
-                seg_e = words[-1].get("_abs_end", s["time_to"])
-                s["time_from"] = seg_s
-                s["time_to"] = seg_e
-                seg_dur = max(0.0, round(s["time_to"] - seg_s, 3))
-                for wd in words:
-                    abs_s = wd.pop("_abs_start", None)
-                    abs_e = wd.pop("_abs_end", None)
-                    if abs_s is not None:
-                        wd["start"] = max(0.0, round(abs_s - seg_s, 3))
-                        wd["end"] = min(seg_dur, max(0.0, round((abs_e if abs_e is not None else abs_s) - seg_s, 3)))
-
-        # 4. Filter out any zero duration segments & re-index 1-based
-        raw_segments = [s for s in raw_segments if s["time_to"] > s["time_from"]]
-        for idx, seg in enumerate(raw_segments, start=start_segment_idx):
-            seg["segment"] = idx
-
-        return raw_segments
-
     def to_output_dict(self) -> Dict[str, Any]:
         """Returns the canonical output dictionary containing chronological surah blocks, ayahs, and word timings."""
         surah_blocks: List[Tuple[int, List[QuranSegment]]] = []
@@ -579,9 +369,6 @@ class PipelineResult:
                 "aligned_phonemes": [p.to_aligned_dict(i + 1) for i, p in enumerate(self.ctc_aligned_phonemes)],
             },
             "output.json": self.to_output_dict(),
-            "qurancaption_segments.json": {
-                "segments": self.to_qurancaption_response(),
-            },
         }
         paths = {}
         for fname, data in artifacts.items():

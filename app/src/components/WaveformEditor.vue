@@ -200,10 +200,28 @@
 
             <span class="word-uthmani-text">{{ formatTimelineWord(block.word.word) }}</span>
 
-            <!-- Phoneme cells: one cell per phoneme, positioned on its own time
-                 span so the cursor moves letter by letter. -->
+            <!-- Letter or Phoneme cells: positioned on their own time span
+                 below the word so the cursor moves letter by letter. -->
             <div
-              v-if="block.word.phonemes && block.word.phonemes.length > 0"
+              v-if="projectStore.viewMode.value === 'letter_inspector' && block.word.letters && block.word.letters.length > 0"
+              class="word-phonemes-layer word-letters-layer"
+            >
+              <div
+                v-for="chip in getTimedLetterChips(block.word.word, block.word.letters)"
+                :key="`lt_${chip.charIndex}_${chip.start}`"
+                class="phoneme-tick-cell letter-tick-cell"
+                :style="{
+                  left: `${Math.max(0, (chip.start - block.word.start) * zoomLevel)}px`,
+                  width: `${Math.max(12, (chip.end - chip.start) * zoomLevel)}px`,
+                }"
+                :title="`Letter ${chip.chipLabel} (#${chip.charIndex}) | [${chip.start.toFixed(3)}s - ${chip.end.toFixed(3)}s]`"
+              >
+                <span class="phoneme-tick-char letter-tick-char">{{ chip.chipLabel }}</span>
+              </div>
+            </div>
+
+            <div
+              v-else-if="block.word.phonemes && block.word.phonemes.length > 0"
               class="word-phonemes-layer"
             >
               <div
@@ -378,6 +396,16 @@
               <Layers :size="12" />
               <span class="view-label">Phonemes</span>
             </button>
+
+            <button 
+              class="toggle-btn" 
+              :class="{ 'active': projectStore.viewMode.value === 'letter_inspector' }"
+              @click="projectStore.viewMode.value = 'letter_inspector'; viewMenuOpen = false"
+              title="Uthmani Letters Precision Inspector"
+            >
+              <Type :size="12" />
+              <span class="view-label">Letters</span>
+            </button>
           </div>
 
           <!-- Font Size Stepper: placed immediately next to the Mushaf toggle -->
@@ -488,12 +516,13 @@ import {
   Layers,
   ShieldAlert,
   ShieldCheck,
-  SlidersHorizontal
+  SlidersHorizontal,
+  Type
 } from 'lucide-vue-next';
 import { usePlaybackTransport } from '../composables/usePlaybackTransport';
 import { useTimelineDrag } from '../composables/useTimelineDrag';
 import { useTimelineWindow } from '../composables/useTimelineWindow';
-import { formatPhonemeLabel, toDisplayArabic } from '../services/arabicText';
+import { formatPhonemeLabel, getTimedLetterChips, toDisplayArabic } from '../services/arabicText';
 import {
   computeTimelineScrollForTime,
   END_CROSSING_GRACE_SECONDS,

@@ -5,6 +5,7 @@ import type {
   AyahSegment,
   AlignedWord,
   PhonemeItem,
+  LetterTimingTuple,
   SurahStatus,
 } from '../types/aligner';
 import { QURAN_SURAHS } from '../data/quranMetadata';
@@ -105,6 +106,45 @@ function parsePhonemes(value: unknown, label: string, ctx: Context): PhonemeItem
   return out;
 }
 
+function parseLetters(
+  value: unknown,
+  label: string,
+  ctx: Context,
+  wordLength: number,
+): LetterTimingTuple[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) {
+    ctx.warnings.push(`${label}: letters must be an array — ignored.`);
+    return [];
+  }
+  const out: LetterTimingTuple[] = [];
+  value.forEach((raw, index) => {
+    const itemLabel = `${label}[${index}]`;
+    if (!Array.isArray(raw) || raw.length < 3) {
+      ctx.warnings.push(`${itemLabel}: letter entry must be [index, start, end] — skipped.`);
+      return;
+    }
+    const idx = numberOr(raw[0]);
+    const start = numberOr(raw[1]);
+    const end = numberOr(raw[2]);
+    if (
+      idx === undefined ||
+      !Number.isInteger(idx) ||
+      idx < 0 ||
+      idx >= wordLength ||
+      start === undefined ||
+      end === undefined ||
+      end <= start ||
+      start < 0
+    ) {
+      ctx.warnings.push(`${itemLabel}: letter needs valid index < ${wordLength} and start < end in seconds — skipped.`);
+      return;
+    }
+    out.push([idx, round(start), round(end)]);
+  });
+  return out;
+}
+
 function positionOf(raw: Raw, index: number, label: string, ctx: Context): number {
   const location = textOf(raw.location);
   let position: number | undefined;
@@ -185,6 +225,8 @@ function parseWord(
   if (score !== undefined && score >= 0 && score <= 1) word.score = score;
   const phonemes = parsePhonemes(value.phonemes, `${label} phonemes`, ctx);
   if (phonemes.length > 0) word.phonemes = phonemes;
+  const letters = parseLetters(value.letters, `${label} letters`, ctx, wordText.length);
+  if (letters.length > 0) word.letters = letters;
   return word;
 }
 

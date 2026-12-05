@@ -513,6 +513,16 @@ class VersionService {
    * or opens the platform installer / release page on GitHub Releases as fallback.
    */
   public async downloadAndInstall(): Promise<void> {
+    // Guard against double-clicks / duplicate callers starting a second
+    // download while one is already running or an install is pending.
+    if (
+      this.updateState.value === 'downloading' ||
+      this.updateState.value === 'installing' ||
+      this.updateState.value === 'done'
+    ) {
+      return;
+    }
+
     this.updateError.value = '';
 
     if (this.tauriUpdateInstance) {

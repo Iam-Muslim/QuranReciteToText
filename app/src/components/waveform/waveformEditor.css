@@ -741,6 +741,15 @@ html[data-theme='light'] .word-selected {
   white-space: nowrap;
 }
 
+.letter-tick-cell {
+  border-right-color: rgba(16, 185, 129, 0.45);
+  background: rgba(16, 185, 129, 0.12);
+}
+
+.letter-tick-char {
+  color: var(--text-main);
+}
+
 /* Vertical Playhead Cursor across tracks (Pro DAW Laser Needle) */
 .track-playhead-line {
   position: absolute;

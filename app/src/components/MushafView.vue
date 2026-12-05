@@ -170,13 +170,89 @@
         </div>
       </div>
     </div>
+
+    <!-- VIEW 4: Uthmani Letters Precision Inspector -->
+    <div
+      v-else-if="projectStore.viewMode.value === 'letter_inspector'"
+      class="phoneme-inspector-wrapper"
+    >
+      <div v-if="!surahHasLetterTimings" class="lt-empty-banner">
+        No Uthmani letter timings found in this surah. Enable <strong>Uthmani letters</strong> before aligning, or import JSON containing <code>letters</code>.
+      </div>
+
+      <div
+        v-for="row in letterInspectorRows"
+        :key="row.key"
+        class="phoneme-ayah-row"
+        :id="row.id"
+      >
+        <div class="ph-ayah-index">{{ row.ayahLabel }}</div>
+        <div class="ph-segments-container">
+          <div
+            v-for="seg in row.segments"
+            :key="seg.key"
+            class="ph-segment-line"
+            :class="{ 'is-repetition-segment': seg.isRep }"
+          >
+            <div class="ph-segment-tag-row" v-if="row.segments.length > 1">
+              <span class="ph-seg-badge" :class="{ 'badge-rep': seg.isRep }">
+                {{ seg.tagLabel }}
+              </span>
+              <span class="ph-seg-timing">{{ seg.timingLabel }}</span>
+            </div>
+
+            <div class="ph-words-flow">
+              <div
+                v-for="entry in seg.words"
+                :key="entry.key"
+                class="ph-word-block"
+                :data-ph-word="entry.domKey"
+                @click="handleWordClick(entry.word)"
+                :id="entry.id"
+              >
+                <span class="lt-word-text" dir="rtl">
+                  <span
+                    v-for="span in entry.spans"
+                    :key="span.charIndex"
+                    class="lt-inline-char"
+                    :class="{
+                      'lt-char-playing': isLetterSpanActive(span.start, span.end),
+                      'lt-char-untimed': span.start === null,
+                    }"
+                    @click.stop="span.start !== null ? seekTo(span.start) : handleWordClick(entry.word)"
+                  >{{ span.text }}</span>
+                </span>
+                <div class="ph-chain lt-chain" v-if="entry.timedChips.length">
+                  <span
+                    v-for="chip in entry.timedChips"
+                    :key="chip.charIndex"
+                    v-memo="[chip.chipLabel, chip.start, chip.end, isLetterSpanActive(chip.start, chip.end)]"
+                    class="ph-atom lt-atom"
+                    :class="{ 'atom-playing': isLetterSpanActive(chip.start, chip.end) }"
+                    :title="`#${chip.charIndex} · ${chip.start.toFixed(3)}s – ${chip.end.toFixed(3)}s (${Math.round((chip.end - chip.start) * 1000)} ms)`"
+                    @click.stop="seekTo(chip.start)"
+                  >
+                    {{ chip.chipLabel }}
+                  </span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, watch, nextTick, onUnmounted } from 'vue';
+import { ref, computed, watch, nextTick, onUnmounted } from 'vue';
 import { projectStore } from '../services/projectStore';
-import { formatPhonemeLabel, toDisplayArabic } from '../services/arabicText';
+import {
+  buildWordLetterSpans,
+  formatPhonemeLabel,
+  toDisplayArabic,
+  type TimedLetterChip,
+} from '../services/arabicText';
 import {
   getCanonicalAyahWords,
   resolveWordDomTarget,
@@ -242,11 +318,15 @@ let highlightClass = 'active-karaoke';
 
 function applyHighlight() {
   const mode = projectStore.viewMode.value;
-  const active = mode === 'mushaf_page' || mode === 'ayah_studio' || mode === 'phoneme_inspector';
+  const active =
+    mode === 'mushaf_page' ||
+    mode === 'ayah_studio' ||
+    mode === 'phoneme_inspector' ||
+    mode === 'letter_inspector';
   const word = active ? (projectStore.currentWordAtPlayhead.value ?? null) : null;
 
   const next = wordElements(word);
-  const cls = mode === 'phoneme_inspector' ? 'ph-active' : 'active-karaoke';
+  const cls = mode === 'phoneme_inspector' || mode === 'letter_inspector' ? 'ph-active' : 'active-karaoke';
 
   if (cls === highlightClass && next.length === highlightedEls.length && next.every((el, i) => el === highlightedEls[i])) return;
   for (const el of highlightedEls) {
@@ -317,9 +397,66 @@ function ayahElement(ayahNum: string | number): HTMLElement | null {
   return document.getElementById(`ayah_card_${ayahNum}`) || document.getElementById(`ayah_block_${ayahNum}`);
 }
 
+const letterInspectorRows = computed(() => {
+  const surah = projectStore.activeSurah.value;
+  if (!surah) return [];
+
+  const mapWord = (word: AlignedWord, key: string, id?: string) => {
+    const spans = buildWordLetterSpans(word.word, word.letters);
+    const timedChips = spans.filter((s): s is TimedLetterChip => s.start !== null && s.end !== null);
+    return { word, key, id, domKey: wordDomKey(word), spans, timedChips };
+  };
+
+  const rows = [];
+  if (surah.intro?.words?.length) {
+    rows.push({
+      key: 'lt_intro',
+      id: undefined as string | undefined,
+      ayahLabel: '0',
+      segments: [{
+        key: 'lt_intro_seg',
+        isRep: false,
+        tagLabel: '',
+        timingLabel: '',
+        words: surah.intro.words.map((w, i) => mapWord(w, `lt_intro_${i}_${w.start}`)),
+      }],
+    });
+  }
+  for (const ayah of surah.ayahs || []) {
+    rows.push({
+      key: `lt_${ayah.ayah}`,
+      id: `ayah_card_${ayah.ayah}`,
+      ayahLabel: String(ayah.ayah),
+      segments: (ayah.segments || []).map((seg, sIdx) => {
+        const isRep = seg.is_repetition || sIdx > 0;
+        return {
+          key: `lt_seg_${ayah.ayah}_${seg.segment}`,
+          isRep,
+          tagLabel: isRep ? `مقطع ${seg.segment} (إعادة)` : `المقطع ${seg.segment}`,
+          timingLabel: `[${seg.start.toFixed(2)}s - ${seg.end.toFixed(2)}s]`,
+          words: (seg.words || []).map((w, wIdx) =>
+            mapWord(w, `lt_w_${ayah.ayah}_${sIdx}_${wIdx}_${w.start}`, `lt_word_${w.location}_${sIdx}`),
+          ),
+        };
+      }),
+    });
+  }
+  return rows;
+});
+
+const surahHasLetterTimings = computed(() =>
+  letterInspectorRows.value.some(row => row.segments.some(seg => seg.words.some(w => w.timedChips.length > 0))),
+);
+
 function isPhonemeActive(ph: PhonemeItem): boolean {
   const t = projectStore.currentTime.value;
   return t >= ph.start && t <= ph.end;
+}
+
+function isLetterSpanActive(start: number | null, end: number | null): boolean {
+  if (start === null || end === null) return false;
+  const t = projectStore.currentTime.value;
+  return t >= start && t <= end;
 }
 
 function handleWordClick(word: AlignedWord) {
@@ -745,5 +882,41 @@ html[data-theme='light'] .ph-atom.atom-playing {
   background: var(--emerald-primary);
   border-color: var(--emerald-primary);
   color: #ffffff;
+}
+
+/* VIEW 4: Uthmani Letters */
+.lt-empty-banner {
+  padding: 9px 14px;
+  border-radius: var(--radius-sm);
+  border: 1px dashed var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-muted);
+  font-size: 12px;
+  text-align: center;
+}
+.lt-word-text {
+  font-family: var(--font-arabic);
+  font-size: 1.2rem;
+  line-height: 1.5;
+  color: var(--text-main);
+  unicode-bidi: plaintext;
+}
+.lt-inline-char {
+  display: inline;
+  cursor: pointer;
+  transition: color 80ms linear;
+}
+.lt-inline-char.lt-char-untimed {
+  opacity: 0.48;
+}
+.lt-inline-char.lt-char-playing {
+  color: var(--emerald-primary);
+}
+.lt-atom {
+  font-size: 11px;
+  padding: 1px 5px;
+}
+html[data-theme='light'] .lt-inline-char.lt-char-playing {
+  color: #059669;
 }
 </style>

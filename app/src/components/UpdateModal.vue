@@ -271,6 +271,10 @@ interface EngineStatusPayload {
   missing_items?: SetupMissingItem[];
 }
 
+const emit = defineEmits<{
+  (e: 'setup-closed'): void;
+}>();
+
 const visible = ref(false);
 const isMinimized = ref(false);
 const dialogMode = ref<DialogMode>('app_update');
@@ -535,6 +539,9 @@ function close() {
   isMinimized.value = false;
   visible.value = false;
   removeBackgroundDialog('update-setup');
+  // The startup update check can find an update while this setup dialog is
+  // open. Its auto-prompt is suppressed until the dialog closes, so retry now.
+  if (dialogMode.value === 'app_init') emit('setup-closed');
 }
 
 watchEffect(() => {

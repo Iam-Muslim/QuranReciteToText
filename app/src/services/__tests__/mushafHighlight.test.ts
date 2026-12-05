@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import { getCanonicalAyahWords, resolveWordDomTarget, wordDomKey } from '../mushafHighlight';
+import { buildWordLetterSpans, getTimedLetterChips } from '../arabicText';
 import { projectStore } from '../projectStore';
 import type { AlignedWord, AyahItem } from '../../types/aligner';
 
@@ -104,5 +105,31 @@ describe('Mushaf word highlighting on repetitions', () => {
       kind: 'id',
       value: 'word_el_112:1:1',
     });
+  });
+
+  it('resolves letter_inspector per-occurrence DOM target and builds Uthmani letter spans cleanly', () => {
+    expect(resolveWordDomTarget('letter_inspector', firstOccurrence)).toEqual({
+      kind: 'phAttr',
+      value: '112:1:1#1.000',
+    });
+
+    const rahman = 'الرَّحْمَٰنِ';
+    const daggerIdx = rahman.indexOf('\u0670');
+    const spans = buildWordLetterSpans(rahman, [
+      [1, 0.1, 0.25],
+      [daggerIdx, 0.6, 0.9],
+    ]);
+    expect(spans[0].text).toBe('ا');
+    expect(spans[0].start).toBeNull();
+    expect(spans.some(s => s.charIndex === 1 && s.start === 0.1 && s.end === 0.25)).toBe(true);
+    const daggerSpan = spans.find(s => s.charIndex === daggerIdx);
+    expect(daggerSpan?.start).toBe(0.6);
+    expect(daggerSpan?.chipLabel).toBe('\u0640\u0670');
+
+    const chips = getTimedLetterChips(rahman, [
+      [1, 0.1, 0.25],
+      [daggerIdx, 0.6, 0.9],
+    ]);
+    expect(chips).toHaveLength(2);
   });
 });

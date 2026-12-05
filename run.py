@@ -132,6 +132,8 @@ def main():
     parser.add_argument("--workers", type=int, default=None, help="Parallel segment workers (default: 1, or auto in --fast mode)")
     parser.add_argument("--progress", action="store_true", default=False, help="Emit JSON progress lines for frontend apps")
     parser.add_argument("--qiraat", type=str, default="hafs", help="Canonical recitation tradition (e.g. hafs, warsh, qaloon, duri, susi, bazzi, qunbul; default: hafs)")
+    parser.add_argument("--letters", dest="letters", action="store_true", default=None, help="Include per-letter Uthmani timings in output")
+    parser.add_argument("--no-letters", dest="letters", action="store_false", help="Omit per-letter Uthmani timings from output")
     args = parser.parse_args()
 
     audio_path = args.audio
@@ -212,6 +214,7 @@ def main():
             live_profile=not args.progress,
             json_progress=args.progress,
             qiraat=args.qiraat,
+            enable_letter_timing=args.letters,
         )
         if batch_result.get("total_files", 0) == 0:
             sys.exit(1)
@@ -245,6 +248,7 @@ def main():
         live_profile=not args.progress,
         json_progress=args.progress,
         qiraat=args.qiraat,
+        enable_letter_timing=args.letters,
     )
 
     total_time = time.time() - start_time

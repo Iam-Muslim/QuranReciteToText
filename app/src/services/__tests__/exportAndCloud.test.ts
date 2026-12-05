@@ -170,6 +170,56 @@ describe('Canonical JSON Exporter & Cloud Helpers', () => {
     expect(firstWordPhonemes[0].peak_timestamp).toBeUndefined();
   });
 
+  it('preserves compact Uthmani letters across canonical export and cloud ingest', () => {
+    const surahWithLetters: SurahItem = {
+      surah_number: 1,
+      surah_name_arabic: 'الفاتحة',
+      surah_name_english: 'Al-Faatiha',
+      status: 'verified',
+      ayahs: [
+        {
+          ayah: 1,
+          start: 0,
+          end: 0.9,
+          segments: [
+            {
+              segment: 1,
+              start: 0,
+              end: 0.9,
+              words: [
+                {
+                  word: 'بِسْمِ',
+                  location: '1:1:1',
+                  start: 0.1,
+                  end: 0.9,
+                  letters: [
+                    [0, 0.1, 0.35],
+                    [2, 0.35, 0.6],
+                    [4, 0.6, 0.9],
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+
+    const parsed = JSON.parse(exportCanonicalJson(surahWithLetters));
+    expect(parsed.ayahs[0].words[0].letters).toEqual([
+      [0, 0.1, 0.35],
+      [2, 0.35, 0.6],
+      [4, 0.6, 0.9],
+    ]);
+
+    const ayahs = normalizeRawAyahsToStudio(parsed.ayahs, 1);
+    expect(ayahs[0].segments[0].words[0].letters).toEqual([
+      [0, 0.1, 0.35],
+      [2, 0.35, 0.6],
+      [4, 0.6, 0.9],
+    ]);
+  });
+
   it('imports cloud ayahs whose phrases only carry a words_range', () => {
     // Shape used by older Hugging Face datasets and by our own canonical export:
     // words live on the ayah, phrases only select a time window / index range.

@@ -93,4 +93,35 @@ describe('Strict timings ingest', () => {
     expect(result.warnings.join(' ')).toMatch(/phoneme needs text/);
     expect(result.warnings.join(' ')).toMatch(/score must be between 0 and 1/);
   });
+
+  it('parses valid Uthmani letter timings and skips malformed or out-of-range entries cleanly', () => {
+    const result = parseCanonicalSurahs({
+      surah: 1,
+      ayahs: [{
+        ayah: 1,
+        words: [{
+          w: 1,
+          word: 'بِسْمِ',
+          start: 0.1,
+          end: 0.9,
+          letters: [
+            [0, 0.1, 0.3],
+            [2, 0.3, 0.6],
+            [4, 0.6, 0.9],
+            [99, 0.6, 0.7],
+            [-1, 0.2, 0.3],
+            [1, 0.5, 0.5],
+          ],
+        }],
+      }],
+    });
+
+    const word = result.surahs[0].ayahs[0].segments[0].words[0];
+    expect(word.letters).toEqual([
+      [0, 0.1, 0.3],
+      [2, 0.3, 0.6],
+      [4, 0.6, 0.9],
+    ]);
+    expect(result.warnings.length).toBeGreaterThanOrEqual(3);
+  });
 });

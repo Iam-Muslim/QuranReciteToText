@@ -32,6 +32,7 @@ export const TIMING_RULES: string[] = [
   'Each word needs text ("word" or "text"), a position ("location": "surah:ayah:word" or "w"), and "start"/"end" in seconds.',
   'Seconds only. Milliseconds, filename-based surah detection, and auto-filled word text are not supported.',
   'Phonemes are optional: { "phoneme": "ب", "start": 0.12, "end": 0.31 }.',
+  'Uthmani letters are optional: [charIndex, start, end] tuples relative to the word text.',
   'Single import: a timings JSON with or without its audio; the studio then asks for the audio file.',
   'Batch import pairs audio with a same-named JSON (002.mp3 + 002.json); JSON-only files are imported too.',
 ];

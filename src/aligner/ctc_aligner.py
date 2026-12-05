@@ -548,62 +548,62 @@ def _apply_acoustic_held_blank_refinement(
                     raw_ends[n - 1] = ext_end
 
 
-_MADD_VOWEL_SPECS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
-    ("\u064e", ("ا", "اا", "اااا", "ااااا", "اااااا", "ااۜ")),
-    ("\u064f", ("ۥ", "ۥۥ", "ۥۥۥۥ", "ۥۥۥۥۥ", "ۥۥۥۥۥۥ")),
-    ("\u0650", ("ۦ", "ۦۦ", "ۦۦۦۦ", "ۦۦۦۦۦ", "ۦۦۦۦۦۦ")),
-)
-_GEMINATE_EXTRA_FAMILIES: Dict[str, Tuple[str, ...]] = {
-    "م": ("ممم", "۾۾۾"),
-    "ن": ("ننن", "ںںں"),
-    "و": ("و", "وو", "ووو", "ۥۥ"),
-    "ي": ("ي", "يي", "ييي", "ۦۦ"),
+_PLOSIVE_CONSONANTS = frozenset("قتطكدبج")
+_MADD_BASE_VOWELS: Dict[str, str] = {
+    "ا": "\u064e",
+    "ۥ": "\u064f",
+    "ۦ": "\u0650",
 }
 
 
 def _build_held_family_tables(
     token2id: Dict[str, int],
-) -> Tuple[Dict[int, List[int]], Set[int], Dict[int, str]]:
-    """Builds phonetic equivalence families and sustained/Madd metadata from `token2id`.
+) -> Tuple[Dict[int, List[int]], Set[int], Dict[int, str], Set[int]]:
+    """Builds structural phonetic families and held-token metadata from `token2id`.
 
-    Zipformer often fires shorter or unvoweled variants (e.g. `ۦۦ` before `ۦۦۦۦ`,
-    `لل` before `للَ`, or `۾۾۾` before `ممممَ`) early during a sustained hold before
-    the full token spikes at release. Grouping those phonetic equivalents prevents
-    early hold frames from being attributed to the preceding phoneme.
+    Derives pure Madd vowels, geminate/Ghunnah sustained tokens, plosive geminates,
+    and disjoint sibling groups strictly from token surface structure rather than
+    hardcoded token lists.
     """
     families: Dict[int, List[int]] = {}
     sustained_ids: Set[int] = set()
-    long_madd_vowel: Dict[int, str] = {}
-
-    for vowel_mark, madd_tokens in _MADD_VOWEL_SPECS:
-        grp = [token2id[t] for t in madd_tokens if t in token2id]
-        for tid in grp:
-            families[tid] = grp
-            sustained_ids.add(tid)
-        for tok in madd_tokens:
-            if len(tok) >= 4 and tok in token2id:
-                long_madd_vowel[token2id[tok]] = vowel_mark
+    madd_vowel: Dict[int, str] = {}
+    plosive_geminate_ids: Set[int] = set()
+    madd_groups: Dict[str, List[int]] = {base: [] for base in _MADD_BASE_VOWELS}
 
     for tok, tid in token2id.items():
-        if tok.startswith("<"):
+        if not tok or tok.startswith("<"):
             continue
-        is_gem = len(tok) >= 2 and tok[0] == tok[1]
-        if is_gem or ("ں" in tok) or ("۾" in tok):
+        stripped = tok.replace("ۜ", "")
+        if stripped and stripped[0] in _MADD_BASE_VOWELS and set(stripped) == {stripped[0]}:
+            base = stripped[0]
+            madd_groups[base].append(tid)
             sustained_ids.add(tid)
-        if tid in families or not is_gem:
-            continue
+            madd_vowel[tid] = _MADD_BASE_VOWELS[base]
+        elif (len(tok) >= 2 and tok[0] == tok[1]) or ("ں" in tok) or ("۾" in tok):
+            sustained_ids.add(tid)
+            if tok[0] in _PLOSIVE_CONSONANTS:
+                plosive_geminate_ids.add(tid)
 
-        base = tok[0]
-        grp = [tid]
-        candidates = (base, base * 2, base * 3) + _GEMINATE_EXTRA_FAMILIES.get(base, ())
-        for extra in candidates:
-            extra_id = token2id.get(extra)
-            if extra_id is not None and extra_id not in grp:
-                grp.append(extra_id)
+    for grp in madd_groups.values():
         if len(grp) > 1:
-            families[tid] = grp
+            for tid in grp:
+                families[tid] = list(grp)
 
-    return families, sustained_ids, long_madd_vowel
+    for tok, tid in token2id.items():
+        if not tok or tok.startswith("<") or tid in families:
+            continue
+        if len(tok) >= 2 and tok[0] == tok[1]:
+            base = tok[0]
+            grp = [tid]
+            for extra in (base * 2, base * 3):
+                extra_id = token2id.get(extra)
+                if extra_id is not None and extra_id not in grp:
+                    grp.append(extra_id)
+            if len(grp) > 1:
+                families[tid] = grp
+
+    return families, sustained_ids, madd_vowel, plosive_geminate_ids
 
 
 def _is_pause_gap_between(
@@ -634,6 +634,50 @@ def _is_pause_gap_between(
     return False
 
 
+def _find_plosive_closure_offset(
+    rms10: np.ndarray,
+    rs0: int,
+    span: int,
+    min_k_frames: int,
+    lookahead: float,
+    frame_step: float,
+    speech_p85: float,
+) -> Optional[int]:
+    """Detects a geminate stop's pre-release acoustic closure drop inside `[rs0, rs0 + span)`."""
+    n10 = len(rms10)
+    if span < 7 or n10 == 0:
+        return None
+    base_idx = int(round(((rs0 - lookahead) * frame_step) / 0.010))
+    step10 = max(1, int(round(frame_step / 0.010)))
+    if base_idx + span * step10 <= 0 or base_idx >= n10:
+        return None
+
+    f_rms = np.empty(span, dtype=np.float64)
+    for t in range(span):
+        i0 = max(0, min(n10 - 1, base_idx + t * step10))
+        i1 = max(i0 + 1, min(n10, base_idx + (t + 1) * step10))
+        f_rms[t] = float(np.mean(rms10[i0:i1]))
+
+    peak_early = float(np.max(f_rms[: max(2, span - 3)]))
+    if peak_early < speech_p85 - 8.0:
+        return None
+
+    end_chk = span - 1 if f_rms[span - 1] <= peak_early - 5.0 else span - 2
+    t_c = end_chk
+    lo_bound = max(min_k_frames, 2)
+    while t_c >= lo_bound and f_rms[t_c] <= peak_early - 6.5:
+        t_c -= 1
+    c_start = t_c + 1
+    if c_start > end_chk or (span - c_start) < 3 or (end_chk - c_start + 1) < 3:
+        return None
+
+    min_val = float(np.min(f_rms[c_start : end_chk + 1]))
+    # Distinguish plosive stop closure (~9..22 dB below speech) from a full silence pause.
+    if min_val <= peak_early - 9.0 and min_val >= speech_p85 - 22.0:
+        return c_start
+    return None
+
+
 def _find_logprob_held_split(
     lp_span: np.ndarray,
     rs_k: int,
@@ -641,51 +685,126 @@ def _find_logprob_held_split(
     id0: int,
     id1: int,
     tok0_str: str,
+    tok1_str: str,
     blank_id: int,
     families: Dict[int, List[int]],
     sustained_ids: Set[int],
-    long_madd_vowel: Dict[int, str],
+    madd_vowel: Dict[int, str],
+    plosive_geminate_ids: Set[int],
+    rms10: np.ndarray,
+    speech_p85: float,
+    lookahead: float,
+    frame_step: float,
     min_sustained_held: int = 3,
     min_other_held: int = 8,
 ) -> Optional[int]:
-    """Finds optimal CTC family boundary offset in `[rs0, limit)` or `None` if no held split."""
+    """Finds optimal held boundary offset in `[rs0, limit)` or `None` if no held split."""
     span = lp_span.shape[0]
-    g0 = families.get(id0, [id0])
-    g1 = families.get(id1, [id1])
-    if set(g0) == set(g1):
-        g0, g1 = [id0], [id1]
-
-    lp0 = np.max(lp_span[:, g0], axis=1).astype(np.float64)
-    lp1 = np.max(lp_span[:, g1], axis=1).astype(np.float64)
-    pref = np.cumsum(lp1 - lp0)
-
-    # Keep >=2 frames (80ms) for token k's onset unless k already gained frames earlier.
     min_k_frames = 1 if rs_k < rs0 else 2
     if min_k_frames >= span:
         return None
 
+    is_sust1 = id1 in sustained_ids
+    is_madd0 = id0 in madd_vowel
+
+    # Never allow g0 to contain id1 or its equivalents (e.g., ممممِ -> ۾۾۾).
+    raw_g0 = families.get(id0, [id0])
+    raw_g1 = families.get(id1, [id1])
+    g1 = [x for x in raw_g1 if x != id0] or [id1]
+    g0 = [x for x in raw_g0 if x not in g1] or [id0]
+
+    lp0 = np.max(lp_span[:, g0], axis=1).astype(np.float64)
+    lp1 = np.max(lp_span[:, g1], axis=1).astype(np.float64)
+
+    nb = lp_span.astype(np.float64).copy()
+    nb[:, blank_id] = -1e9
+    max_nb = np.max(nb, axis=1)
+    top_nb_ids = np.argmax(nb, axis=1)
+    raw_lp0 = lp_span[:, id0].astype(np.float64)
+    margin0 = raw_lp0 - max_nb
+
+    closure_off: Optional[int] = None
+    if id1 in plosive_geminate_ids:
+        closure_off = _find_plosive_closure_offset(
+            rms10=rms10,
+            rs0=rs0,
+            span=span,
+            min_k_frames=min_k_frames,
+            lookahead=lookahead,
+            frame_step=frame_step,
+            speech_p85=speech_p85,
+        )
+
+    # Short non-sustained CV transitioning into any pure Madd of its own vowel cannot hold
+    # for >=280ms without a pause; split once the CV release has settled into the steady vowel.
+    req_vowel = madd_vowel.get(id1)
+    if req_vowel is not None and id0 not in sustained_ids and req_vowel in tok0_str and span >= 7:
+        last_strong = -1
+        for t in range(min_k_frames, span):
+            if float(raw_lp0[t]) >= -6.0 or float(lp_span[t, blank_id]) < -0.5:
+                last_strong = t
+        cv_off = max(min_k_frames + (1 if rs_k == rs0 and span >= 8 else 0), last_strong + 1)
+        cv_off = min(cv_off, span - 4)
+        if last_strong < span - 4 and (span - cv_off) >= 4:
+            if closure_off is not None and closure_off < cv_off:
+                return rs0 + closure_off
+            return rs0 + cv_off
+
+    diff = lp1 - lp0
+    pref = np.cumsum(diff)
     best_off = min_k_frames + int(np.argmin(pref[min_k_frames - 1 :]))
     held_len = span - best_off
-    # Sustained tokens (Madd, Ghunnah, Geminates) can safely claim >=120ms (3 frames);
-    # normal tokens require >305ms encoder right context (>=8 frames) to avoid lookahead lead.
-    req_held = min_sustained_held if (id1 in sustained_ids) else min_other_held
     gain = float(pref[-1] - pref[best_off - 1])
-    if held_len >= req_held and gain > 0.0:
-        return rs0 + best_off
 
-    # When a short CV carries the same vowel into a long Madd (e.g. `بَ -> اااا`),
-    # Zipformer can keep `lp[t, id0]` marginally above `lp[t, id1]` inside a long `<blank>`
-    # plateau even after `id0` has finished firing (`lp[t, id0] < -4.0`).
-    req_vowel = long_madd_vowel.get(id1)
-    if req_vowel is not None and id0 not in sustained_ids and req_vowel in tok0_str and span >= 10:
-        sub_lp0 = lp_span[:, id0]
-        blank_lp = lp_span[:, blank_id]
-        off = 3
-        while off < span and (float(sub_lp0[off]) >= -4.0 or float(blank_lp[off]) < -0.5):
-            off += 1
-        if span - off >= 5:
-            return rs0 + off
+    # Re-anchor past the last genuine dominance pulse of token k so early chunk anticipation
+    # (e.g. long Madd -> final consonant) cannot steal sustained frames before k finishes.
+    last_id0_dom = -1
+    for t in range(best_off, span - 1):
+        if float(margin0[t]) >= -0.25 and (
+            float(raw_lp0[t]) >= -12.0 or (is_madd0 and float(raw_lp0[t]) > float(lp1[t]) + 0.5)
+        ):
+            last_id0_dom = t
+    if last_id0_dom >= best_off:
+        anchor = max(min_k_frames, last_id0_dom + 1)
+        if anchor < span:
+            sub_diff = diff[anchor:]
+            sp = np.concatenate(([0.0], np.cumsum(sub_diff)))
+            best_off = anchor + int(np.argmin(sp[:-1]))
+            held_len = span - best_off
+            gain = float(sp[-1] - sp[best_off - anchor])
+        else:
+            gain = 0.0
 
+    # Unvoweled continuant coda after Madd (e.g. ن, م, ر, ل) can hold 200..280ms (5..7 frames)
+    # when it cleanly dominates top-1 non-blank throughout the suffix.
+    is_post_madd_continuant = (
+        is_madd0
+        and (not is_sust1)
+        and len(tok1_str) == 1
+        and held_len >= 5
+        and int(np.sum(top_nb_ids[best_off:] == id1)) >= held_len - 1
+        and (gain / held_len) >= 1.5
+    )
+    req_held = min_sustained_held if is_sust1 else (5 if is_post_madd_continuant else min_other_held)
+    dp_off: Optional[int] = best_off if (held_len >= req_held and gain > 0.0) else None
+
+    # General non-blank exit for sustained tokens when an intermediate anticipated consonant
+    # dominates the blank plateau before id1 spikes.
+    exit_off: Optional[int] = None
+    if is_sust1 and (dp_off is None or ((span - dp_off) <= 4 and dp_off > min_k_frames + 2)):
+        t = span - 1
+        while t >= min_k_frames:
+            if float(margin0[t]) >= -0.35 or float(raw_lp0[t]) > -12.0:
+                break
+            t -= 1
+        cand = t + 1
+        if (span - cand) >= min_sustained_held and (dp_off is None or cand < dp_off):
+            if float(np.mean(margin0[cand:])) <= -1.2:
+                exit_off = cand
+
+    candidates = [x for x in (dp_off, exit_off, closure_off) if x is not None and min_k_frames <= x < span]
+    if candidates:
+        return rs0 + min(candidates)
     return None
 
 
@@ -707,12 +826,14 @@ def _apply_logprob_held_blank_attribution(
     if n < 2 or logprobs_matrix is None or len(logprobs_matrix) == 0:
         return
 
-    families, sustained_ids, long_madd_vowel = _build_held_family_tables(token2id)
+    families, sustained_ids, madd_vowel, plosive_geminate_ids = _build_held_family_tables(token2id)
     if audio_pcm is not None and len(audio_pcm) > 0:
         rms_db = _compute_frame_rms_db(audio_pcm, frame_step=frame_step, sample_rate=SAMPLE_RATE)
+        rms10 = compute_10ms_rms_db(audio_pcm)
         speech_p85 = float(np.percentile(rms_db, 85)) if len(rms_db) > 0 else -20.0
     else:
         rms_db = np.zeros(0, dtype=np.float32)
+        rms10 = np.zeros(0, dtype=np.float32)
         speech_p85 = -20.0
 
     orig_starts = raw_starts.copy()
@@ -722,12 +843,30 @@ def _apply_logprob_held_blank_attribution(
         if rs0 < 0 or raw_ends[k] < 0 or rs1 <= rs0:
             continue
         limit = int(min(rs1, total_frames))
-        if int(raw_ends[k]) != limit or (limit - rs0) < 5:
-            # Either trimmed at an acoustic pause valley or too short to split.
+        span = limit - rs0
+        if span < 5:
             continue
 
         id0, id1 = int(token_ids[k]), int(token_ids[k + 1])
         if id0 == id1 or id0 == blank_id or id1 == blank_id:
+            continue
+
+        if int(raw_ends[k]) != limit:
+            # Acoustic refinement trimmed at a pause valley; only recover brief plosive stop
+            # closures (e.g. `قّ` after Madd) falsely flagged by VAD near release.
+            if id1 in plosive_geminate_ids and 0 < (limit - int(raw_ends[k])) <= 4 and span >= 7:
+                c_off = _find_plosive_closure_offset(
+                    rms10=rms10,
+                    rs0=rs0,
+                    span=span,
+                    min_k_frames=1 if int(raw_starts[k]) < rs0 else 2,
+                    lookahead=lookahead,
+                    frame_step=frame_step,
+                    speech_p85=speech_p85,
+                )
+                if c_off is not None and (rs0 + c_off) <= int(raw_ends[k]):
+                    raw_ends[k] = rs0 + c_off
+                    raw_starts[k + 1] = rs0 + c_off
             continue
 
         split_f = _find_logprob_held_split(
@@ -737,10 +876,16 @@ def _apply_logprob_held_blank_attribution(
             id0=id0,
             id1=id1,
             tok0_str=target_phonemes[k].phoneme or "",
+            tok1_str=target_phonemes[k + 1].phoneme or "",
             blank_id=blank_id,
             families=families,
             sustained_ids=sustained_ids,
-            long_madd_vowel=long_madd_vowel,
+            madd_vowel=madd_vowel,
+            plosive_geminate_ids=plosive_geminate_ids,
+            rms10=rms10,
+            speech_p85=speech_p85,
+            lookahead=lookahead,
+            frame_step=frame_step,
         )
         if split_f is None or not (rs0 < split_f < limit):
             continue

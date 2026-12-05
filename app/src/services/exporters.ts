@@ -1,4 +1,4 @@
-import type { SurahItem, AlignerProject, PhonemeItem } from '../types/aligner';
+import type { SurahItem, AlignerProject, PhonemeItem, LetterTimingTuple } from '../types/aligner';
 import JSZip from 'jszip';
 
 /**
@@ -57,6 +57,30 @@ interface RawWord {
   start_ms?: unknown;
   end_ms?: unknown;
   phonemes?: unknown;
+  letters?: unknown;
+}
+
+export function cleanLetters(raw: unknown, maxCharCount?: number): LetterTimingTuple[] {
+  if (!Array.isArray(raw)) return [];
+  const out: LetterTimingTuple[] = [];
+  for (const item of raw) {
+    if (!Array.isArray(item) || item.length < 3) continue;
+    const idx = Number(item[0]);
+    const start = Number(item[1]);
+    const end = Number(item[2]);
+    if (
+      Number.isInteger(idx) &&
+      idx >= 0 &&
+      (maxCharCount === undefined || idx < maxCharCount) &&
+      Number.isFinite(start) &&
+      Number.isFinite(end) &&
+      start >= 0 &&
+      end > start
+    ) {
+      out.push([idx, Number(start.toFixed(3)), Number(end.toFixed(3))]);
+    }
+  }
+  return out;
 }
 
 export function cleanPhonemes(raw: unknown): PhonemeItem[] {
@@ -93,6 +117,7 @@ export function cleanWordItem(value: RawWord) {
   const text = value.word ?? value.text;
   if (typeof text !== 'string' || text.length === 0) throw new Error('Word is missing text.');
   const phonemes = cleanPhonemes(value.phonemes);
+  const letters = cleanLetters(value.letters, text.length);
   const ref = typeof (value as { ref?: unknown }).ref === 'string'
     ? (value as { ref?: string }).ref?.trim()
     : undefined;
@@ -103,6 +128,7 @@ export function cleanWordItem(value: RawWord) {
     start: Number(secondsOf(value.start, value.start_ms).toFixed(3)),
     end: Number(secondsOf(value.end, value.end_ms).toFixed(3)),
     ...(phonemes.length > 0 ? { phonemes } : {}),
+    ...(letters.length > 0 ? { letters } : {}),
   };
 }
 

@@ -148,9 +148,7 @@ def emit_status_to_stderr(
     speed_x: Optional[float] = None,
     elapsed: Optional[float] = None,
 ) -> None:
-    """Write a structured status update to the original stderr stream.
-    Compatible with both QuranCaption ('step', 'progress') and QuranReciteToText ('stage', 'percent').
-    """
+    """Write a structured status update to the original stderr stream."""
     try:
         status_payload: Dict[str, Any] = {
             "step": step,
@@ -171,48 +169,6 @@ def emit_status_to_stderr(
         original_stderr_file.flush()
     except Exception:
         pass
-
-
-def normalize_word_boundaries(words: List[Dict[str, Any]], segment_duration: float) -> List[Dict[str, Any]]:
-    """Aligns word ends to next word starts within the segment duration without overlaps."""
-    if not words:
-        return words
-
-    duration = max(0.0, segment_duration)
-    normalized_starts: List[float] = []
-    previous_start = 0.0
-    for index, word in enumerate(words):
-        raw_start = 0.0 if index == 0 else float(word.get("start", 0.0))
-        start = max(previous_start, min(duration, raw_start))
-        normalized_starts.append(start)
-        previous_start = start
-
-    normalized_words: List[Dict[str, Any]] = []
-    for index, word in enumerate(words):
-        start = normalized_starts[index]
-        end = normalized_starts[index + 1] if index < len(words) - 1 else duration
-        normalized_words.append(
-            {
-                **word,
-                "start": round(start, 3),
-                "end": round(max(start, end), 3),
-            }
-        )
-    return normalized_words
-
-
-def adapt_pipeline_result_to_qurancaption(
-    pipeline_result: Any,
-    offset_s: float = 0.0,
-    start_segment_idx: int = 1,
-) -> List[Dict[str, Any]]:
-    """Converts a PipelineResult into QuranCaption's timeline segment list."""
-    if hasattr(pipeline_result, "to_qurancaption_response"):
-        return pipeline_result.to_qurancaption_response(
-            offset_s=offset_s,
-            start_segment_idx=start_segment_idx,
-        )
-    return []
 
 
 def _emit_initial_loading_status(original_stderr_file, config: Any) -> None:
@@ -269,6 +225,7 @@ def _execute_alignment_job(
     audio_path: str,
     qiraat: str,
     original_stderr_file: Any,
+    enable_letter_timing: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Runs decode -> VAD -> Zipformer -> CTC/Quran matching for one audio file."""
     if not os.path.exists(audio_path):
@@ -337,6 +294,7 @@ def _execute_alignment_job(
         export_json_files=False,
         on_progress_event=on_progress,
         qiraat=qiraat,
+        enable_letter_timing=enable_letter_timing,
     )
 
     emit_status_to_stderr(
@@ -346,54 +304,7 @@ def _execute_alignment_job(
         progress=96,
         stage="matching",
     )
-    all_pipeline_segments = list(pipeline_res.segments) if getattr(pipeline_res, "segments", None) else []
-    all_segments = adapt_pipeline_result_to_qurancaption(pipeline_res, offset_s=0.0, start_segment_idx=1)
-
-    all_segments.sort(key=lambda s: s["time_from"])
-    for i in range(len(all_segments) - 1):
-        curr_seg = all_segments[i]
-        next_seg = all_segments[i + 1]
-        if curr_seg["time_to"] > next_seg["time_from"]:
-            curr_seg["time_to"] = next_seg["time_from"]
-            dur = max(0.0, round(curr_seg["time_to"] - curr_seg["time_from"], 3))
-            if curr_seg.get("words"):
-                curr_seg["words"] = normalize_word_boundaries(curr_seg["words"], dur)
-    for idx, seg in enumerate(all_segments, start=1):
-        seg["segment"] = idx
-
-    surahs_list = []
-    if all_pipeline_segments:
-        from collections import defaultdict
-        by_surah = defaultdict(list)
-        for seg_item in all_pipeline_segments:
-            s_num = getattr(seg_item, "surah_number", 1) or 1
-            a_dict = seg_item.to_dict()
-            a_dict["surah"] = s_num
-            a_dict["surah_number"] = s_num
-            by_surah[s_num].append(a_dict)
-        for s_num, ayahs in by_surah.items():
-            s_intro = None
-            for seg_item in all_pipeline_segments:
-                if (getattr(seg_item, "surah_number", 1) or 1) == s_num and getattr(seg_item, "intro", None):
-                    s_intro = seg_item.intro
-                    break
-            if s_intro is None and getattr(all_pipeline_segments[0], "intro", None):
-                s_intro = all_pipeline_segments[0].intro
-
-            surah_entry = {
-                "surah": s_num,
-                "surah_number": s_num,
-                "ayahs": ayahs,
-            }
-            if s_intro:
-                surah_entry["intro"] = s_intro
-            surahs_list.append(surah_entry)
-
-    result = {
-        "total_surahs": len(surahs_list) if surahs_list else 1,
-        "surahs": surahs_list,
-        "segments": all_segments,
-    }
+    result = pipeline_res.to_output_dict()
 
     emit_status_to_stderr(
         original_stderr_file,
@@ -403,7 +314,7 @@ def _execute_alignment_job(
         stage="completed",
     )
 
-    del audio_pcm, pipeline_res, all_pipeline_segments
+    del audio_pcm, pipeline_res
     return result
 
 
@@ -471,7 +382,7 @@ def _run_persistent_worker(args: argparse.Namespace, original_stderr_file: Any) 
         reader_thread.start()
 
         # Reclaim idle RAM automatically if unused for 15 minutes.
-        idle_timeout_s = float(os.environ.get("QC_WORKER_IDLE_TIMEOUT_S", "900"))
+        idle_timeout_s = float(os.environ.get("QRT_WORKER_IDLE_TIMEOUT_S", "900"))
 
         while True:
             try:
@@ -498,6 +409,8 @@ def _run_persistent_worker(args: argparse.Namespace, original_stderr_file: Any) 
             audio_path = str(req.get("audio_path") or "")
             job_fast = bool(req.get("fast", args.fast))
             job_qiraat = str(req.get("qiraat") or args.qiraat or "hafs")
+            req_letters = req.get("letters")
+            job_letters = args.letters if req_letters is None else bool(req_letters)
 
             try:
                 _, job_threads = _apply_job_concurrency(
@@ -519,6 +432,7 @@ def _run_persistent_worker(args: argparse.Namespace, original_stderr_file: Any) 
                     audio_path=audio_path,
                     qiraat=job_qiraat,
                     original_stderr_file=original_stderr_file,
+                    enable_letter_timing=job_letters,
                 )
                 protocol_out.write(json.dumps(res, ensure_ascii=False) + "\n")
                 protocol_out.flush()
@@ -573,6 +487,8 @@ def main() -> int:
     parser.add_argument("--threads", type=int, default=None, help="ONNX execution threads (default: auto/2)")
     parser.add_argument("--workers", type=int, default=None, help="Parallel CPU workers count (default: auto in fast mode)")
     parser.add_argument("--qiraat", type=str, default="hafs", help="Canonical recitation tradition")
+    parser.add_argument("--letters", dest="letters", action="store_true", default=None, help="Include per-letter Uthmani timings in output")
+    parser.add_argument("--no-letters", dest="letters", action="store_false", help="Omit per-letter Uthmani timings from output")
     args = parser.parse_args()
 
     original_stderr_fd = os.dup(2)
@@ -631,6 +547,7 @@ def main() -> int:
             audio_path=effective_audio,
             qiraat=args.qiraat,
             original_stderr_file=original_stderr_file,
+            enable_letter_timing=args.letters,
         )
 
     except Exception as error:

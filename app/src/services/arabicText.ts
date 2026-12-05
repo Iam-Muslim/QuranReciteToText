@@ -1,3 +1,16 @@
+import type { LetterTimingTuple } from '../types/aligner';
+
+export interface WordLetterSpan {
+  /** Display-cleaned slice of the Uthmani word (preserves connecting ligatures when joined in inline spans). */
+  text: string;
+  /** Display label for standalone chip rendering (adds tatweel before bare combining marks). */
+  chipLabel: string;
+  /** 0-based char index where this slice begins in the raw `word` string. */
+  charIndex: number;
+  start: number | null;
+  end: number | null;
+}
+
 /**
  * Quran text reaches the studio from several sources (Uthmani exports, IndoPak
  * spelling, aligner output). Some of them use codepoints the bundled Amiri Quran
@@ -70,4 +83,84 @@ export function toDisplayArabic(text: string): string {
   if (cache.size >= CACHE_LIMIT) cache.clear();
   cache.set(text, cleaned);
   return cleaned;
+}
+
+const COMBINING_MARK_RE = /\p{M}/u;
+
+/**
+ * Partitions an Uthmani word into connected display slices aligned with sparse
+ * `[charIndex, start, end]` letter timings. Keeps combining tashkeel marks
+ * attached to their base letter unless a combining mark itself (e.g. U+0670
+ * dagger alef) carries an independent timing entry.
+ */
+export function buildWordLetterSpans(
+  rawWord: string,
+  letters?: ReadonlyArray<LetterTimingTuple>,
+): WordLetterSpan[] {
+  if (!rawWord) return [];
+
+  const timedByIdx = new Map<number, LetterTimingTuple>();
+  if (Array.isArray(letters)) {
+    for (const entry of letters) {
+      if (!Array.isArray(entry) || entry.length < 3) continue;
+      const [idx, start, end] = entry;
+      if (
+        Number.isInteger(idx) &&
+        idx >= 0 &&
+        idx < rawWord.length &&
+        Number.isFinite(start) &&
+        Number.isFinite(end) &&
+        start >= 0 &&
+        end > start &&
+        !timedByIdx.has(idx)
+      ) {
+        timedByIdx.set(idx, [idx, start, end]);
+      }
+    }
+  }
+
+  const spans: WordLetterSpan[] = [];
+  let spanStart = 0;
+
+  const pushSlice = (startIdx: number, endIdx: number) => {
+    const rawSlice = rawWord.slice(startIdx, endIdx);
+    const timing = timedByIdx.get(startIdx);
+    const text = toDisplayArabic(rawSlice);
+    if (!text && !timing) return;
+    spans.push({
+      text: text || formatPhonemeLabel(rawSlice),
+      chipLabel: formatPhonemeLabel(rawSlice) || text,
+      charIndex: startIdx,
+      start: timing ? timing[1] : null,
+      end: timing ? timing[2] : null,
+    });
+  };
+
+  for (let i = 1; i < rawWord.length; i++) {
+    if (timedByIdx.has(i) || !COMBINING_MARK_RE.test(rawWord[i])) {
+      pushSlice(spanStart, i);
+      spanStart = i;
+    }
+  }
+  pushSlice(spanStart, rawWord.length);
+  return spans;
+}
+
+export interface TimedLetterChip {
+  text: string;
+  chipLabel: string;
+  charIndex: number;
+  start: number;
+  end: number;
+}
+
+/** Returns only the timed Uthmani letter spans for chip/timeline strips. */
+export function getTimedLetterChips(
+  rawWord: string,
+  letters?: ReadonlyArray<LetterTimingTuple>,
+): TimedLetterChip[] {
+  if (!rawWord || !Array.isArray(letters) || letters.length === 0) return [];
+  return buildWordLetterSpans(rawWord, letters).filter(
+    (span): span is TimedLetterChip => span.start !== null && span.end !== null,
+  );
 }

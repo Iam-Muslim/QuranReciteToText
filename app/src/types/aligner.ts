@@ -4,6 +4,9 @@ export interface PhonemeItem {
   end: number;
 }
 
+/** Compact Uthmani letter timing tuple: [charIndex, startSeconds, endSeconds]. */
+export type LetterTimingTuple = [number, number, number];
+
 export interface AlignedWord {
   word: string;
   location: string;
@@ -16,6 +19,8 @@ export interface AlignedWord {
   is_phantom?: boolean;
   is_verified?: boolean;
   phonemes?: PhonemeItem[];
+  /** Per-letter Uthmani timings indexed into `word`: [charIndex, start, end]. */
+  letters?: LetterTimingTuple[];
   is_repetition?: boolean;
 }
 
@@ -260,5 +265,5 @@ export type AlignEvent =
   | { type: 'complete'; code: number; audio_path: string; result: unknown }
   | { type: 'error'; code?: number; message: string };
 
-export type StudioViewMode = 'mushaf_page' | 'ayah_studio' | 'phoneme_inspector';
+export type StudioViewMode = 'mushaf_page' | 'ayah_studio' | 'phoneme_inspector' | 'letter_inspector';
 export type StudioLoopMode = 'none' | 'ayah' | 'word';

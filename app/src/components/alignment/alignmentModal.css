@@ -258,8 +258,9 @@
 
 .settings-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 18px;
+  gap: 10px 16px;
   padding: 11px 14px;
   border-radius: var(--radius-md);
   border: 1px solid var(--border-subtle);

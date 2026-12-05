@@ -43,6 +43,7 @@ interface AlignRequest {
   audio_path?: string;
   fast?: boolean;
   qiraat?: string;
+  letter_timing?: boolean;
 }
 
 /**

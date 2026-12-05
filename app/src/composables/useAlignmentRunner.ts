@@ -116,6 +116,7 @@ export function useAlignmentRunner(
   fastMode: Ref<boolean>,
   consoleBoxRef: Ref<HTMLElement | null>,
   onSingleSuccessCallback?: () => void,
+  letterTiming?: Ref<boolean>,
 ) {
   let alignEventUnlisten: (() => void) | null = null;
   let alignPrepUnlisten: (() => void) | null = null;
@@ -558,6 +559,7 @@ export function useAlignmentRunner(
           audio_path: audioPath,
           fast: fastMode.value,
           qiraat: normalizeRiwayahKey(selectedRiwayah.value).toLowerCase(),
+          letter_timing: letterTiming ? letterTiming.value : true,
         });
 
         // Covers the tiny window where pause landed while the worker was still

@@ -18,7 +18,7 @@ import {
   type CommitOperation,
   type CommitOutput,
 } from '@huggingface/hub';
-import { exportCanonicalJson, exportPeaksJson, cleanPhonemes } from './exporters';
+import { exportCanonicalJson, exportPeaksJson, cleanPhonemes, cleanLetters } from './exporters';
 import { getSurahMeta } from '../data/quranMetadata';
 import { isRecord } from './jsonGuards';
 
@@ -736,6 +736,7 @@ function parseWord(value: unknown, surah: number, ayah: number, field: string): 
   if (end < start) throw new Error(`${field}.end must not be before start.`);
 
   const phonemes = value.phonemes === undefined ? undefined : cleanPhonemes(value.phonemes as unknown[]);
+  const letters = value.letters === undefined ? undefined : cleanLetters(value.letters as unknown[], text.length);
   const score = optionalNumber(value.score, `${field}.score`);
   const ref = optionalString(value.ref, `${field}.ref`);
   return {
@@ -746,6 +747,7 @@ function parseWord(value: unknown, surah: number, ayah: number, field: string): 
     end,
     ...(score !== undefined ? { score } : {}),
     ...(phonemes && phonemes.length > 0 ? { phonemes } : {}),
+    ...(letters && letters.length > 0 ? { letters } : {}),
     ...(optionalBoolean(value.is_repetition, `${field}.is_repetition`) === true ? { is_repetition: true } : {}),
   };
 }
