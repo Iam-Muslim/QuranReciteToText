@@ -1,8 +1,14 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import { getCanonicalAyahWords, resolveWordDomTarget, wordDomKey } from '../mushafHighlight';
-import { buildWordLetterSpans, getTimedLetterChips } from '../arabicText';
+import {
+  activeLetterTiming,
+  buildWordLetterSpans,
+  getTimedLetterChips,
+  hasTimedLetterTimings,
+} from '../arabicText';
+import { buildLetterDisplaySlices } from '../letterHighlight';
 import { projectStore } from '../projectStore';
-import type { AlignedWord, AyahItem } from '../../types/aligner';
+import type { AlignedWord, AyahItem, LetterTimingTuple } from '../../types/aligner';
 
 function makeWord(location: string, start: number, end: number, isRep = false): AlignedWord {
   return {
@@ -131,5 +137,125 @@ describe('Mushaf word highlighting on repetitions', () => {
       [daggerIdx, 0.6, 0.9],
     ]);
     expect(chips).toHaveLength(2);
+  });
+});
+
+describe('activeLetterTiming', () => {
+  const letters: LetterTimingTuple[] = [
+    [1, 0.10, 0.20],
+    [3, 0.25, 0.40],
+  ];
+
+  it('selects the letter whose span contains the playhead', () => {
+    expect(activeLetterTiming(letters, 0.15)?.[0]).toBe(1);
+    expect(activeLetterTiming(letters, 0.30)?.[0]).toBe(3);
+  });
+
+  it('treats both ends as inclusive', () => {
+    expect(activeLetterTiming(letters, 0.10)?.[0]).toBe(1);
+    expect(activeLetterTiming(letters, 0.20)?.[0]).toBe(1);
+    expect(activeLetterTiming(letters, 0.40)?.[0]).toBe(3);
+  });
+
+  it('returns null before the first letter, after the last, and in an untimed gap', () => {
+    expect(activeLetterTiming(letters, 0.05)).toBeNull();
+    expect(activeLetterTiming(letters, 0.225)).toBeNull();
+    expect(activeLetterTiming(letters, 0.50)).toBeNull();
+  });
+
+  it('prefers the later letter at a shared boundary', () => {
+    const adjacent: LetterTimingTuple[] = [
+      [1, 0.0, 0.5],
+      [2, 0.5, 0.8],
+    ];
+    expect(activeLetterTiming(adjacent, 0.5)?.[0]).toBe(2);
+  });
+
+  it('ignores malformed tuples and missing timing data', () => {
+    const messy = [
+      [1, 0.0, 0.2],
+      [2, 0.4, 0.4],
+      [-1, 0.1, 0.2],
+      ['3', 0.1, 0.2],
+      [4, Number.NaN, 0.5],
+    ] as unknown as LetterTimingTuple[];
+    expect(activeLetterTiming(messy, 0.1)?.[0]).toBe(1);
+    expect(activeLetterTiming(messy, 0.3)).toBeNull();
+    expect(activeLetterTiming(undefined, 0.1)).toBeNull();
+    expect(activeLetterTiming([], 0.1)).toBeNull();
+  });
+
+  it('detects usable letter timings without building spans', () => {
+    expect(hasTimedLetterTimings(letters)).toBe(true);
+    expect(hasTimedLetterTimings([[1, 0.2, 0.1]] as LetterTimingTuple[])).toBe(false);
+    expect(hasTimedLetterTimings(undefined)).toBe(false);
+  });
+});
+
+describe('buildLetterDisplaySlices', () => {
+  it('expands the timed dagger alef in الكافرون to its whole visual cluster', () => {
+    // Raw: ٱ ل ْ ك َ ـ ٰ ف ِ ر ُ و ن َ
+    // The dagger alef is a zero-advance combining mark at raw index 6. Its
+    // timing must paint the stretched base letter too (raw 3..7 = كَـٰ), not
+    // just the invisible mark.
+    const word = 'ٱلْكَـٰفِرُونَ';
+    const letters: LetterTimingTuple[] = [
+      [1, 23.105, 23.265],
+      [3, 23.265, 23.425],
+      [6, 23.425, 23.585],
+      [7, 23.585, 23.825],
+      [9, 23.825, 24.025],
+      [11, 24.025, 24.225],
+      [12, 24.225, 24.545],
+    ];
+
+    const slices = buildLetterDisplaySlices(word, letters);
+    expect(slices.find(slice => slice.charIndex === 6)).toMatchObject({
+      displayStart: 3,
+      displayLength: 4,
+      start: 23.425,
+      end: 23.585,
+    });
+    // The base letter's own slice is never enlarged by the mark's expansion.
+    expect(slices.find(slice => slice.charIndex === 3)).toMatchObject({
+      displayStart: 3,
+      displayLength: 2,
+    });
+  });
+
+  it('expands a timed mark without tatweel back to its base letter only', () => {
+    // Raw: ب َ س ْ م ِ — the fatha at index 1 paints بَ (raw 0..2).
+    const slices = buildLetterDisplaySlices('بَسْمِ', [[1, 0.1, 0.2]]);
+    expect(slices).toEqual([
+      expect.objectContaining({ charIndex: 1, displayStart: 0, displayLength: 2 }),
+    ]);
+  });
+
+  it('adjusts offsets when display cleaning drops or expands characters', () => {
+    // ZWSP at raw index 1 is dropped, shifting the following letter from raw 2 to display 1.
+    const withZwsp = buildLetterDisplaySlices('ق\u200Bل', [
+      [0, 0, 0.2],
+      [2, 0.2, 0.4],
+    ]);
+    expect(withZwsp.find(slice => slice.charIndex === 2)).toMatchObject({
+      displayStart: 1,
+      displayLength: 1,
+    });
+
+    // ﷲ expands to four display characters (الله).
+    const ligature = buildLetterDisplaySlices('\uFDF2', [[0, 0.5, 0.8]]);
+    expect(ligature).toEqual([
+      expect.objectContaining({ charIndex: 0, displayStart: 0, displayLength: 4 }),
+    ]);
+
+    // A dropped private-use mark must not shift the timed letter after it.
+    const withPua = buildLetterDisplaySlices('ق\uE000ل', [
+      [0, 0, 0.2],
+      [2, 0.2, 0.4],
+    ]);
+    expect(withPua.find(slice => slice.charIndex === 2)).toMatchObject({
+      displayStart: 1,
+      displayLength: 1,
+    });
   });
 });

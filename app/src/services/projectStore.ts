@@ -61,6 +61,7 @@ import {
 } from './api';
 import { vaultSave, vaultLoad, vaultDelete, vaultDuplicate, persistProjectAudio, safeProjectFileName, uniqueVaultFileName, vaultList } from './projectVault';
 import { auditSurah, hasCanonicalPhonemeMap, loadCanonicalPhonemes } from './auditorEngine';
+import { hasTimedLetterTimings } from './arabicText';
 import { Quran } from './Quran';
 import { AutosaveService, type SaveStatus } from './autosaveService';
 import { parseCanonicalSurahs } from './segmentIngest';
@@ -104,6 +105,12 @@ class ProjectStore {
   public activeAyahNumber = ref<number | null>(null);
   public activeWordLocation = ref<string | null>(null);
   public currentTime = ref<number>(0);
+  /**
+   * Latest playhead time, updated every animation frame without triggering
+   * reactivity. DOM-driven letter karaoke reads this to stay at 60 fps while
+   * `currentTime` is published at display rate.
+   */
+  public latestPlaybackTime = 0;
   public currentKaraokeLocation = ref<string | null>(null);
   /**
    * Word under the playhead, cached so the animation loop never filters the
@@ -124,7 +131,7 @@ class ProjectStore {
   public isMuted = ref<boolean>(false);
 
   // UI & View Mode States
-  public viewMode = ref<StudioViewMode>('phoneme_inspector');
+  public viewMode = ref<StudioViewMode>('letter_inspector');
   public loopMode = ref<StudioLoopMode>('none');
   public autoScrollMushaf = ref<boolean>(true);
   public issuesDrawerOpen = ref<boolean>(false);
@@ -331,6 +338,22 @@ class ProjectStore {
     return list;
   });
 
+  /**
+   * Whether any word in the active surah carries per-letter Uthmani timings.
+   * Cheap early-exit scan, cached until the project or active surah changes.
+   */
+  public activeSurahHasLetterTimings = computed<boolean>(() => {
+    const surah = this.activeSurah.value;
+    if (!surah) return false;
+    if ((surah.intro?.words || []).some(word => hasTimedLetterTimings(word.letters))) return true;
+    for (const ayah of surah.ayahs || []) {
+      for (const segment of ayah.segments || []) {
+        if ((segment.words || []).some(word => hasTimedLetterTimings(word.letters))) return true;
+      }
+    }
+    return false;
+  });
+
   // Structured list of Timeline Segments in active Surah (matching QuranCaption segment/repetition model)
   public activeSegments = computed<TimelineSegmentItem[]>(() => {
     const surah = this.activeSurah.value;
@@ -464,6 +487,7 @@ class ProjectStore {
   // playhead crosses a word; the reactive clock is published at display rate so
   // progress listeners never force a full re-render on every animation frame.
   public updateCurrentTime(t: number, force: boolean = false) {
+    this.latestPlaybackTime = t;
     // Fast path: still inside the cached word (no array scan).
     const cached = this.karaokeWord;
     if (cached && t >= cached.start && t <= cached.end) {

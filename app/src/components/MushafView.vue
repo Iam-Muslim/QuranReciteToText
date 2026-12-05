@@ -1,7 +1,6 @@
 <template>
   <div class="mushaf-container" ref="scroller">
 
-
     <!-- Empty State -->
     <div v-if="!projectStore.activeSurah.value" class="mushaf-empty-wrapper">
       <div class="mushaf-empty-card">
@@ -176,7 +175,7 @@
       v-else-if="projectStore.viewMode.value === 'letter_inspector'"
       class="phoneme-inspector-wrapper"
     >
-      <div v-if="!surahHasLetterTimings" class="lt-empty-banner">
+      <div v-if="!letterInspectorHasTimings" class="lt-empty-banner">
         No Uthmani letter timings found in this surah. Enable <strong>Uthmani letters</strong> before aligning, or import JSON containing <code>letters</code>.
       </div>
 
@@ -210,18 +209,7 @@
                 @click="handleWordClick(entry.word)"
                 :id="entry.id"
               >
-                <span class="lt-word-text" dir="rtl">
-                  <span
-                    v-for="span in entry.spans"
-                    :key="span.charIndex"
-                    class="lt-inline-char"
-                    :class="{
-                      'lt-char-playing': isLetterSpanActive(span.start, span.end),
-                      'lt-char-untimed': span.start === null,
-                    }"
-                    @click.stop="span.start !== null ? seekTo(span.start) : handleWordClick(entry.word)"
-                  >{{ span.text }}</span>
-                </span>
+                <span class="lt-word-text" dir="rtl">{{ arabic(entry.word.word) }}</span>
                 <div class="ph-chain lt-chain" v-if="entry.timedChips.length">
                   <span
                     v-for="chip in entry.timedChips"
@@ -245,19 +233,28 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, watch, nextTick, onUnmounted } from 'vue';
+import { ref, computed, watch, nextTick, onMounted, onUnmounted } from 'vue';
 import { projectStore } from '../services/projectStore';
 import {
-  buildWordLetterSpans,
+  activeLetterTiming,
   formatPhonemeLabel,
+  getTimedLetterChips,
+  hasTimedLetterTimings,
   toDisplayArabic,
-  type TimedLetterChip,
 } from '../services/arabicText';
 import {
   getCanonicalAyahWords,
   resolveWordDomTarget,
   wordDomKey,
 } from '../services/mushafHighlight';
+import {
+  buildLetterDisplaySlices,
+  clearLetterHighlight,
+  findWordTextNode,
+  paintLetterHighlight,
+  supportsLetterHighlight,
+  type LetterDisplaySlice,
+} from '../services/letterHighlight';
 import { 
   RiwayahProvider, 
   isNonHafsRiwayah
@@ -295,7 +292,7 @@ watch(
   { immediate: true }
 );
 
-// The Mushaf holds a whole surah of spans; binding the karaoke class on every
+// The Mushaf holds a whole surah of words; binding the karaoke class on every
 // word forced Vue to re-render all of them once per word. The highlight is now
 // applied imperatively to the single active element instead.
 const scroller = ref<HTMLElement | null>(null);
@@ -314,6 +311,12 @@ function wordElements(word: AlignedWord | null): HTMLElement[] {
   return el ? [el] : [];
 }
 
+/** Letter karaoke is always on wherever this surah has letter timings. */
+const letterModeActive = computed(() =>
+  projectStore.activeSurahHasLetterTimings.value &&
+  supportsLetterHighlight(),
+);
+
 let highlightClass = 'active-karaoke';
 
 function applyHighlight() {
@@ -326,7 +329,11 @@ function applyHighlight() {
   const word = active ? (projectStore.currentWordAtPlayhead.value ?? null) : null;
 
   const next = wordElements(word);
-  const cls = mode === 'phoneme_inspector' || mode === 'letter_inspector' ? 'ph-active' : 'active-karaoke';
+  // The word keeps its normal wash; letter karaoke only changes the glyph color
+  // on top of it, so both cues stay visible at the same time.
+  const cls = mode === 'phoneme_inspector' || mode === 'letter_inspector'
+    ? 'ph-active'
+    : 'active-karaoke';
 
   if (cls === highlightClass && next.length === highlightedEls.length && next.every((el, i) => el === highlightedEls[i])) return;
   for (const el of highlightedEls) {
@@ -335,7 +342,9 @@ function applyHighlight() {
   }
   highlightClass = cls;
   highlightedEls = next;
-  for (const el of next) el.classList.add(cls);
+  if (cls) {
+    for (const el of next) el.classList.add(cls);
+  }
 }
 
 let focusedAyahEl: HTMLElement | null = null;
@@ -402,9 +411,8 @@ const letterInspectorRows = computed(() => {
   if (!surah) return [];
 
   const mapWord = (word: AlignedWord, key: string, id?: string) => {
-    const spans = buildWordLetterSpans(word.word, word.letters);
-    const timedChips = spans.filter((s): s is TimedLetterChip => s.start !== null && s.end !== null);
-    return { word, key, id, domKey: wordDomKey(word), spans, timedChips };
+    const timedChips = getTimedLetterChips(word.word, word.letters);
+    return { word, key, id, domKey: wordDomKey(word), timedChips };
   };
 
   const rows = [];
@@ -444,8 +452,11 @@ const letterInspectorRows = computed(() => {
   return rows;
 });
 
-const surahHasLetterTimings = computed(() =>
-  letterInspectorRows.value.some(row => row.segments.some(seg => seg.words.some(w => w.timedChips.length > 0))),
+/** The inspector lists ayah words only, so its empty state follows those rows. */
+const letterInspectorHasTimings = computed(() =>
+  letterInspectorRows.value.some(row =>
+    row.segments.some(seg => seg.words.some(word => word.timedChips.length > 0)),
+  ),
 );
 
 function isPhonemeActive(ph: PhonemeItem): boolean {
@@ -474,6 +485,106 @@ function playAyah(ayah: AyahItem) {
 function seekTo(t: number) {
   projectStore.requestSeek(t);
 }
+
+// ---- Uthmani letter karaoke ------------------------------------------------
+// One registered Range paints the active letter through the CSS Custom
+// Highlight API. The whole surah stays plain text, so this adds no per-letter
+// DOM, no layout work, and no Vue re-renders.
+let letterFrame = 0;
+let letterWordRef: AlignedWord | null = null;
+let letterSlices: LetterDisplaySlice[] = [];
+let letterTextNode: Text | null = null;
+let letterLastIndex: number | null = null;
+let letterLastTime = Number.NEGATIVE_INFINITY;
+let letterPainted = false;
+
+function clearPaintedLetter() {
+  if (!letterPainted) return;
+  clearLetterHighlight();
+  letterPainted = false;
+  letterLastIndex = null;
+}
+
+function resetLetterTracking() {
+  clearPaintedLetter();
+  letterWordRef = null;
+  letterSlices = [];
+  letterTextNode = null;
+  letterLastIndex = null;
+  letterLastTime = Number.NEGATIVE_INFINITY;
+}
+
+function stopLetterLoop() {
+  if (letterFrame) {
+    cancelAnimationFrame(letterFrame);
+    letterFrame = 0;
+  }
+  resetLetterTracking();
+}
+
+function startLetterLoop() {
+  if (letterFrame || !letterModeActive.value) return;
+  letterFrame = requestAnimationFrame(letterTick);
+}
+
+function letterTick() {
+  if (!letterModeActive.value) {
+    letterFrame = 0;
+    resetLetterTracking();
+    return;
+  }
+  letterFrame = requestAnimationFrame(letterTick);
+
+  const word = projectStore.currentWordAtPlayhead.value;
+  if (!word || !hasTimedLetterTimings(word.letters)) {
+    clearPaintedLetter();
+    letterLastTime = projectStore.latestPlaybackTime;
+    return;
+  }
+
+  const time = projectStore.latestPlaybackTime;
+  // Most frames stay inside the same letter: one comparison, no DOM work.
+  if (word === letterWordRef && time === letterLastTime && letterTextNode?.isConnected) return;
+  letterLastTime = time;
+
+  if (word !== letterWordRef) {
+    clearPaintedLetter();
+    letterWordRef = word;
+    letterSlices = buildLetterDisplaySlices(word.word, word.letters);
+    letterTextNode = null;
+    letterLastIndex = null;
+  }
+
+  if (!letterTextNode?.isConnected) {
+    letterTextNode = findWordTextNode(wordElements(word)[0] ?? null);
+    if (!letterTextNode) {
+      clearPaintedLetter();
+      return;
+    }
+    letterLastIndex = null;
+  }
+
+  const timing = activeLetterTiming(word.letters, time);
+  if (!timing) {
+    clearPaintedLetter();
+    return;
+  }
+
+  const index = timing[0];
+  if (index === letterLastIndex && letterPainted) return;
+
+  const slice = letterSlices.find(entry => entry.charIndex === index);
+  if (!slice || !paintLetterHighlight(letterTextNode, slice.displayStart, slice.displayLength)) {
+    clearPaintedLetter();
+    return;
+  }
+  letterLastIndex = index;
+  letterPainted = true;
+}
+
+onMounted(() => {
+  startLetterLoop();
+});
 
 let longPressTimer: ReturnType<typeof setTimeout> | null = null;
 let touchDidMove = false;
@@ -514,6 +625,7 @@ onUnmounted(() => {
     longPressTimer = null;
   }
   if (followFrame) cancelAnimationFrame(followFrame);
+  stopLetterLoop();
   for (const el of highlightedEls) {
     el.classList.remove('active-karaoke');
     el.classList.remove('ph-active');
@@ -545,8 +657,21 @@ watch(() => projectStore.activeAyahNumber.value, (ayahNum) => {
 watch(() => projectStore.activeAyahNumber.value, () => applyAyahFocus(), { flush: 'sync' });
 watch(() => projectStore.activeWordLocation.value, () => applyHighlight(), { flush: 'sync' });
 watch(() => projectStore.isPlaying.value, () => applyHighlight(), { flush: 'sync' });
-watch(() => projectStore.activeSurah.value, () => nextTick(() => { applyHighlight(); applyAyahFocus(); }));
-watch(() => projectStore.viewMode.value, () => { highlightedEls = []; applyHighlight(); }, { flush: 'sync' });
+watch(letterModeActive, (active) => {
+  if (active) startLetterLoop();
+  else stopLetterLoop();
+  applyHighlight();
+  nextTick(() => applyHighlight());
+}, { flush: 'sync' });
+watch(() => projectStore.activeSurah.value, () => {
+  resetLetterTracking();
+  nextTick(() => { applyHighlight(); applyAyahFocus(); });
+});
+watch(() => projectStore.viewMode.value, () => {
+  resetLetterTracking();
+  highlightedEls = [];
+  applyHighlight();
+}, { flush: 'sync' });
 </script>
 
 <style scoped>
@@ -564,8 +689,6 @@ watch(() => projectStore.viewMode.value, () => { highlightedEls = []; applyHighl
     padding: 8px 10px 24px;
   }
 }
-
-
 
 /* Empty State */
 .mushaf-empty-wrapper {
@@ -901,22 +1024,8 @@ html[data-theme='light'] .ph-atom.atom-playing {
   color: var(--text-main);
   unicode-bidi: plaintext;
 }
-.lt-inline-char {
-  display: inline;
-  cursor: pointer;
-  transition: color 80ms linear;
-}
-.lt-inline-char.lt-char-untimed {
-  opacity: 0.48;
-}
-.lt-inline-char.lt-char-playing {
-  color: var(--emerald-primary);
-}
 .lt-atom {
   font-size: 11px;
   padding: 1px 5px;
-}
-html[data-theme='light'] .lt-inline-char.lt-char-playing {
-  color: #059669;
 }
 </style>

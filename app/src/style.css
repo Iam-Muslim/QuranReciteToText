@@ -569,6 +569,17 @@ html[data-theme='light'] .quran-word-item.active-karaoke {
   font-weight: 600;
 }
 
+/* Uthmani letter karaoke. Painted through the CSS Custom Highlight API so the
+   text stays one node per word. Gold is deliberately distinct from the emerald
+   word wash, so both cues stay readable at the same time. Color only: the
+   letter must not change weight, size, spacing, opacity, or background. */
+::highlight(quran-letter-current) {
+  color: var(--gold-primary, #c29632) !important;
+}
+html[data-theme='light'] ::highlight(quran-letter-current) {
+  color: #a16207 !important;
+}
+
 html[data-theme='light'] .quran-word-item.is-selected {
   background: rgba(217, 119, 6, 0.14) !important;
   color: #78350f !important;

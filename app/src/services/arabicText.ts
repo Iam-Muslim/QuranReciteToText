@@ -87,6 +87,50 @@ export function toDisplayArabic(text: string): string {
 
 const COMBINING_MARK_RE = /\p{M}/u;
 
+/** Validates one `[charIndex, start, end]` entry before it is trusted. */
+function isTimingTuple(entry: unknown): entry is LetterTimingTuple {
+  if (!Array.isArray(entry) || entry.length < 3) return false;
+  const [index, start, end] = entry as unknown[];
+  return (
+    typeof index === 'number' &&
+    Number.isInteger(index) &&
+    index >= 0 &&
+    typeof start === 'number' &&
+    Number.isFinite(start) &&
+    start >= 0 &&
+    typeof end === 'number' &&
+    Number.isFinite(end) &&
+    end > start
+  );
+}
+
+/**
+ * Returns the Uthmani letter whose time span contains `time`, or `null` during
+ * an untimed gap. At a shared boundary the later-starting letter wins so the
+ * karaoke moves forward instead of sticking to the previous letter.
+ */
+export function activeLetterTiming(
+  letters: ReadonlyArray<LetterTimingTuple> | undefined,
+  time: number,
+): LetterTimingTuple | null {
+  if (!Array.isArray(letters) || !Number.isFinite(time)) return null;
+  let active: LetterTimingTuple | null = null;
+  for (const entry of letters) {
+    if (!isTimingTuple(entry)) continue;
+    const [, start, end] = entry;
+    if (time < start || time > end) continue;
+    if (!active || start >= active[1]) active = entry;
+  }
+  return active;
+}
+
+/** Cheap presence check used to enable the display toggle without building spans. */
+export function hasTimedLetterTimings(
+  letters: ReadonlyArray<LetterTimingTuple> | undefined,
+): boolean {
+  return Array.isArray(letters) && letters.some(isTimingTuple);
+}
+
 /**
  * Partitions an Uthmani word into connected display slices aligned with sparse
  * `[charIndex, start, end]` letter timings. Keeps combining tashkeel marks
