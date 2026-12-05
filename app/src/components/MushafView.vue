@@ -669,8 +669,12 @@ watch(() => projectStore.activeSurah.value, () => {
 });
 watch(() => projectStore.viewMode.value, () => {
   resetLetterTracking();
-  highlightedEls = [];
-  applyHighlight();
+  // The new view's DOM only exists after this tick; reapply the word wash then
+  // so letter and word highlighting stay visible across view switches.
+  nextTick(() => {
+    applyHighlight();
+    applyAyahFocus();
+  });
 }, { flush: 'sync' });
 </script>
 

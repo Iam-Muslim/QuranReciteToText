@@ -30,6 +30,7 @@ from src.matching.phonetics import (
     _compute_deletion_costs_fast,
     ISTIAADHA_TEXT,
     ISTIAADHA_PH,
+    ZERO_COST_MARKERS,
     TAKBEER_TEXT,
     TAKBEER_PH,
     TASMEE_TEXT,
@@ -189,13 +190,39 @@ def _align_and_package_ayahs(
         word_passes.append((curr_w, span_s, m))
 
     min_cov = getattr(cfg, "min_word_coverage", getattr(config, "MIN_WORD_COVERAGE", 0.35))
+    _harakat_straddle = frozenset("\u064E\u064F\u0650")
+    skip_next_start_tok = -1
 
-    for w, s_char, e_char in word_passes:
+    for idx_wp, (w, s_char, e_char) in enumerate(word_passes):
         if e_char > s_char:
             t_s = char_to_tok[s_char]
             t_e = char_to_tok[e_char]
-            if t_e > t_s and 0 <= w < word_count:
-                rw = ref_data.words[w]
+            if skip_next_start_tok >= 0:
+                if t_s == skip_next_start_tok and t_s + 1 <= t_e:
+                    t_s += 1
+                skip_next_start_tok = -1
+
+            rw = ref_data.words[w] if 0 <= w < word_count else None
+            if (
+                rw is not None
+                and e_char < m
+                and t_e < total_tokens
+                and char_to_tok[e_char] == char_to_tok[e_char - 1]
+            ):
+                straddle_tok = aligned_tokens[t_e]
+                sph = straddle_tok.phoneme
+                if (
+                    len(sph) == 2
+                    and sph[1] in _harakat_straddle
+                    and sph[0] != sph[1]
+                    and rw.phoneme.endswith(sph[0])
+                ):
+                    w_next = int(char_word_map[e_char])
+                    if w_next < 0 or not ref_data.words[w_next].phoneme.startswith(sph[0]):
+                        t_e += 1
+                        skip_next_start_tok = char_to_tok[e_char]
+
+            if t_e > t_s and rw is not None:
                 ref_len = len(rw.phoneme)
 
                 # Reference boundary for word w within the current sub_r_str window
@@ -554,7 +581,7 @@ _AR_DIACRITICS = set("\u064b\u064c\u064d\u064e\u064f\u0650\u0651\u0652\u0653\u06
 _AR_SHORT_VOWELS = {"\u064e", "\u064f", "\u0650"}
 _TANWEEN = {"\u064b", "\u064c", "\u064d"}
 _HAMZAT_WASL = "\u0671"
-_PURE_MADD_BASE = set("اويى\u0670ۥۦـ")
+_PURE_MADD_BASE = set("اويۥۦـ")
 
 
 def _strip_ar_marks(text: str) -> str:
@@ -875,9 +902,10 @@ def _update_adjacent_segment_ends(
 
 _VOICELESS_OBSTRUENT_CONSONANTS = frozenset("صخثكشفقسطتحس")
 _VOICELESS_FRICATIVE_CONSONANTS = frozenset("فشصسثحخ")
+_PLOSIVE_ENDINGS = frozenset("قتطكدبج")
 _CLOSING_ONSET_CONSONANTS = _VOICELESS_OBSTRUENT_CONSONANTS | frozenset("جمضظ")
 _STOP_FRIC_ENDINGS = frozenset("تكقطدبجفسشخحذزثصضظ")
-_VOWEL_OR_MADD_ENDINGS = frozenset("اوىۦۥ\u064e\u064f\u0650")
+_VOWEL_OR_MADD_ENDINGS = frozenset("اويۦۥ\u064e\u064f\u0650")
 _VOICED_IKHFA_RELEASES = frozenset("دطجذزظ")
 _MADD_VOWEL_TOKENS = frozenset({"اا", "اااا", "ۦۦ", "ۦۦۦۦ", "ۥۥ", "ۥۥۥۥ"})
 
@@ -965,7 +993,7 @@ def _find_10ms_closure_dip_entry(
     if pw.ref and pw.ref[-1] in _STOP_FRIC_ENDINGS and lph not in ("ا", "اا", "ۦ", "ۦۦ", "ۥ", "ۥۥ", "ںںں", "۾۾۾"):
         return None
     pk_prev = float(pphs[-1].get("peak_timestamp", ps))
-    if pk_prev >= ps - 0.060:
+    if pk_prev >= ps - 0.060 or (ps - pk_prev) >= 0.500:
         return None
     sa = max(0, int(round(max(float(pw.start) + 0.040, pk_prev + 0.020, ps - max_pull_s) / 0.010)))
     sb = min(len(rms10), int(round(ps / 0.010)))
@@ -1021,7 +1049,12 @@ def _find_10ms_ba_forward_dip_entry(
     drop_db: float = 4.0,
     max_push_s: float = 0.080,
 ) -> Optional[float]:
-    """Advances an early bilabial `ب` onset to the entry of its following closure dip."""
+    """Refines bilabial `ب` onset to its closure dip entry, checking backward before forward."""
+    t_back = _find_10ms_closure_dip_entry(
+        rms10, pw, float(cw.start), drop_db=5.5, right_win_frames=8, f0_ch="ب"
+    )
+    if t_back is not None and float(pw.start) < t_back < float(cw.end):
+        return t_back
     if len(rms10) == 0:
         return None
     ps = float(cw.start)
@@ -1167,7 +1200,7 @@ def _find_10ms_sonorant_mel_dip(
     post_peak = float(np.max(mel_mid[exit_k + 1 : sb_k])) if exit_k + 1 < sb_k else -99.0
     if sb_k - enter_k >= 3 and (sb_k - exit_k <= 5 or post_peak < left_m - 0.35):
         cand = round((i0 + enter_k) * 0.010, 3)
-        if pw.start < cand < cw.end and cand < ps:
+        if pw.start < cand < cw.end and cand < ps and (cand - pk_prev) >= 0.085:
             return cand
     return None
 
@@ -1475,6 +1508,19 @@ def _refine_wasl_geminate_boundaries(
                     new_t = _find_small_gap_wasl_closure_entry(_ensure_rms10(), pw, pk_prev, cw.start)
                     if new_t is not None and pw.start < new_t < cw.end:
                         _set_contiguous_word_boundary(seg_p, sub_p, pw, seg_c, sub_c, cw, new_t)
+            elif (
+                0.02 < gap_pw_cw <= 0.14
+                and _is_sequential_word_pair(seg_p, sub_p, pw, seg_c, sub_c, cw, same_ayah_only=True)
+            ):
+                # Short intra-ayah gaps after plosive codas above room-tone floor are stop closures, not pauses.
+                pphs = pw.phonemes or []
+                lph = str(pphs[-1].get("phoneme", "")) if pphs else ""
+                if len(lph) == 1 and lph in _PLOSIVE_ENDINGS:
+                    r_db, p01 = _ensure_rms()
+                    f0 = max(0, int(round(float(pw.end) / FRAME_STEP)))
+                    f1 = min(len(r_db), int(round(float(cw.start) / FRAME_STEP)) + 1)
+                    if f1 > f0 and float(np.min(r_db[f0:f1])) > p01 + 4.0:
+                        _set_contiguous_word_boundary(seg_p, sub_p, pw, seg_c, sub_c, cw, float(cw.start))
             continue
 
         if mode is not None:
@@ -1542,6 +1588,10 @@ def _refine_wasl_geminate_boundaries(
             )
             if new_t is None or not (pw.start < new_t < c0_e) or not (pw.start < new_t < cw.end):
                 continue
+            if (c0_e - c0_s) >= 0.060 and new_t > c0_e - 0.030:
+                new_t = round(c0_e - 0.030, 3)
+                if not (pw.start < new_t < c0_e):
+                    continue
 
             _set_contiguous_word_boundary(seg_p, sub_p, pw, seg_c, sub_c, cw, new_t)
         elif _is_sequential_word_pair(seg_p, sub_p, pw, seg_c, sub_c, cw, same_ayah_only=False):
@@ -1602,6 +1652,12 @@ def _refine_wasl_geminate_boundaries(
                     new_t = _find_10ms_sonorant_mel_dip(audio_pcm, pw, cw)
                     if new_t is not None and pw.start < new_t < cw.end:
                         _set_contiguous_word_boundary(seg_p, sub_p, pw, seg_c, sub_c, cw, new_t)
+                elif f0_ch == "د" and lph and lph[-1] in _VOWEL_OR_MADD_ENDINGS:
+                    new_t = _find_10ms_forward_dip_entry(
+                        audio_pcm, _ensure_rms10(), pw, cw, use_mel=False, drop_thr=6.0, max_right_s=0.140
+                    )
+                    if new_t is not None and pw.start < new_t < cw.end:
+                        _set_contiguous_word_boundary(seg_p, sub_p, pw, seg_c, sub_c, cw, new_t)
                 if lph == "ںںں":
                     new_t = _find_10ms_forward_dip_entry(
                         audio_pcm, _ensure_rms10(), pw, cw, use_mel=False, drop_thr=8.0, max_right_s=0.120
@@ -1621,6 +1677,145 @@ def _refine_wasl_geminate_boundaries(
 
     _refine_pause_word_tails(linear, _ensure_rms10())
     _restore_saved_intra_word_splits(saved_intra)
+
+
+_REF_SKIP_CHARS = frozenset(chr(cp) for cp in ZERO_COST_MARKERS)
+
+
+def _recover_missing_leading_phonemes_from_logprobs(
+    segments: List[QuranSegment],
+    logprobs_matrix: Optional[np.ndarray],
+    token2id: Optional[Dict[str, int]],
+    blank_id: int = config.BLANK_ID,
+    frame_step: float = config.FRAME_STEP,
+    lookahead_frames: float = config.LOOKAHEAD_OFFSET_FRAMES,
+) -> None:
+    """Recovers omitted/substituted leading canonical phonemes from non-blank top-1 logprobs."""
+    if logprobs_matrix is None or not token2id or len(logprobs_matrix) == 0:
+        return
+    lp = logprobs_matrix
+    num_frames, vocab_n = lp.shape
+    use_slice = blank_id == vocab_n - 1
+    lookahead_s = float(lookahead_frames) * float(frame_step)
+
+    linear: List[Tuple[QuranSegment, Optional[AyahSubSegment], QuranWord]] = []
+    for seg in segments:
+        if seg.sub_segments:
+            for sub in seg.sub_segments:
+                for w in sub.words:
+                    linear.append((seg, sub, w))
+        else:
+            for w in seg.words:
+                linear.append((seg, None, w))
+
+    for i, (seg, sub, w) in enumerate(linear):
+        if not w.phonemes or not w.ref or w.word.startswith(_HAMZAT_WASL):
+            continue
+        ref_clean = "".join(c for c in w.ref if c not in _REF_SKIP_CHARS)
+        if not ref_clean:
+            continue
+        ph0 = str(w.phonemes[0].get("phoneme", ""))
+        if not ph0 or ph0[0] == ref_clean[0]:
+            continue
+        if ref_clean[0] == "و" and ph0[0] == "ۥ":
+            continue
+        if ph0[0] not in ref_clean[1:3]:
+            continue
+
+        r0 = ref_clean[0]
+        exp_tok = (
+            ref_clean[:2]
+            if (len(ref_clean) >= 2 and ref_clean[1] in _AR_SHORT_VOWELS)
+            else r0
+        )
+        cand_id_to_tok: Dict[int, str] = {}
+        for tok in (exp_tok, r0):
+            tid = token2id.get(tok)
+            if tid is not None and tid != blank_id:
+                cand_id_to_tok.setdefault(int(tid), tok)
+        if not cand_id_to_tok:
+            continue
+
+        prv_item = linear[i - 1] if i > 0 else None
+        prv_seg, prv_sub, prv = prv_item if prv_item is not None else (None, None, None)
+        prv_pk = (
+            float(prv.phonemes[-1].get("peak_timestamp", prv.end))
+            if (prv is not None and prv.phonemes)
+            else (w.start - 2.5)
+        )
+        lo_t = max(0.0, prv_pk + 0.08, w.start - 3.0)
+        hi_t = w.start - 0.04
+        if hi_t <= lo_t:
+            continue
+        f0 = max(0, int((lo_t + lookahead_s) / frame_step))
+        f1 = min(num_frames, int((hi_t + lookahead_s) / frame_step))
+        if f1 <= f0:
+            continue
+
+        cluster: List[Tuple[int, float, str]] = []
+        for fi in range(f0, f1):
+            if use_slice:
+                row = lp[fi, :blank_id]
+                bk = int(np.argmax(row))
+                blp = float(row[bk])
+            else:
+                row = np.array(lp[fi], copy=True)
+                row[blank_id] = -1e9
+                bk = int(np.argmax(row))
+                blp = float(row[bk])
+            bph = cand_id_to_tok.get(bk)
+            if bph is not None and blp >= -11.0:
+                if not cluster or fi - cluster[-1][0] <= 2:
+                    cluster.append((fi, blp, bph))
+                else:
+                    break
+            elif cluster and fi - cluster[-1][0] > 2:
+                break
+
+        if not cluster:
+            continue
+        best_fi, best_lp, best_bph = max(cluster, key=lambda x: x[1])
+        new_t = round(best_fi * frame_step - lookahead_s, 3)
+        old_start = float(w.start)
+        if new_t < 0.0 or new_t >= old_start:
+            continue
+        if prv is not None and new_t <= float(prv.start) + 0.02:
+            continue
+
+        w.phonemes.insert(
+            0,
+            {
+                "phoneme": best_bph,
+                "start": new_t,
+                "end": round(old_start, 3),
+                "confidence": round(float(math.exp(max(-20.0, best_lp))), 2),
+                "is_recovered": True,
+                "start_frame": int(round(new_t / frame_step)),
+                "end_frame": int(round(old_start / frame_step)),
+                "peak_frame": best_fi,
+                "peak_timestamp": new_t,
+            },
+        )
+
+        w.start = new_t
+        if sub is not None and sub.words and sub.words[0] is w:
+            sub.start_time = new_t
+            if seg.sub_segments and seg.sub_segments[0] is sub:
+                seg.start_time = new_t
+        elif seg.words and seg.words[0] is w:
+            seg.start_time = new_t
+
+        if prv is not None and abs(float(prv.end) - old_start) <= 0.005 and new_t > float(prv.start):
+            prv.end = new_t
+            if prv.phonemes:
+                prv.phonemes[-1]["end"] = new_t
+                prv.phonemes[-1]["end_frame"] = int(round(new_t / frame_step))
+            if prv_sub is not None and prv_sub.words and prv_sub.words[-1] is prv:
+                prv_sub.end_time = new_t
+                if prv_seg is not None and prv_seg.sub_segments and prv_seg.sub_segments[-1] is prv_sub:
+                    prv_seg.end_time = new_t
+            elif prv_seg is not None and prv_seg.words and prv_seg.words[-1] is prv:
+                prv_seg.end_time = new_t
 
 
 class QuranMatcher:
@@ -1669,6 +1864,8 @@ class QuranMatcher:
         target_surah: Optional[int] = None,
         start_ayah: Optional[int] = None,
         audio_pcm: Optional[np.ndarray] = None,
+        logprobs_matrix: Optional[np.ndarray] = None,
+        token2id: Optional[Dict[str, int]] = None,
     ) -> List[QuranSegment]:
         if not self._is_initialized:
             self.initialize_from_file()
@@ -1726,6 +1923,11 @@ class QuranMatcher:
                 end_ayah=detected_end_ayah,
             )
             _refine_wasl_geminate_boundaries(segs, audio_pcm, held_baseline_starts, held_baseline_ends)
+            _recover_missing_leading_phonemes_from_logprobs(
+                segs,
+                logprobs_matrix=logprobs_matrix,
+                token2id=token2id,
+            )
             return segs
 
         # Multi-Surah Recitation Sequential Alignment
@@ -1765,6 +1967,11 @@ class QuranMatcher:
                 all_segments.append(seg)
 
         _refine_wasl_geminate_boundaries(all_segments, audio_pcm, held_baseline_starts, held_baseline_ends)
+        _recover_missing_leading_phonemes_from_logprobs(
+            all_segments,
+            logprobs_matrix=logprobs_matrix,
+            token2id=token2id,
+        )
         return all_segments
 
     def _align_surah_section(

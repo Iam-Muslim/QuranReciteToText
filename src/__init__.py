@@ -483,10 +483,6 @@ class AudioPipeline:
                 )
             )
 
-        # Release large emission logprobs matrix before Phase 3 to reclaim physical RAM
-        raw_result.logprobs_matrix = None
-        gc.collect()
-
         # Phase 3: Quran Text Matcher & Sequencer
         match_start = time.time()
         if json_progress:
@@ -506,8 +502,13 @@ class AudioPipeline:
             target_surah=target_surah,
             start_ayah=start_ayah,
             audio_pcm=audio_pcm,
+            logprobs_matrix=raw_result.logprobs_matrix,
+            token2id=self.transcriber.token2id,
         )
+        # Release large emission logprobs matrix & PCM after Phase 3 to reclaim physical RAM
+        raw_result.logprobs_matrix = None
         audio_pcm = None
+        gc.collect()
         match_time = time.time() - match_start
         if live_profile:
             print(f"Phase 3 Text Match  : {match_time:.2f}s", flush=True)

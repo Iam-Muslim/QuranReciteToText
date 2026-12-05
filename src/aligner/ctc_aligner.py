@@ -337,16 +337,19 @@ def find_idgham_release_boundary(
     sub = feats[:hi_f]
     best_t = _solve_2seg_sse(sub)
 
-    # For nasal Idgham (مممم*/نننن*), if mid-band vowel energy already surged right before
-    # c0_start_s and the right segment does not show a clear further vowel rise, c0_start_s
-    # is already at the release onset; do not push forward into the vowel or next consonant.
-    if is_nasal and f0 >= 2:
-        fpre = _extract_40ms_logmel(audio_pcm, f0 - 2, f0 + 1, frame_step=frame_step, sample_rate=sample_rate)
-        if fpre is not None and len(fpre) >= 3:
-            pre_rise = float(fpre[2, 3:18].mean() - fpre[0, 3:18].mean())
-            vd_mid = float(sub[best_t:, 3:18].mean() - sub[:best_t, 3:18].mean())
-            if pre_rise >= 0.60 and vd_mid <= 0.30:
-                return None
+    # For nasal Idgham (مممم*/نننن*), if mid-band vowel energy already peaked at c0_start_s
+    # and declines monotonically or surged right before c0_start_s without a further vowel rise,
+    # c0_start_s is already at the release onset; do not push forward into the following consonant.
+    if is_nasal:
+        vd_mid = float(sub[best_t:, 3:18].mean() - sub[:best_t, 3:18].mean())
+        if kp == 0 and float(vs[0] - vs[-1]) >= 0.60 and vd_mid <= -0.45:
+            return None
+        if f0 >= 2:
+            fpre = _extract_40ms_logmel(audio_pcm, f0 - 2, f0 + 1, frame_step=frame_step, sample_rate=sample_rate)
+            if fpre is not None and len(fpre) >= 3:
+                pre_rise = float(fpre[2, 3:18].mean() - fpre[0, 3:18].mean())
+                if pre_rise >= 0.60 and vd_mid <= 0.30:
+                    return None
 
     # Centered +20ms past frame best_t*40ms to match the perceptual transition on continuous Idgham ramps.
     return round((f0 + best_t) * frame_step + 0.020, 3)
@@ -758,10 +761,13 @@ def _find_logprob_held_split(
 
     # Re-anchor past the last genuine dominance pulse of token k so early chunk anticipation
     # (e.g. long Madd -> final consonant) cannot steal sustained frames before k finishes.
+    # Before a sustained token (Madd/Ghunnah/Geminate), quiet <blank> echoes around -10..-12
+    # are pre-release anticipation noise rather than active articulation of a short CV.
+    anchor_lp_thr = -8.0 if (is_sust1 and not is_madd0) else -12.0
     last_id0_dom = -1
     for t in range(best_off, span - 1):
         if float(margin0[t]) >= -0.25 and (
-            float(raw_lp0[t]) >= -12.0 or (is_madd0 and float(raw_lp0[t]) > float(lp1[t]) + 0.5)
+            float(raw_lp0[t]) >= anchor_lp_thr or (is_madd0 and float(raw_lp0[t]) > float(lp1[t]) + 0.5)
         ):
             last_id0_dom = t
     if last_id0_dom >= best_off:
@@ -1028,6 +1034,83 @@ def _apply_post_pause_10ms_onset_pullback(
                                     s_secs[k] = cand
 
 
+_POST_PAUSE_FRICATIVE_CONSONANTS = frozenset("فثخحشصس")
+_POST_PAUSE_FRICATIVE_VOWELS = frozenset("\u064e\u064f\u0650")
+
+
+def _apply_post_pause_fricative_logprob_pullback(
+    s_secs: np.ndarray,
+    base_s_secs: np.ndarray,
+    e_secs: np.ndarray,
+    lp: Optional[np.ndarray],
+    target_phonemes: List[PhonemeToken],
+    token2id: Dict[str, int],
+    blank_id: int,
+    lookahead: float,
+    frame_step: float,
+) -> None:
+    """Pulls back post-pause voiceless fricative C+V onsets across >=2 bare consonant logprob frames."""
+    if lp is None or lp.shape[0] == 0 or not token2id or len(target_phonemes) != len(s_secs):
+        return
+    num_frames, vocab_n = lp.shape
+    use_slice = blank_id == vocab_n - 1
+    lookahead_s = float(lookahead) * float(frame_step)
+    n = len(target_phonemes)
+    for k in range(n):
+        ph = target_phonemes[k].phoneme
+        if (
+            len(ph) != 2
+            or ph[0] not in _POST_PAUSE_FRICATIVE_CONSONANTS
+            or ph[1] not in _POST_PAUSE_FRICATIVE_VOWELS
+        ):
+            continue
+        prev_e = 0.0 if k == 0 else float(e_secs[k - 1])
+        cur_s = float(s_secs[k])
+        if k > 0 and cur_s - prev_e < 0.16:
+            continue
+        base_id = token2id.get(ph[0])
+        if base_id is None or base_id == blank_id:
+            continue
+        ph_id = token2id.get(ph)
+        f_ws = int(round((cur_s + lookahead_s) / frame_step))
+
+        def _top_nb(fi: int) -> Tuple[int, float]:
+            if use_slice:
+                row = lp[fi, :blank_id]
+                bk = int(np.argmax(row))
+                return bk, float(row[bk])
+            row = np.array(lp[fi], copy=True)
+            row[blank_id] = -1e9
+            bk = int(np.argmax(row))
+            return bk, float(row[bk])
+
+        df = 1
+        if 0 <= f_ws - 1 < num_frames and ph_id is not None:
+            bk1, blp1 = _top_nb(f_ws - 1)
+            if bk1 == ph_id and blp1 >= -12.0:
+                df = 2
+
+        earliest: Optional[int] = None
+        count = 0
+        for step in range(df, 8):
+            fi = f_ws - step
+            if fi < 0 or fi >= num_frames:
+                break
+            bk, blp = _top_nb(fi)
+            if bk == base_id and blp >= -14.5:
+                earliest = fi
+                count += 1
+            else:
+                break
+
+        if count >= 2 and earliest is not None:
+            new_s = round(earliest * frame_step - lookahead_s, 3)
+            if (k == 0 or new_s > prev_e + 0.020) and 0.0 <= new_s < cur_s:
+                s_secs[k] = new_s
+                if new_s < float(base_s_secs[k]):
+                    base_s_secs[k] = new_s
+
+
 class CtcViterbiAligner:
     """Exact dynamic programming Viterbi Trellis alignment over acoustic emission logprobs."""
     default_blank_id: int = BLANK_ID   # from tokens.txt ("<blank>")
@@ -1207,6 +1290,17 @@ class CtcViterbiAligner:
                     prev_e = 0.0 if k == 0 else e_secs[k - 1]
                     if prev_e - 1e-4 <= base_s_secs[k] <= e_secs[k] + 1e-4:
                         s_secs[k] = min(e_secs[k], max(prev_e, base_s_secs[k]))
+            _apply_post_pause_fricative_logprob_pullback(
+                s_secs=s_secs,
+                base_s_secs=base_s_secs,
+                e_secs=e_secs,
+                lp=lp,
+                target_phonemes=target_phonemes,
+                token2id=token2id,
+                blank_id=b_id,
+                lookahead=lookahead,
+                frame_step=actual_frame_step,
+            )
         pk_secs = np.maximum(0.0, (peak_frames.astype(np.float64) - lookahead) * actual_frame_step)
 
         # Output PhonemeToken construction
