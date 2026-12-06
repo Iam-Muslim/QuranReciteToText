@@ -23,6 +23,7 @@ import json
 import math
 import os
 import re
+from collections import Counter
 from functools import lru_cache
 from typing import Any, Dict, List, Mapping, NoReturn, Optional, Tuple
 
@@ -39,6 +40,27 @@ INTRO_PHRASES: Dict[int, Tuple[str, ...]] = {
 }
 
 _LOCATION_RE = re.compile(r"^([0-9]+):([0-9]+):([0-9]+)$")
+
+# Canonical matcher location prefixes mapped to minimal intro phrase IDs.
+_INTRO_LOC_TO_PHRASE: Dict[Tuple[int, int], int] = {
+    (0, 1): 1,
+    (0, 2): 2,
+    (0, 3): 3,
+    (1, 1): 4,
+}
+
+
+def _build_unique_intro_words() -> Dict[str, Tuple[int, int]]:
+    counts = Counter(word for phrase in INTRO_PHRASES.values() for word in phrase)
+    return {
+        word: (phrase_id, word_index + 1)
+        for phrase_id, phrase in INTRO_PHRASES.items()
+        for word_index, word in enumerate(phrase)
+        if counts[word] == 1
+    }
+
+
+_UNIQUE_INTRO_WORDS: Dict[str, Tuple[int, int]] = _build_unique_intro_words()
 
 
 class MinimalTimingError(ValueError):
@@ -89,7 +111,7 @@ def _load_timing_text(path: Optional[str]) -> Dict[str, Tuple[str, ...]]:
     return _timing_text_words(str(path))
 
 
-def _ordered_surahs(output: Mapping[str, Any]) -> List[Mapping[str, Any]]:
+def _ordered_surahs(output: Mapping[str, Any]) -> List[Tuple[int, List[Mapping[str, Any]]]]:
     if not isinstance(output, Mapping):
         _fail("canonical output must be an object.")
 
@@ -97,25 +119,20 @@ def _ordered_surahs(output: Mapping[str, Any]) -> List[Mapping[str, Any]]:
     if not isinstance(blocks, list) or not blocks:
         _fail("Minimal timings export requires at least one surah.")
 
-    seen: set[int] = set()
-    ordered: List[Mapping[str, Any]] = []
+    grouped: Dict[int, List[Mapping[str, Any]]] = {}
     for block in blocks:
         if not isinstance(block, Mapping):
             _fail("Minimal export encountered an invalid surah entry.")
         surah = block.get("surah")
         if not _is_int(surah) or not 1 <= surah <= 114:
             _fail(f"Surah {surah} is not a number between 1 and 114.")
-        if surah in seen:
-            _fail(f"Duplicate surah block {surah}: a minimal document may contain each surah once.")
-        seen.add(surah)
 
         ayahs = block.get("ayahs")
         if not isinstance(ayahs, list) or not ayahs:
             _fail(f"Surah {surah} has no ayahs; nothing can be exported for it.")
-        ordered.append(block)
+        grouped.setdefault(surah, []).append(block)
 
-    ordered.sort(key=lambda block: block["surah"])
-    return ordered
+    return [(surah, grouped[surah]) for surah in sorted(grouped)]
 
 
 def _word_index(
@@ -162,7 +179,7 @@ def _encode_letters(
         tuples.append(entry)
     # Sort before deriving deltas. A non-integer index is pushed to the front and
     # rejected below instead of raising an incidental TypeError while sorting.
-    tuples.sort(key=lambda entry: entry[0] if _is_int(entry[0]) else -1)
+    tuples.sort(key=lambda entry: (0, entry[0]) if _is_int(entry[0]) else (-1, 0))
 
     out: List[int] = []
     previous_char = 0
@@ -306,11 +323,26 @@ def _match_intro_phrase(
     return None
 
 
-def _encode_intro_runs(block: Mapping[str, Any]) -> List[List[Any]]:
-    surah = block["surah"]
-    intro = block.get("intro")
-    if intro is None:
-        return []
+def _intro_word_ref(word: Mapping[str, Any]) -> Optional[Tuple[int, int]]:
+    location = word.get("location")
+    text = word.get("word")
+    if isinstance(location, str):
+        match = _LOCATION_RE.fullmatch(location.strip())
+        if match:
+            loc_s, loc_a, loc_w = int(match.group(1)), int(match.group(2)), int(match.group(3))
+            phrase_id = _INTRO_LOC_TO_PHRASE.get((loc_s, loc_a))
+            if phrase_id is not None:
+                phrase = INTRO_PHRASES[phrase_id]
+                if 1 <= loc_w <= len(phrase) and text == phrase[loc_w - 1]:
+                    return phrase_id, loc_w
+                return None
+
+    if isinstance(text, str):
+        return _UNIQUE_INTRO_WORDS.get(text)
+    return None
+
+
+def _encode_single_intro(surah: int, intro: Mapping[str, Any]) -> List[List[Any]]:
     if not isinstance(intro, Mapping):
         _fail(f"Surah {surah} intro: an intro exists but is invalid.")
 
@@ -332,29 +364,75 @@ def _encode_intro_runs(block: Mapping[str, Any]) -> List[List[Any]]:
     index = 0
     while index < len(words):
         match = _match_intro_phrase(words, index)
-        if match is None:
-            _fail(
-                f'Surah {surah} intro: "{words[index].get("word")}" is not one of '
-                "the four supported intro phrases."
-            )
-        phrase_id, length = match
-        phrase = INTRO_PHRASES[phrase_id]
-        run_words = words[index:index + length]
+        if match is not None:
+            phrase_id, length = match
+            phrase = INTRO_PHRASES[phrase_id]
+            run_words = words[index:index + length]
+            positions = list(range(1, length + 1))
+            index += length
+        else:
+            ref = _intro_word_ref(words[index])
+            if ref is None:
+                _fail(
+                    f'Surah {surah} intro: "{words[index].get("word")}" is not one of '
+                    "the four supported intro phrases."
+                )
+            phrase_id, prev_pos = ref
+            phrase = INTRO_PHRASES[phrase_id]
+            run_words = [words[index]]
+            positions = [prev_pos]
+            index += 1
+            while index < len(words):
+                # Do not fold a full phrase into a preceding partial/repeated run.
+                if _match_intro_phrase(words, index) is not None:
+                    break
+                next_ref = _intro_word_ref(words[index])
+                if next_ref is None or next_ref[0] != phrase_id or next_ref[1] <= prev_pos:
+                    break
+                run_words.append(words[index])
+                positions.append(next_ref[1])
+                prev_pos = next_ref[1]
+                index += 1
+
         start_tick = _ticks(_finite_non_negative(
             run_words[0].get("start"), f"Surah {surah} intro start"
         ))
 
-        encoded: List[Any] = []
-        for word_index, word in enumerate(run_words):
-            encoded.append(_encode_word_tuple(
+        encoded: List[Any] = [
+            _encode_word_tuple(
                 word,
                 start_tick,
-                phrase[word_index],
-                word_index + 1,
-                f"Surah {surah} intro phrase {phrase_id} word {word_index + 1}",
-            ))
+                phrase[pos - 1],
+                pos,
+                f"Surah {surah} intro phrase {phrase_id} word {pos}",
+            )
+            for word, pos in zip(run_words, positions)
+        ]
         runs.append([surah, phrase_id, start_tick, encoded])
-        index += length
+    return runs
+
+
+def _encode_intro_runs(block: Mapping[str, Any]) -> List[List[Any]]:
+    surah = block["surah"]
+    raw_intros = block.get("intros")
+    if raw_intros is not None:
+        if not isinstance(raw_intros, list) or not raw_intros:
+            _fail(f"Surah {surah} intros: an intros entry exists but is invalid.")
+        entries: List[Any] = raw_intros
+    else:
+        intro = block.get("intro")
+        if intro is None:
+            return []
+        if isinstance(intro, list):
+            if not intro:
+                _fail(f"Surah {surah} intro: an intro exists but is invalid.")
+            entries = intro
+        else:
+            entries = [intro]
+
+    runs: List[List[Any]] = []
+    for entry in entries:
+        runs.extend(_encode_single_intro(surah, entry))
     return runs
 
 
@@ -372,17 +450,19 @@ def encode_minimal_timings(
     Raises:
         MinimalTimingError: If any occurrence cannot be represented exactly.
     """
-    blocks = _ordered_surahs(output)
+    grouped_blocks = _ordered_surahs(output)
     timing_text = _load_timing_text(quran_phonemes_path)
 
     intros: List[List[Any]] = []
     surahs: List[Dict[str, Any]] = []
-    for block in blocks:
-        surah = block["surah"]
-        intros.extend(_encode_intro_runs(block))
+    for surah, group in grouped_blocks:
+        encoded_ayahs: List[List[Any]] = []
+        for block in group:
+            intros.extend(_encode_intro_runs(block))
+            encoded_ayahs.extend(_encode_ayah(surah, ayah, timing_text) for ayah in block["ayahs"])
         surahs.append({
             "s": surah,
-            "a": [_encode_ayah(surah, ayah, timing_text) for ayah in block["ayahs"]],
+            "a": encoded_ayahs,
         })
 
     document: Dict[str, Any] = {"surahs": surahs}

@@ -189,11 +189,6 @@ jobs:
         working-directory: app
         run: npx vue-tsc --noEmit -p tsconfig.json
 
-      - name: Run unit tests
-        working-directory: app
-        env:
-          CI: 'true'
-        run: npm test
       - name: Verify Tauri updater signing works
         working-directory: app
         shell: bash

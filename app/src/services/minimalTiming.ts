@@ -1,6 +1,7 @@
 import type {
   AlignedWord,
   LetterTimingTuple,
+  SurahIntro,
   SurahItem,
 } from '../types/aligner';
 import timingTextRaw from '../data/timingText.json?raw';
@@ -36,6 +37,28 @@ export const INTRO_PHRASES: Record<IntroPhraseId, readonly string[]> = {
   3: ['سَمِعَ', 'اللَّهُ', 'لِمَنْ', 'حَمِدَهُ'],
   4: ['بِسْمِ', 'ٱللَّهِ', 'ٱلرَّحْمَـٰنِ', 'ٱلرَّحِيمِ'],
 };
+
+const INTRO_PHRASE_IDS: readonly IntroPhraseId[] = [1, 2, 3, 4];
+const INTRO_LOC_RE = /^intro:(\d+):(\d+)$/;
+
+/** Map unique intro surface forms to `[phraseId, 1-based wordPos]`; ambiguous forms (e.g. "اللَّهُ") are omitted. */
+const UNIQUE_INTRO_WORDS: Map<string, { id: IntroPhraseId; pos: number }> = (() => {
+  const counts = new Map<string, number>();
+  for (const id of INTRO_PHRASE_IDS) {
+    for (const token of INTRO_PHRASES[id]) {
+      counts.set(token, (counts.get(token) ?? 0) + 1);
+    }
+  }
+  const unique = new Map<string, { id: IntroPhraseId; pos: number }>();
+  for (const id of INTRO_PHRASE_IDS) {
+    INTRO_PHRASES[id].forEach((token, idx) => {
+      if (counts.get(token) === 1) {
+        unique.set(token, { id, pos: idx + 1 });
+      }
+    });
+  }
+  return unique;
+})();
 
 type MinimalWord = [number, number, number, number[]?];
 type MinimalAyah = [number, number, MinimalWord[]];
@@ -140,6 +163,14 @@ function encodeLetters(word: AlignedWord, label: string): number[] {
   if (raw.length === 0) return [];
 
   const wordStart = ticksOf(assertFiniteTiming(word.start, `${label} start`));
+  raw.forEach((tuple) => {
+    if (!Array.isArray(tuple) || tuple.length < 3) {
+      fail(`${label}: letter entry must be [charIndex, start, end].`);
+    }
+    if (!isInteger(tuple[0])) {
+      fail(`${label}: letter charIndex ${String(tuple[0])} is outside the word text.`);
+    }
+  });
   raw.sort((a, b) => a[0] - b[0]);
 
   const out: number[] = [];
@@ -249,35 +280,68 @@ function encodeAyah(surah: number, ayah: { ayah: number; start: number; segments
   return [ayahNumber, startTick, encoded];
 }
 
-function matchIntroPhrase(words: AlignedWord[], start: number): { id: IntroPhraseId; length: number } | null {
-  for (const id of [1, 2, 3, 4] as const) {
-    const phrase = INTRO_PHRASES[id];
-    if (start + phrase.length > words.length) continue;
-    let matches = true;
-    for (let offset = 0; offset < phrase.length; offset++) {
-      if (words[start + offset].word !== phrase[offset]) {
-        matches = false;
-        break;
-      }
-    }
-    if (matches) return { id, length: phrase.length };
+function introWordRef(
+  words: AlignedWord[],
+  index: number,
+  surahNumber: number,
+): { id: IntroPhraseId; pos: number } {
+  const word = words[index];
+  if (typeof word.word !== 'string' || word.word.length === 0) {
+    fail(`Surah ${surahNumber} intro word #${index + 1}: missing word text.`);
   }
-  return null;
+
+  for (const rawTag of [word.location, word.ref]) {
+    if (typeof rawTag !== 'string') continue;
+    const match = INTRO_LOC_RE.exec(rawTag.trim());
+    if (!match) continue;
+    const rawPhrase = Number(match[1]);
+    const pos = Number(match[2]);
+    if (rawPhrase !== 1 && rawPhrase !== 2 && rawPhrase !== 3 && rawPhrase !== 4) {
+      fail(`Surah ${surahNumber} intro: unsupported intro phrase id in "${rawTag}".`);
+    }
+    const phrase = INTRO_PHRASES[rawPhrase];
+    if (!isInteger(pos) || pos < 1 || pos > phrase.length) {
+      fail(`Surah ${surahNumber} intro: word index ${pos} out of range for phrase ${rawPhrase}.`);
+    }
+    assertWordText(phrase[pos - 1], word.word, `Surah ${surahNumber} intro (${rawTag})`);
+    return { id: rawPhrase, pos };
+  }
+
+  const unique = UNIQUE_INTRO_WORDS.get(word.word);
+  if (unique) return unique;
+
+  // Ambiguous "اللَّهُ" appears in phrase 2:1 ("اللَّهُ أَكْبَرُ") and 3:2 ("سَمِعَ اللَّهُ لِمَنْ حَمِدَهُ").
+  if (word.word === INTRO_PHRASES[2][0]) {
+    const prevWord = index > 0 ? words[index - 1].word : undefined;
+    const nextWord = index + 1 < words.length ? words[index + 1].word : undefined;
+    if (prevWord === INTRO_PHRASES[3][0] || nextWord === INTRO_PHRASES[3][2]) {
+      return { id: 3, pos: 2 };
+    }
+    if (nextWord === INTRO_PHRASES[2][1]) {
+      return { id: 2, pos: 1 };
+    }
+    fail(
+      `Surah ${surahNumber} intro: "${word.word}" requires phrase disambiguation ("intro:2:1" or "intro:3:2") ` +
+      'when recited without surrounding phrase context.',
+    );
+  }
+
+  fail(
+    `Surah ${surahNumber} intro: "${word.word}" is not one of the four supported intro phrases.`,
+  );
 }
 
-function encodeIntroRuns(surah: SurahItem): MinimalIntro[] {
-  const intro = surah.intro;
-  if (intro == null) return [];
+function encodeIntroWords(surahNumber: number, intro: SurahIntro): MinimalIntro[] {
   const rawWords = intro.words;
   if (!Array.isArray(rawWords) || rawWords.length === 0) {
     fail(
-      `Surah ${surah.surah_number} intro: an intro exists but has no word timings. ` +
+      `Surah ${surahNumber} intro: an intro exists but has no word timings. ` +
       'Minimal export cannot preserve it.',
     );
   }
   rawWords.forEach((word, index) => {
     if (!word || typeof word !== 'object') {
-      fail(`Surah ${surah.surah_number} intro: word #${index + 1} is invalid.`);
+      fail(`Surah ${surahNumber} intro: word #${index + 1} is invalid.`);
     }
   });
 
@@ -289,71 +353,131 @@ function encodeIntroRuns(surah: SurahItem): MinimalIntro[] {
     return aStart - bStart;
   });
 
-  const runs: MinimalIntro[] = [];
-  let index = 0;
-  while (index < words.length) {
-    const match = matchIntroPhrase(words, index);
-    if (!match) {
-      fail(
-        `Surah ${surah.surah_number} intro: "${words[index].word}" is not one of the four supported intro phrases.`,
-      );
-    }
-    const phrase = INTRO_PHRASES[match.id];
-    const runWords = words.slice(index, index + match.length);
-    if (runWords.length !== phrase.length) {
-      fail(`Surah ${surah.surah_number} intro: incomplete phrase ${match.id}.`);
-    }
+  interface IntroRunBuilder {
+    id: IntroPhraseId;
+    items: { word: AlignedWord; pos: number }[];
+  }
 
-    const startTick = ticksOf(assertFiniteTiming(runWords[0].start, `Surah ${surah.surah_number} intro start`));
-    const encoded = runWords.map((word, wordIndex) => encodeWordTuple(
+  const builders: IntroRunBuilder[] = [];
+  let prevPos = 0;
+
+  words.forEach((word, index) => {
+    const ref = introWordRef(words, index, surahNumber);
+    const current = builders[builders.length - 1];
+    // Start a new intro tuple whenever the phrase changes or a repeated/restarted take begins.
+    if (!current || ref.id !== current.id || ref.pos <= prevPos) {
+      builders.push({ id: ref.id, items: [{ word, pos: ref.pos }] });
+    } else {
+      current.items.push({ word, pos: ref.pos });
+    }
+    prevPos = ref.pos;
+  });
+
+  return builders.map((run) => {
+    const phrase = INTRO_PHRASES[run.id];
+    const startTick = ticksOf(
+      assertFiniteTiming(run.items[0].word.start, `Surah ${surahNumber} intro start`),
+    );
+    const encoded = run.items.map(({ word, pos }) => encodeWordTuple(
       word,
       startTick,
-      phrase[wordIndex],
-      wordIndex + 1,
-      `Surah ${surah.surah_number} intro phrase ${match.id} word ${wordIndex + 1}`,
+      phrase[pos - 1],
+      pos,
+      `Surah ${surahNumber} intro phrase ${run.id} word ${pos}`,
     ));
-    runs.push([surah.surah_number, match.id, startTick, encoded]);
-    index += match.length;
+    return [surahNumber, run.id, startTick, encoded];
+  });
+}
+
+function encodeIntroRuns(surah: SurahItem): MinimalIntro[] {
+  const maybeMulti = (surah as SurahItem & { intros?: SurahIntro[] }).intros;
+  const introObjects: SurahIntro[] = Array.isArray(maybeMulti) && maybeMulti.length > 0
+    ? maybeMulti.filter((entry): entry is SurahIntro => entry != null)
+    : (surah.intro != null ? [surah.intro] : []);
+
+  const runs: MinimalIntro[] = [];
+  for (const intro of introObjects) {
+    if (!intro || typeof intro !== 'object') {
+      fail(`Surah ${surah.surah_number} intro: intro entry must be an object.`);
+    }
+    runs.push(...encodeIntroWords(surah.surah_number, intro));
   }
+  runs.sort((a, b) => a[2] - b[2]);
   return runs;
 }
 
-/** Encodes one or more surahs into the minimal production document. */
+function surahBlockStartSeconds(surah: SurahItem): number {
+  const candidates: number[] = [];
+  if (typeof surah.intro?.start === 'number' && Number.isFinite(surah.intro.start)) {
+    candidates.push(surah.intro.start);
+  }
+  for (const word of surah.intro?.words ?? []) {
+    if (typeof word?.start === 'number' && Number.isFinite(word.start)) {
+      candidates.push(word.start);
+    }
+  }
+  for (const ayah of surah.ayahs ?? []) {
+    if (typeof ayah?.start === 'number' && Number.isFinite(ayah.start)) {
+      candidates.push(ayah.start);
+    }
+  }
+  return candidates.length > 0 ? Math.min(...candidates) : 0;
+}
+
+/** Encodes one or more surahs into the minimal production document, merging duplicate surah blocks. */
 export function encodeMinimalTimings(surahs: SurahItem[]): MinimalTimingDocument {
   if (!Array.isArray(surahs) || surahs.length === 0) {
     fail('Minimal timings export requires at least one surah.');
   }
 
-  // Validate every block before sorting or encoding, so a malformed entry can
-  // never surface as an incidental TypeError or hide a duplicate.
-  const seenSurahs = new Set<number>();
-  const ordered: SurahItem[] = [];
-  for (const surah of surahs) {
+  // Group blocks by surah_number so split/non-contiguous recitations merge cleanly into one surah block.
+  const bySurah = new Map<number, { surah: SurahItem; order: number; firstStart: number }[]>();
+  surahs.forEach((surah, order) => {
     if (!surah || typeof surah !== 'object') {
       fail('Minimal export encountered an invalid surah entry.');
     }
     const surahNumber = isInteger(surah.surah_number) && surah.surah_number >= 1 && surah.surah_number <= 114
       ? surah.surah_number
       : fail(`Surah ${String(surah.surah_number)} is not a number between 1 and 114.`);
-    if (seenSurahs.has(surahNumber)) {
-      fail(`Duplicate surah block ${surahNumber}: a minimal document may contain each surah once.`);
-    }
-    seenSurahs.add(surahNumber);
-
     const ayahs = Array.isArray(surah.ayahs) ? surah.ayahs : [];
     if (ayahs.length === 0) {
       fail(`Surah ${surahNumber} has no ayahs; nothing can be exported for it.`);
     }
-    ordered.push(surah);
-  }
-  ordered.sort((a, b) => a.surah_number - b.surah_number);
+    const list = bySurah.get(surahNumber) ?? [];
+    list.push({ surah, order, firstStart: surahBlockStartSeconds(surah) });
+    bySurah.set(surahNumber, list);
+  });
+
+  const surahNumbers = Array.from(bySurah.keys()).sort((a, b) => a - b);
 
   const intros: MinimalIntro[] = [];
-  const blocks = ordered.map(surah => {
-    intros.push(...encodeIntroRuns(surah));
+  const blocks = surahNumbers.map((surahNumber) => {
+    const group = bySurah.get(surahNumber)!;
+    group.sort((a, b) => (a.firstStart - b.firstStart) || (a.order - b.order));
+
+    const surahIntros: MinimalIntro[] = [];
+    for (const item of group) {
+      surahIntros.push(...encodeIntroRuns(item.surah));
+    }
+    surahIntros.sort((a, b) => a[2] - b[2]);
+    intros.push(...surahIntros);
+
+    const ayahs = group.length === 1
+      ? group[0].surah.ayahs
+      : group
+          .flatMap((item, blockIdx) =>
+            item.surah.ayahs.map((ayah, ayahIdx) => ({ ayah, blockIdx, ayahIdx })),
+          )
+          .sort((a, b) => {
+            const aStart = typeof a.ayah?.start === 'number' && Number.isFinite(a.ayah.start) ? a.ayah.start : 0;
+            const bStart = typeof b.ayah?.start === 'number' && Number.isFinite(b.ayah.start) ? b.ayah.start : 0;
+            return (aStart - bStart) || (a.blockIdx - b.blockIdx) || (a.ayahIdx - b.ayahIdx);
+          })
+          .map(entry => entry.ayah);
+
     return {
-      s: surah.surah_number,
-      a: surah.ayahs.map(ayah => encodeAyah(surah.surah_number, ayah)),
+      s: surahNumber,
+      a: ayahs.map(ayah => encodeAyah(surahNumber, ayah)),
     };
   });
 
@@ -456,21 +580,23 @@ function decodeIntroWords(
   phraseId: IntroPhraseId,
   startTick: number,
 ): AlignedWord[] {
-  if (!Array.isArray(rawWords) || rawWords.length !== INTRO_PHRASES[phraseId].length) {
-    fail(`Surah ${surah} intro phrase ${phraseId}: expected ${INTRO_PHRASES[phraseId].length} words.`);
+  if (!Array.isArray(rawWords) || rawWords.length === 0) {
+    fail(`Surah ${surah} intro phrase ${phraseId}: intro must have at least one word.`);
   }
+  const phrase = INTRO_PHRASES[phraseId] as unknown as string[];
   return rawWords.map((raw, index) => {
-    if (!Array.isArray(raw) || raw[0] !== index + 1) {
-      fail(`Surah ${surah} intro phrase ${phraseId}: word ${index + 1} must have w=${index + 1}.`);
-    }
-    return decodeWord(
+    const decoded = decodeWord(
       raw,
       surah,
       0,
-      INTRO_PHRASES[phraseId] as unknown as string[],
+      phrase,
       startTick,
-      `Surah ${surah} intro phrase ${phraseId} word ${index + 1}`,
-    ).word;
+      `Surah ${surah} intro phrase ${phraseId} word #${index + 1}`,
+    );
+    return {
+      ...decoded.word,
+      ref: `intro:${phraseId}:${decoded.position}`,
+    };
   });
 }
 

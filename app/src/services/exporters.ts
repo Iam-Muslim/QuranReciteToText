@@ -5,6 +5,7 @@ import type {
   LetterTimingTuple,
 } from '../types/aligner';
 import JSZip from 'jszip';
+import { isNonHafsRiwayah } from './RiwayahProvider';
 import { encodeMinimalTimings } from './minimalTiming';
 import { TIMING_GUIDE_FILENAME, TIMING_GUIDE_MD } from './timingGuide';
 
@@ -208,6 +209,23 @@ function canonicalSurahDocument(surah: SurahItem) {
   };
 }
 
+function exportCanonicalSurahGroupJson(
+  surahNumber: number,
+  group: SurahItem[],
+  minify: boolean,
+): string {
+  if (group.length === 1) {
+    return exportCanonicalJson(group[0], minify);
+  }
+  const intro = cleanIntro(group.find(item => item.intro)?.intro);
+  const doc = {
+    surah: surahNumber,
+    ayahs: group.flatMap(buildCleanAyahs),
+    ...(intro ? { intro } : {}),
+  };
+  return minify ? JSON.stringify(doc) : JSON.stringify(doc, null, 2);
+}
+
 /** Sidecar waveform peaks document (`peaks/NNN.json`) for instant remote streaming. */
 export function exportPeaksJson(surah: SurahItem, minify: boolean = true): string | null {
   const peaks = Array.isArray(surah.peaks) && surah.peaks.length > 0 ? surah.peaks : null;
@@ -259,15 +277,57 @@ function stringifyTimingDocument(document: unknown, minify: boolean): string {
   return minify ? JSON.stringify(document) : JSON.stringify(document, null, 2);
 }
 
+function assertHafsMinimalExport(riwayah?: string): void {
+  if (riwayah === undefined || riwayah === null) return;
+  const trimmed = String(riwayah).trim();
+  if (!trimmed) return;
+  if (isNonHafsRiwayah(trimmed)) {
+    throw new Error(
+      `Minimal timing export currently supports Hafs only (project riwayah is "${trimmed}").`,
+    );
+  }
+  const normalized = trimmed.toLowerCase();
+  if (normalized !== 'hafs' && normalized !== 'حفص') {
+    throw new Error(
+      `Minimal timing export currently supports Hafs only (project riwayah is "${trimmed}").`,
+    );
+  }
+}
+
+function groupSurahsByNumber(surahs: SurahItem[]): [number, SurahItem[]][] {
+  const byNumber = new Map<number, SurahItem[]>();
+  for (const surah of surahs) {
+    if (!surah || typeof surah !== 'object') {
+      throw new Error('Minimal export encountered an invalid surah entry.');
+    }
+    const n = surah.surah_number;
+    if (typeof n !== 'number' || !Number.isInteger(n) || n < 1 || n > 114) {
+      throw new Error(`Surah ${String(n)} is not a number between 1 and 114.`);
+    }
+    if (!Array.isArray(surah.ayahs) || surah.ayahs.length === 0) {
+      throw new Error(`Surah ${n} has no ayahs; nothing can be exported for it.`);
+    }
+    const bucket = byNumber.get(n) ?? [];
+    bucket.push(surah);
+    byNumber.set(n, bucket);
+  }
+  return Array.from(byNumber.entries()).sort((a, b) => a[0] - b[0]);
+}
+
 /** Single-surah minimal document. The root is still `{ surahs: [...] }`. */
-export function exportMinimalSurahJson(surah: SurahItem, minify: boolean = true): string {
+export function exportMinimalSurahJson(
+  surah: SurahItem,
+  minify: boolean = true,
+  riwayah?: string,
+): string {
+  assertHafsMinimalExport(riwayah);
   return stringifyTimingDocument(encodeMinimalTimings([surah]), minify);
 }
 
 /** Combined multi-surah minimal document. Every intro is emitted after surahs. */
 export function exportMinimalProjectJson(project: AlignerProject, minify: boolean = true): string {
-  const surahs = [...(project.surahs || [])].sort((a, b) => a.surah_number - b.surah_number);
-  return stringifyTimingDocument(encodeMinimalTimings(surahs), minify);
+  assertHafsMinimalExport(project.settings?.riwayah);
+  return stringifyTimingDocument(encodeMinimalTimings(project.surahs || []), minify);
 }
 
 export interface CanonicalPreview {
@@ -313,16 +373,22 @@ export function exportMinimalProjectPreview(
   project: AlignerProject,
   options: { maxSurahs?: number; maxChars?: number } = {},
 ): CanonicalPreview {
+  assertHafsMinimalExport(project.settings?.riwayah);
   const maxSurahs = Math.max(1, options.maxSurahs ?? 2);
   const maxChars = Math.max(1_000, options.maxChars ?? 80_000);
-  const surahs = [...(project.surahs || [])].sort((a, b) => a.surah_number - b.surah_number);
-  const sampleSurahs = surahs.slice(0, maxSurahs);
+  const rawSurahs = project.surahs || [];
+  if (rawSurahs.length === 0) {
+    throw new Error('Minimal timings export requires at least one surah.');
+  }
+  const groups = groupSurahsByNumber(rawSurahs);
+  const sampleGroups = groups.slice(0, maxSurahs);
+  const sampleSurahs = sampleGroups.flatMap(([, items]) => items);
   const text = JSON.stringify(encodeMinimalTimings(sampleSurahs));
-  if (sampleSurahs.length >= surahs.length && text.length <= maxChars) {
+  if (sampleGroups.length >= groups.length && text.length <= maxChars) {
     return { text, truncated: false };
   }
-  const reason = sampleSurahs.length < surahs.length
-    ? `… preview limited to the first ${sampleSurahs.length} of ${surahs.length} surahs.`
+  const reason = sampleGroups.length < groups.length
+    ? `… preview limited to the first ${sampleGroups.length} of ${groups.length} surahs.`
     : '… preview truncated.';
   return {
     text: `${text.slice(0, maxChars)}\n\n${reason} The full file is generated when you copy or download.`,
@@ -333,7 +399,7 @@ export function exportMinimalProjectPreview(
 function manifestEntry(project: AlignerProject, folder: string, audioFormat: string) {
   const reciter = project.reciter ?? project.settings?.reciter_name ?? project.project_name;
   const projectSurahs = project.surahs || [];
-  const number = projectSurahs.map(surah => surah.surah_number).sort((a, b) => a - b);
+  const number = Array.from(new Set(projectSurahs.map(surah => surah.surah_number))).sort((a, b) => a - b);
   return {
     id: folder.replace(/^reciters\//, ''),
     ...(project.id ? { project_id: project.id } : {}),
@@ -350,8 +416,20 @@ function manifestEntry(project: AlignerProject, folder: string, audioFormat: str
   };
 }
 
-/** Dataset ZIP: reciters/<reciter>/json/NNN.json (minimal) + projects.json manifest. */
-export async function exportSurahsAsZip(project: AlignerProject, minify: boolean = true): Promise<Blob> {
+export type ExportFormat = 'minimal' | 'normal';
+
+/**
+ * Dataset ZIP: reciters/<reciter>/json/NNN.json + guide + projects.json manifest.
+ * Defaults to `'minimal'`; pass `'normal'` for standard canonical surah JSONs.
+ */
+export async function exportSurahsAsZip(
+  project: AlignerProject,
+  minify: boolean = true,
+  format: ExportFormat = 'minimal',
+): Promise<Blob> {
+  if (format === 'minimal') {
+    assertHafsMinimalExport(project.settings?.riwayah);
+  }
   const rawName = project.reciter ?? project.settings?.reciter_name ?? project.project_name;
   if (typeof rawName !== 'string' || rawName.trim().length === 0) {
     throw new Error('Project is missing a reciter name.');
@@ -361,15 +439,21 @@ export async function exportSurahsAsZip(project: AlignerProject, minify: boolean
 
   const zip = new JSZip();
   const jsonFolder = zip.folder(`${folder}/json`);
-  const surahs = [...(project.surahs || [])].sort((a, b) => a.surah_number - b.surah_number);
+  const surahs = project.surahs || [];
   if (surahs.length === 0) {
     throw new Error('Project has no surahs to export.');
   }
-  for (const surah of surahs) {
-    const name = String(surah.surah_number).padStart(3, '0');
-    jsonFolder?.file(`${name}.json`, exportMinimalSurahJson(surah, minify));
+  const groups = groupSurahsByNumber(surahs);
+  for (const [surahNumber, group] of groups) {
+    const name = String(surahNumber).padStart(3, '0');
+    const content = format === 'minimal'
+      ? stringifyTimingDocument(encodeMinimalTimings(group), minify)
+      : exportCanonicalSurahGroupJson(surahNumber, group, minify);
+    jsonFolder?.file(`${name}.json`, content);
   }
-  zip.file(TIMING_GUIDE_FILENAME, TIMING_GUIDE_MD);
+  if (format === 'minimal') {
+    zip.file(TIMING_GUIDE_FILENAME, TIMING_GUIDE_MD);
+  }
   zip.file('projects.json', JSON.stringify([manifestEntry(project, folder, '')]));
 
   return zip.generateAsync({ type: 'blob' });

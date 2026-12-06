@@ -124,4 +124,60 @@ describe('Strict timings ingest', () => {
     ]);
     expect(result.warnings.length).toBeGreaterThanOrEqual(3);
   });
+
+  it('merges split canonical surah blocks and multi-entry intros arrays cleanly', () => {
+    const result = parseCanonicalSurahs({
+      surahs: [
+        {
+          surah: 1,
+          intros: [
+            {
+              start: 0.0,
+              end: 1.0,
+              words: [{ word: 'أَعُوذُ', location: 'intro:1:1', start: 0.0, end: 1.0 }],
+            },
+            {
+              start: 1.2,
+              end: 2.0,
+              words: [{ word: 'بِسْمِ', location: 'intro:4:1', start: 1.2, end: 2.0 }],
+            },
+          ],
+          ayahs: [
+            {
+              ayah: 1,
+              words: [{ w: 1, word: 'بِسْمِ', start: 2.2, end: 3.0 }],
+            },
+          ],
+        },
+        {
+          surah: 112,
+          ayahs: [
+            {
+              ayah: 1,
+              words: [{ w: 1, word: 'قُلْ', start: 4.0, end: 4.8 }],
+            },
+          ],
+        },
+        {
+          surah: 1,
+          ayahs: [
+            {
+              ayah: 1,
+              words: [{ w: 1, word: 'بِسْمِ', start: 6.0, end: 6.8 }],
+            },
+            {
+              ayah: 2,
+              words: [{ w: 1, word: 'ٱلْحَمْدُ', start: 7.0, end: 8.0 }],
+            },
+          ],
+        },
+      ],
+    });
+
+    expect(result.surahs.map(s => s.surah_number)).toEqual([1, 112]);
+    expect(result.surahs[0].intro?.words?.map(w => w.ref)).toEqual(['intro:1:1', 'intro:4:1']);
+    expect(result.surahs[0].ayahs.map(a => a.ayah)).toEqual([1, 2]);
+    expect(result.surahs[0].ayahs[0].segments).toHaveLength(2);
+    expect(result.surahs[0].ayahs[0].segments[1].is_repetition).toBe(true);
+  });
 });

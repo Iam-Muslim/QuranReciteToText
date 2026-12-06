@@ -150,7 +150,7 @@ function positionOf(raw: Raw, index: number, label: string, ctx: Context): numbe
   const location = textOf(raw.location);
   let position: number | undefined;
   if (location) {
-    const match = /^(\d+):(\d+):(\d+)$/.exec(location);
+    const match = /^(\d+|intro):(\d+):(\d+)$/.exec(location);
     if (match) position = Number(match[3]);
   }
   if (position === undefined) position = numberOr(raw.w) ?? numberOr(raw.word_index);
@@ -226,7 +226,12 @@ function parseWord(
   };
   if (value.is_verified === true) word.is_verified = true;
   if (value.is_phantom === true) word.is_phantom = true;
-  if (typeof value.ref === 'string' && value.ref.trim()) word.ref = value.ref.trim();
+  const rawLocation = textOf(value.location);
+  if (typeof value.ref === 'string' && value.ref.trim()) {
+    word.ref = value.ref.trim();
+  } else if (rawLocation && /^intro:\d+:\d+$/.test(rawLocation)) {
+    word.ref = rawLocation;
+  }
   if (score !== undefined && score >= 0 && score <= 1) word.score = score;
   const phonemes = parsePhonemes(value.phonemes, `${label} phonemes`, ctx);
   if (phonemes.length > 0) word.phonemes = phonemes;
@@ -452,6 +457,68 @@ function parseWaveformPeaks(value: unknown): number[] | undefined {
   return value as number[];
 }
 
+function mergeSurahIntros(intros: (SurahIntro | undefined)[]): SurahIntro | undefined {
+  const valid = intros.filter((entry): entry is SurahIntro => entry !== undefined);
+  if (valid.length === 0) return undefined;
+  if (valid.length === 1) return valid[0];
+
+  const words = valid
+    .flatMap(entry => entry.words ?? [])
+    .sort((a, b) => a.start - b.start);
+  const start = words.length > 0
+    ? round(Math.min(...words.map(w => w.start)))
+    : round(Math.min(...valid.map(entry => entry.start)));
+  const end = words.length > 0
+    ? round(Math.max(...words.map(w => w.end)))
+    : round(Math.max(...valid.map(entry => entry.end)));
+  const text = words.length > 0
+    ? words.map(w => w.word).join(' ')
+    : valid.map(entry => entry.text).filter(Boolean).join(' ');
+
+  return {
+    text,
+    start,
+    end: Math.max(end, start),
+    ...(words.length > 0 ? { words } : {}),
+  };
+}
+
+function mergeDuplicateSurahBlocks(existing: SurahItem, incoming: SurahItem): SurahItem {
+  const ayahMap = new Map<number, AyahItem>();
+  for (const ayah of [...existing.ayahs, ...incoming.ayahs]) {
+    const prev = ayahMap.get(ayah.ayah);
+    if (!prev) {
+      ayahMap.set(ayah.ayah, ayah);
+      continue;
+    }
+    const mergedSegments = [...prev.segments, ...ayah.segments]
+      .sort((a, b) => a.start - b.start)
+      .map((seg, idx) => ({
+        ...seg,
+        segment: idx + 1,
+        is_repetition: idx > 0 || seg.is_repetition === true,
+      }));
+    const allWords = mergedSegments.flatMap(seg => seg.words);
+    ayahMap.set(ayah.ayah, {
+      ...prev,
+      start: allWords.length > 0 ? round(Math.min(...allWords.map(w => w.start))) : round(Math.min(prev.start, ayah.start)),
+      end: allWords.length > 0 ? round(Math.max(...allWords.map(w => w.end))) : round(Math.max(prev.end, ayah.end)),
+      segments: mergedSegments,
+    });
+  }
+
+  const mergedAyahs = Array.from(ayahMap.values()).sort((a, b) => a.ayah - b.ayah);
+  const mergedIntro = mergeSurahIntros([existing.intro, incoming.intro]);
+  const maxDuration = Math.max(existing.audio_duration_seconds ?? 0, incoming.audio_duration_seconds ?? 0);
+
+  return {
+    ...existing,
+    ...(mergedIntro ? { intro: mergedIntro } : {}),
+    ...(maxDuration > 0 ? { audio_duration_seconds: round(maxDuration) } : {}),
+    ayahs: mergedAyahs,
+  };
+}
+
 function parseSurahBlock(value: unknown, ctx: Context, index: number): SurahItem {
   const label = `Surah block #${index + 1}`;
   const block = objectAt(value, label);
@@ -471,7 +538,10 @@ function parseSurahBlock(value: unknown, ctx: Context, index: number): SurahItem
     throw new Error(`${label}: Surah ${surah} has no usable word timings.`);
   }
 
-  const intro = parseIntro(block.intro, ctx, surah);
+  const introList = Array.isArray(block.intros) && block.intros.length > 0
+    ? block.intros.map(item => parseIntro(item, ctx, surah))
+    : [parseIntro(block.intro, ctx, surah)];
+  const intro = mergeSurahIntros(introList) ?? parseIntro(block.intro, ctx, surah);
   const peaks = parseWaveformPeaks(block.peaks);
   const declaredDuration = numberOr(block.duration) ?? numberOr(block.audio_duration_seconds);
 
@@ -513,15 +583,17 @@ export function parseCanonicalSurahs(
     throw new Error('Timings JSON must be { "surah": n, "ayahs": [...] } or { "surahs": [...] }.');
   }
 
-  const parsed = blocks.map((block, index) => parseSurahBlock(block, ctx, index));
+  const rawParsed = blocks.map((block, index) => parseSurahBlock(block, ctx, index));
 
-  const seen = new Set<number>();
-  for (const surah of parsed) {
-    if (seen.has(surah.surah_number)) {
-      throw new Error(`Surah ${surah.surah_number} appears more than once in the JSON.`);
-    }
-    seen.add(surah.surah_number);
+  const bySurah = new Map<number, SurahItem>();
+  for (const item of rawParsed) {
+    const existing = bySurah.get(item.surah_number);
+    bySurah.set(
+      item.surah_number,
+      existing ? mergeDuplicateSurahBlocks(existing, item) : item,
+    );
   }
+  const parsed = Array.from(bySurah.values());
 
   if (expectedAudioDurationSeconds !== undefined) {
     const duration = numberOr(expectedAudioDurationSeconds);

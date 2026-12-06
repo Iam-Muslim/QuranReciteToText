@@ -1,116 +1,296 @@
 <template>
-  <div v-show="visible && !isMinimized" class="modal-overlay" @click.self="handleOverlayClick">
-    <div class="export-modal">
-      <header class="modal-header">
-        <div class="header-left">
-          <div class="header-icon"><Download v-if="tab === 'download'" :size="16" /><UploadCloud v-else :size="16" /></div>
-          <div>
+  <div v-show="visible && !isMinimized" class="modal-backdrop export-backdrop" @click.self="handleOverlayClick">
+    <section
+      class="export-dialog glass-panel anim-scale"
+      role="dialog"
+      aria-modal="true"
+      :aria-label="tab === 'download' ? downloadTitle : 'Publish to Hugging Face'"
+      @click.stop
+    >
+      <!-- Header -->
+      <header class="export-header">
+        <div class="header-brand">
+          <div class="brand-mark">
+            <Download v-if="tab === 'download'" :size="16" />
+            <UploadCloud v-else :size="16" />
+          </div>
+          <div class="brand-copy">
             <h3 class="modal-title">{{ tab === 'download' ? downloadTitle : 'Publish to Hugging Face' }}</h3>
             <span class="modal-subtitle">{{ tab === 'download' ? downloadSubtitle : currentHfRepo }}</span>
           </div>
         </div>
-        <div class="header-actions">
-          <button type="button" class="btn-icon" title="Minimize to background" aria-label="Minimize to background" @click="minimize">
-            <Minimize2 :size="15" />
-          </button>
-          <button v-if="!isBusy && !isExporting" type="button" class="btn-icon" title="Close" aria-label="Close" @click="close">
-            <X :size="15" />
-          </button>
+
+        <div class="header-controls">
+          <div class="mode-switch" role="tablist" aria-label="Export destination">
+            <button
+              type="button"
+              role="tab"
+              class="mode-tab"
+              :class="{ active: tab === 'download' }"
+              :aria-selected="tab === 'download'"
+              @click="tab = 'download'"
+            >
+              <Download :size="13" />
+              <span>Download JSON</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              class="mode-tab"
+              :class="{ active: tab === 'upload' }"
+              :aria-selected="tab === 'upload'"
+              @click="switchToUploadTab"
+            >
+              <UploadCloud :size="13" />
+              <span>Hugging Face</span>
+            </button>
+          </div>
+
+          <div class="header-actions">
+            <button
+              type="button"
+              class="btn-icon"
+              title="Minimize to background"
+              aria-label="Minimize to background"
+              @click="minimize"
+            >
+              <Minimize2 :size="15" />
+            </button>
+            <button
+              v-if="!isBusy && !isExporting"
+              type="button"
+              class="btn-icon"
+              title="Close"
+              aria-label="Close"
+              @click="close"
+            >
+              <X :size="15" />
+            </button>
+          </div>
         </div>
       </header>
 
-      <div class="mode-tabs">
-        <button class="mode-tab" :class="{ active: tab === 'download' }" @click="tab = 'download'">
-          <Download :size="13" /><span>Download JSON</span>
-        </button>
-        <button class="mode-tab" :class="{ active: tab === 'upload' }" @click="switchToUploadTab">
-          <span class="hf-emoji">🤗</span><span>Upload to Hugging Face</span>
-        </button>
-      </div>
+      <!-- Download Body -->
+      <div v-if="tab === 'download'" class="export-body">
+        <div class="controls-card">
+          <div class="control-row">
+            <div class="option-group">
+              <span class="option-label">Scope</span>
+              <div class="segmented-tabs" role="radiogroup" aria-label="Export scope">
+                <button
+                  type="button"
+                  role="radio"
+                  class="seg-tab"
+                  :class="{ active: scope === 'current' }"
+                  :aria-checked="scope === 'current'"
+                  @click="setScope('current')"
+                >
+                  <FileText :size="12" />
+                  <span>Current surah</span>
+                  <span v-if="activeSurah" class="seg-badge">{{ activeSurah.surah_name_english }}</span>
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  class="seg-tab"
+                  :class="{ active: scope === 'all' }"
+                  :aria-checked="scope === 'all'"
+                  @click="setScope('all')"
+                >
+                  <Layers :size="12" />
+                  <span>Whole project</span>
+                  <span class="seg-count">{{ surahCount }}</span>
+                </button>
+              </div>
+            </div>
 
-      <!-- Download -->
-      <div v-if="tab === 'download'" class="tab-body">
-        <div class="scope-row">
-          <button class="pill" :class="{ active: scope === 'current' }" @click="setScope('current')">
-            <FileText :size="12" />
-            <span>Current surah{{ activeSurah ? ` · ${activeSurah.surah_name_english}` : '' }}</span>
-          </button>
-          <button class="pill" :class="{ active: scope === 'all' }" @click="setScope('all')">
-            <Layers :size="12" />
-            <span>Whole project · {{ surahCount }} {{ surahCount === 1 ? 'surah' : 'surahs' }}</span>
-          </button>
+            <div class="option-group">
+              <span class="option-label">Format</span>
+              <div class="segmented-tabs" role="radiogroup" aria-label="Timing JSON format">
+                <button
+                  type="button"
+                  role="radio"
+                  class="seg-tab"
+                  :class="{ active: exportFormat === 'minimal' }"
+                  :aria-checked="exportFormat === 'minimal'"
+                  @click="setExportFormat('minimal')"
+                >
+                  Minimal
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  class="seg-tab"
+                  :class="{ active: exportFormat === 'normal' }"
+                  :aria-checked="exportFormat === 'normal'"
+                  @click="setExportFormat('normal')"
+                >
+                  Normal
+                </button>
+              </div>
+            </div>
+          </div>
 
-          <div v-if="scope === 'all'" class="mode-pills">
-            <button class="pill" :class="{ active: allMode === 'combined' }" @click="setAllMode('combined')">Combined JSON</button>
-            <button class="pill" :class="{ active: allMode === 'zip' }" @click="setAllMode('zip')">Dataset ZIP</button>
+          <div v-if="scope === 'all'" class="control-row control-subrow">
+            <div class="option-group">
+              <span class="option-label">Package</span>
+              <div class="segmented-tabs" role="radiogroup" aria-label="Project package format">
+                <button
+                  type="button"
+                  role="radio"
+                  class="seg-tab"
+                  :class="{ active: allMode === 'combined' }"
+                  :aria-checked="allMode === 'combined'"
+                  @click="setAllMode('combined')"
+                >
+                  Combined JSON
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  class="seg-tab"
+                  :class="{ active: allMode === 'zip' }"
+                  :aria-checked="allMode === 'zip'"
+                  @click="setAllMode('zip')"
+                >
+                  Dataset ZIP
+                </button>
+              </div>
+            </div>
+
+            <span class="package-hint">
+              <template v-if="allMode === 'zip'">
+                {{ exportFormat === 'minimal' ? 'Per-surah JSONs + projects.json + guide' : 'Per-surah JSONs + projects.json' }}
+              </template>
+              <template v-else>
+                {{ exportFormat === 'minimal' ? 'Single combined JSON + guide' : 'Single combined JSON' }}
+              </template>
+            </span>
           </div>
         </div>
 
-        <div class="guide-row">
-          <button type="button" class="guide-toggle" @click="showGuide = !showGuide">
-            <BookOpen :size="12" />
-            <span>{{ showGuide ? 'Hide format guide' : 'Format guide' }}</span>
-            <ChevronDown :size="12" :class="{ 'rotated-180': showGuide }" />
-          </button>
-          <button type="button" class="copy-btn" :disabled="isExporting" @click="downloadFormatGuide">
-            <FileDown :size="12" />
-            <span>Download .md</span>
-          </button>
-        </div>
-        <p class="format-note">
-          Word text is intentionally omitted. The guide explains text hydration, letter indexing,
-          repetitions, and a reference parser.
-        </p>
-        <div v-if="showGuide" class="guide-panel">
-          <pre class="guide-text">{{ timingGuideMd }}</pre>
+        <div class="guide-strip">
+          <div class="guide-bar">
+            <p class="format-note">
+              <template v-if="exportFormat === 'minimal'">
+                Omits word text (hydrate via <code>surah:ayah:word</code>). Includes <code>TIMING_JSON_FORMAT.md</code>.
+              </template>
+              <template v-else>
+                Full canonical JSON with Arabic text &amp; phoneme timings.
+              </template>
+            </p>
+            <button
+              v-if="exportFormat === 'minimal'"
+              type="button"
+              class="btn-ghost"
+              @click="showGuide = !showGuide"
+            >
+              <BookOpen :size="12" />
+              <span>{{ showGuide ? 'Hide guide' : 'Format guide' }}</span>
+              <ChevronDown :size="12" :class="{ 'rotated-180': showGuide }" />
+            </button>
+          </div>
+          <div v-if="showGuide && exportFormat === 'minimal'" class="guide-drawer">
+            <pre class="guide-text">{{ timingGuideMd }}</pre>
+          </div>
         </div>
 
-        <div class="preview-head">
-          <span class="preview-title">{{ previewLabel }}</span>
-          <button v-if="canPreview" class="copy-btn" :disabled="Boolean(previewError)" @click="copyPreview">
-            <Check v-if="copied" :size="12" /><Copy v-else :size="12" />
-            <span>{{ copied ? 'Copied' : 'Copy' }}</span>
-          </button>
+        <div class="preview-frame">
+          <div class="preview-toolbar">
+            <div class="preview-heading">
+              <span class="preview-title">{{ previewLabel }}</span>
+              <code v-if="canExport" class="file-chip">{{ fileName }}</code>
+            </div>
+            <button
+              v-if="canPreview"
+              type="button"
+              class="btn-ghost"
+              :disabled="Boolean(previewError)"
+              @click="copyPreview"
+            >
+              <Check v-if="copied" :size="12" />
+              <Copy v-else :size="12" />
+              <span>{{ copied ? 'Copied' : 'Copy' }}</span>
+            </button>
+          </div>
+
+          <pre v-if="canPreview && !previewError" class="preview">{{ preview }}</pre>
+          <div v-else-if="previewError" class="preview-state preview-state-error">
+            <AlertTriangle :size="15" />
+            <span>{{ previewError }}</span>
+          </div>
+          <div v-else class="preview-state preview-state-zip">
+            <p class="zip-lead">ZIP bundle contents:</p>
+            <ul class="zip-contents">
+              <li>
+                <code>reciters/&lt;reciter&gt;/json/*.json</code>
+                — {{ exportFormat === 'minimal' ? 'minimal 10 ms timing JSON per surah' : 'canonical timing JSON per surah' }}
+              </li>
+              <li><code>projects.json</code> — dataset project manifest</li>
+              <li v-if="exportFormat === 'minimal'"><code>TIMING_JSON_FORMAT.md</code> — schema &amp; hydration guide</li>
+            </ul>
+          </div>
         </div>
-        <pre v-if="canPreview && !previewError" class="preview">{{ preview }}</pre>
-        <p v-else-if="previewError" class="preview-empty preview-error">{{ previewError }}</p>
-        <p v-else class="preview-empty">
-          ZIP contains one minimal timing JSON file per surah, the projects.json manifest, and
-          TIMING_JSON_FORMAT.md.
-        </p>
 
         <div v-if="downloadNotice" class="notice notice-error">
-          <AlertTriangle :size="14" />
+          <AlertTriangle :size="15" />
           <div>
-            <strong>Export failed.</strong>
+            <strong>Export failed</strong>
             <p>{{ downloadNotice }}</p>
           </div>
         </div>
-
-        <footer class="modal-footer">
-          <button class="btn btn-secondary" @click="close">Cancel</button>
-          <button class="btn btn-primary" :disabled="isExporting || !canExport" @click="handleDownload">
-            <Loader2 v-if="isExporting" :size="14" class="spin" /><Download v-else :size="14" />
-            <span>{{ isExporting ? 'Packaging…' : `Download ${fileName}` }}</span>
-          </button>
-        </footer>
       </div>
 
-      <!-- Hugging Face -->
-      <div v-else class="tab-body">
-        <div class="hf-card">
-          <div class="hf-card-main">
-            <span class="card-label">Target dataset</span>
-            <a :href="`https://huggingface.co/datasets/${currentHfRepo}`" target="_blank" rel="noopener" class="hf-link">
-              {{ currentHfRepo }} <ExternalLink :size="11" />
-            </a>
-            <div v-if="isCloudOrigin" class="hf-folder">Folder: <code>{{ activeTargetFolder }}</code></div>
-            <div v-else class="hf-folder-edit">
-              <span class="hf-folder-label">Folder:</span>
+      <!-- Hugging Face Body -->
+      <div v-else class="export-body">
+        <div class="surface-card">
+          <div class="card-head-row">
+            <div class="card-identity">
+              <span class="field-eyebrow">Target dataset</span>
+              <a
+                :href="`https://huggingface.co/datasets/${currentHfRepo}`"
+                target="_blank"
+                rel="noopener"
+                class="hf-link"
+              >
+                <span>{{ currentHfRepo }}</span>
+                <ExternalLink :size="11" />
+              </a>
+            </div>
+
+            <div class="card-head-actions">
+              <button
+                v-if="hasToken"
+                type="button"
+                class="btn-ghost"
+                :disabled="isTesting"
+                title="Check the token and dataset"
+                @click="testConnection"
+              >
+                <Loader2 v-if="isTesting" :size="12" class="spin" />
+                <ShieldCheck v-else :size="12" />
+                <span>{{ isTesting ? 'Testing…' : 'Test connection' }}</span>
+              </button>
+              <button v-if="!hasToken" type="button" class="status-chip status-danger clickable" @click="openDatasetConfig">
+                <ShieldAlert :size="12" />
+                <span>Set token</span>
+              </button>
+              <span v-else class="status-chip status-ok">
+                <ShieldCheck :size="12" />
+                <span>Token ready</span>
+              </span>
+            </div>
+          </div>
+
+          <div class="folder-field">
+            <label class="inline-label" for="hf-target-folder">Folder</label>
+            <code v-if="isCloudOrigin" class="folder-static">{{ activeTargetFolder }}</code>
+            <div v-else class="folder-input-group">
               <input
+                id="hf-target-folder"
                 v-model="targetFolderInput"
                 type="text"
-                class="folder-input"
+                class="studio-input mono-input"
                 placeholder="reciters/Reciter_Name"
                 :disabled="isBusy"
                 spellcheck="false"
@@ -119,7 +299,7 @@
               <button
                 v-if="userEditedFolder"
                 type="button"
-                class="folder-reset-btn"
+                class="btn-ghost"
                 :disabled="isBusy"
                 title="Reset to default folder"
                 @click="resetFolderInput"
@@ -128,37 +308,20 @@
               </button>
             </div>
           </div>
-          <div class="hf-card-actions">
-            <button
-              v-if="hasToken"
-              class="token-btn test-btn"
-              :disabled="isTesting"
-              title="Check the token and dataset"
-              @click="testConnection"
-            >
-              <Loader2 v-if="isTesting" :size="12" class="spin" />
-              <ShieldCheck v-else :size="12" />
-              <span>{{ isTesting ? 'Testing…' : 'Test' }}</span>
-            </button>
-            <button v-if="!hasToken" class="token-btn" @click="openDatasetConfig">
-              <ShieldAlert :size="12" /><span>Set token</span>
-            </button>
-            <span v-else class="token-pill"><ShieldCheck :size="12" /><span>Token ready</span></span>
+
+          <div v-if="connectionMessage" class="notice notice-compact" :class="connectionOk ? 'notice-ok' : 'notice-error'">
+            <Check v-if="connectionOk" :size="14" />
+            <AlertTriangle v-else :size="14" />
+            <div><p class="notice-inline">{{ connectionMessage }}</p></div>
           </div>
         </div>
 
-        <div v-if="connectionMessage" class="notice" :class="connectionOk ? 'notice-ok' : 'notice-error'">
-          <Check v-if="connectionOk" :size="14" />
-          <AlertTriangle v-else :size="14" />
-          <div><p class="notice-inline">{{ connectionMessage }}</p></div>
-        </div>
-
         <!-- Pre-upload Git commit plan & MB size preview -->
-        <div class="commit-plan-card">
-          <div class="commit-plan-head">
+        <div class="surface-card">
+          <div class="card-head-row">
             <div class="commit-plan-title">
               <GitCommitHorizontal :size="14" class="commit-icon" />
-              <span>Commit Preview</span>
+              <span>Commit preview</span>
               <span v-if="isPlanning" class="plan-badge plan-badge-muted">
                 <Loader2 :size="11" class="spin" /> Checking…
               </span>
@@ -172,17 +335,22 @@
             </div>
 
             <div class="commit-plan-right">
-              <span class="size-pill" :class="{ 'size-pill-zero': displayTotalUploadBytes === 0 && planUpToDate }" :title="`${displayTotalUploadBytes.toLocaleString()} bytes`">
+              <span
+                class="size-chip"
+                :class="{ 'size-chip-zero': displayTotalUploadBytes === 0 && planUpToDate }"
+                :title="`${displayTotalUploadBytes.toLocaleString()} bytes`"
+              >
                 {{ isPlanning && !uploadPlan ? 'Calculating…' : formatMegabytes(displayTotalUploadBytes) }}
               </span>
               <button
                 type="button"
-                class="plan-refresh-btn"
+                class="btn-icon btn-icon-compact"
                 :disabled="isPlanning || isBusy"
                 title="Recalculate diff & upload size"
+                aria-label="Recalculate diff and upload size"
                 @click="refreshUploadPlan()"
               >
-                <RefreshCw :size="12" :class="{ spin: isPlanning }" />
+                <RefreshCw :size="13" :class="{ spin: isPlanning }" />
               </button>
             </div>
           </div>
@@ -225,17 +393,27 @@
             </div>
           </div>
 
-          <input
-            v-model="commitMessageInput"
-            type="text"
-            class="commit-msg-input"
-            :disabled="isBusy"
-            :placeholder="defaultCommitPlaceholder"
-            aria-label="Commit message (optional)"
-          />
+          <div class="commit-options">
+            <label v-if="audioAvailable" class="audio-row">
+              <input type="checkbox" v-model="includeAudio" :disabled="isUploading" />
+              <span>
+                Upload audio
+                <small v-if="isCloudOrigin">— already-hosted files are skipped automatically</small>
+              </span>
+            </label>
+
+            <input
+              v-model="commitMessageInput"
+              type="text"
+              class="studio-input"
+              :disabled="isBusy"
+              :placeholder="defaultCommitPlaceholder"
+              aria-label="Commit message (optional)"
+            />
+          </div>
         </div>
 
-        <!-- Live upload progress: percent is weighted by file size. -->
+        <!-- Live upload progress -->
         <div v-if="isUploading" class="upload-progress">
           <div class="progress-head">
             <span>{{ uploadLabel || progress || 'Preparing…' }}</span>
@@ -248,14 +426,6 @@
           </div>
         </div>
 
-        <label v-if="audioAvailable" class="audio-row">
-          <input type="checkbox" v-model="includeAudio" :disabled="isUploading" />
-          <span>
-            Upload audio
-            <small v-if="isCloudOrigin">— already-hosted files are skipped automatically.</small>
-          </span>
-        </label>
-
         <div v-if="activeCollision" class="notice notice-warn">
           <AlertTriangle :size="15" />
           <div>
@@ -265,10 +435,10 @@
               <code>{{ activeCollision.suggestedFolder }}</code> so nothing is overwritten.
             </p>
             <div class="notice-actions">
-              <button class="btn btn-warning" :disabled="isBusy" @click="useSuggestedFolder(activeCollision.suggestedFolder)">
+              <button type="button" class="btn-warning" :disabled="isBusy" @click="useSuggestedFolder(activeCollision.suggestedFolder)">
                 Upload to {{ activeCollision.suggestedFolder }}
               </button>
-              <button class="btn btn-secondary" :disabled="isBusy" @click="collision = false">
+              <button type="button" class="btn-secondary" :disabled="isBusy" @click="collision = false">
                 Cancel
               </button>
             </div>
@@ -281,10 +451,10 @@
             <strong>Hugging Face has a newer version of this project.</strong>
             <p>{{ activeConflictMessage }}</p>
             <div class="notice-actions">
-              <button class="btn btn-warning" :disabled="isBusy" @click="startSync()">
+              <button type="button" class="btn-warning" :disabled="isBusy" @click="startSync()">
                 Refetch latest from Hugging Face
               </button>
-              <button class="btn btn-secondary" :disabled="isBusy" @click="openDatasetConfig">
+              <button type="button" class="btn-secondary" :disabled="isBusy" @click="openDatasetConfig">
                 Open Projects Hub
               </button>
             </div>
@@ -297,18 +467,19 @@
             <strong>Local edits and newer remote commits.</strong>
             <p>{{ syncMessage }}</p>
             <div class="notice-actions">
-              <button class="btn btn-warning" :disabled="isBusy" @click="startSync('discard')">
+              <button type="button" class="btn-warning" :disabled="isBusy" @click="startSync('discard')">
                 Discard my changes
               </button>
-              <button class="btn btn-secondary" :disabled="isBusy" @click="startSync('keep-local-copy')">
+              <button type="button" class="btn-secondary" :disabled="isBusy" @click="startSync('keep-local-copy')">
                 Keep mine as a copy
               </button>
             </div>
           </div>
         </div>
 
-        <div v-if="syncMessage && !syncDecision" class="notice" :class="syncOk ? 'notice-ok' : 'notice-warn'">
-          <Check v-if="syncOk" :size="15" /><AlertTriangle v-else :size="15" />
+        <div v-if="syncMessage && !syncDecision" class="notice notice-compact" :class="syncOk ? 'notice-ok' : 'notice-warn'">
+          <Check v-if="syncOk" :size="15" />
+          <AlertTriangle v-else :size="15" />
           <div><p class="notice-inline">{{ syncMessage }}</p></div>
         </div>
 
@@ -325,15 +496,56 @@
 
         <div v-if="error && !conflict" class="notice notice-error">
           <AlertTriangle :size="15" />
-          <div><strong>Upload failed.</strong><p>{{ error }}</p></div>
+          <div>
+            <strong>Upload failed.</strong>
+            <p>{{ error }}</p>
+          </div>
         </div>
+      </div>
 
-        <footer class="modal-footer">
-          <button v-if="isBusy" class="btn btn-secondary" @click="cancelUpload">Cancel</button>
-          <button v-else class="btn btn-secondary" @click="close">Close</button>
+      <!-- Anchored Footer -->
+      <footer v-if="tab === 'download'" class="export-footer">
+        <span class="footer-note">
+          <template v-if="!canExport">Select a surah to export</template>
+          <template v-else-if="scope === 'all' && allMode === 'zip'">
+            {{ exportFormat === 'minimal' ? `Bundle includes ${timingGuideFilename}` : `Bundle ${fileName}` }}
+          </template>
+          <template v-else>
+            {{ exportFormat === 'minimal' ? `Saves ${fileName} + ${timingGuideFilename}` : `Saves ${fileName}` }}
+          </template>
+        </span>
+        <div class="footer-actions">
+          <button type="button" class="btn-secondary" @click="close">Cancel</button>
+          <button
+            type="button"
+            class="btn-primary"
+            :disabled="isExporting || !canExport || Boolean(previewError)"
+            @click="handleDownload"
+          >
+            <Loader2 v-if="isExporting" :size="14" class="spin" />
+            <Download v-else :size="14" />
+            <span>{{ isExporting ? 'Packaging…' : `Download ${fileName}` }}</span>
+          </button>
+        </div>
+      </footer>
+
+      <footer v-else class="export-footer">
+        <span class="footer-note">
+          {{
+            isUploading
+              ? (uploadLabel || progress || 'Syncing…')
+              : isSyncing
+                ? (progress || 'Checking updates…')
+                : (surahCount > 0 ? `${surahCount} ${surahCount === 1 ? 'surah' : 'surahs'} · ${ayahCount} ayahs` : 'No surahs to upload')
+          }}
+        </span>
+        <div class="footer-actions">
+          <button v-if="isBusy" type="button" class="btn-secondary" @click="cancelUpload">Cancel</button>
+          <button v-else type="button" class="btn-secondary" @click="close">Close</button>
           <button
             v-if="isCloudOrigin"
-            class="btn btn-secondary"
+            type="button"
+            class="btn-secondary"
             :disabled="isBusy"
             title="Refetch only timing files that changed on Hugging Face"
             @click="startSync()"
@@ -341,8 +553,9 @@
             <RefreshCw :size="14" :class="{ spin: isSyncing }" />
             <span>{{ isSyncing ? 'Refetching…' : 'Refetch from dataset' }}</span>
           </button>
-          <button class="btn btn-primary" :disabled="isBusy || !hasToken || surahCount === 0" @click="startUpload">
-            <Loader2 v-if="isBusy" :size="14" class="spin" /><UploadCloud v-else :size="14" />
+          <button type="button" class="btn-primary" :disabled="isBusy || !hasToken || surahCount === 0" @click="startUpload">
+            <Loader2 v-if="isBusy" :size="14" class="spin" />
+            <UploadCloud v-else :size="14" />
             <span>
               {{
                 isUploading
@@ -353,9 +566,9 @@
               }}
             </span>
           </button>
-        </footer>
-      </div>
-    </div>
+        </div>
+      </footer>
+    </section>
   </div>
 </template>
 
@@ -367,6 +580,9 @@ import {
 } from '../services/backgroundDialogs';
 import { projectStore } from '../services/projectStore';
 import {
+  exportCanonicalJson,
+  exportAllCanonicalJson,
+  exportAllCanonicalJsonPreview,
   exportMinimalSurahJson,
   exportMinimalProjectJson,
   exportMinimalProjectPreview,
@@ -374,6 +590,7 @@ import {
   downloadFile,
   downloadBlob,
   sanitizeBatchExportFileName,
+  type ExportFormat,
 } from '../services/exporters';
 import { TIMING_GUIDE_FILENAME, TIMING_GUIDE_MD } from '../services/timingGuide';
 import { isTauriEnvironment, saveFileToPath } from '../services/api';
@@ -393,7 +610,7 @@ import {
 import {
   Download, UploadCloud, X, Copy, Check, FileText, Layers, Loader2, Minimize2,
   ExternalLink, ShieldCheck, ShieldAlert, AlertTriangle, RefreshCw, GitCommitHorizontal, ChevronDown,
-  BookOpen, FileDown,
+  BookOpen,
 } from 'lucide-vue-next';
 
 const visible = ref(false);
@@ -401,11 +618,13 @@ const isMinimized = ref(false);
 const tab = ref<'download' | 'upload'>('download');
 
 const scope = ref<'current' | 'all'>('current');
+const exportFormat = ref<ExportFormat>('minimal');
 const allMode = ref<'combined' | 'zip'>('combined');
 const copied = ref(false);
 const isExporting = ref(false);
 const showGuide = ref(false);
 const downloadNotice = ref('');
+const timingGuideFilename = TIMING_GUIDE_FILENAME;
 const timingGuideMd = TIMING_GUIDE_MD;
 
 const currentHfRepo = ref(getHfRepo());
@@ -455,7 +674,10 @@ const activeSurah = computed(() => projectStore.activeSurah.value);
 const surahCount = computed(() => project.value.surahs?.length || 0);
 
 const downloadTitle = computed(() => 'Download timing JSON');
-const downloadSubtitle = computed(() => 'Minimal surah, ayah, word, and letter timings');
+const downloadSubtitle = computed(() =>
+  exportFormat.value === 'minimal'
+    ? 'Compact 10 ms timings — word text omitted'
+    : 'Standard canonical JSON with Arabic text & phonemes');
 const ayahCount = computed(() =>
   (project.value.surahs || []).reduce((total, surah) => total + (surah.ayahs?.length || 0), 0));
 const isCloudOrigin = computed(() => Boolean(project.value.settings?.cloud_origin && project.value.settings?.cloud_folder));
@@ -570,12 +792,16 @@ const previewResult = computed<{ text: string; error: string }>(() => {
   try {
     if (scope.value === 'current') {
       const surah = activeSurah.value;
-      return {
-        text: surah ? clipTextPreview(exportMinimalSurahJson(surah)) : '',
-        error: '',
-      };
+      if (!surah) return { text: '', error: '' };
+      const raw = exportFormat.value === 'minimal'
+        ? exportMinimalSurahJson(surah, true, project.value.settings?.riwayah)
+        : exportCanonicalJson(surah, true);
+      return { text: clipTextPreview(raw), error: '' };
     }
-    return { text: exportMinimalProjectPreview(project.value).text, error: '' };
+    const preview = exportFormat.value === 'minimal'
+      ? exportMinimalProjectPreview(project.value)
+      : exportAllCanonicalJsonPreview(project.value);
+    return { text: preview.text, error: '' };
   } catch (err) {
     return { text: '', error: err instanceof Error ? err.message : String(err) };
   }
@@ -592,19 +818,24 @@ const canExport = computed(() => {
 function buildFullExportJson(): string {
   if (scope.value === 'current') {
     if (!activeSurah.value) return '';
-    return exportMinimalSurahJson(activeSurah.value);
+    return exportFormat.value === 'minimal'
+      ? exportMinimalSurahJson(activeSurah.value, true, project.value.settings?.riwayah)
+      : exportCanonicalJson(activeSurah.value, true);
   }
-  return exportMinimalProjectJson(project.value);
+  return exportFormat.value === 'minimal'
+    ? exportMinimalProjectJson(project.value)
+    : exportAllCanonicalJson(project.value, true);
 }
 const previewLabel = computed(() => {
+  const kind = exportFormat.value === 'minimal' ? 'Minimal' : 'Normal';
   if (scope.value === 'current') {
     return activeSurah.value
-      ? `Surah ${String(activeSurah.value.surah_number).padStart(3, '0')} · Timing JSON`
+      ? `Surah ${String(activeSurah.value.surah_number).padStart(3, '0')} · ${kind} JSON`
       : 'No active surah';
   }
   return allMode.value === 'zip'
-    ? 'Minimal timing dataset ZIP'
-    : 'Minimal project JSON';
+    ? `${kind} dataset ZIP`
+    : `${kind} project JSON`;
 });
 
 function clearDownloadFeedback() {
@@ -615,6 +846,11 @@ function clearDownloadFeedback() {
 function setScope(next: 'current' | 'all') {
   if (scope.value === next) return;
   scope.value = next;
+  clearDownloadFeedback();
+}
+function setExportFormat(next: ExportFormat) {
+  if (exportFormat.value === next) return;
+  exportFormat.value = next;
   clearDownloadFeedback();
 }
 function setAllMode(next: 'combined' | 'zip') {
@@ -651,6 +887,7 @@ async function open() {
   isMinimized.value = false;
   visible.value = true;
   tab.value = 'download';
+  exportFormat.value = 'minimal';
   scope.value = activeSurah.value && surahCount.value === 1 ? 'current' : surahCount.value > 1 ? 'all' : 'current';
   showGuide.value = false;
   clearDownloadFeedback();
@@ -782,47 +1019,39 @@ watchEffect(() => {
   });
 });
 
-interface SaveFilter {
-  name: string;
-  extensions: string[];
+function siblingGuidePath(targetPath: string, guideFilename: string): string {
+  const lastSlash = Math.max(targetPath.lastIndexOf('/'), targetPath.lastIndexOf('\\'));
+  if (lastSlash < 0) return guideFilename;
+  return `${targetPath.slice(0, lastSlash + 1)}${guideFilename}`;
 }
 
-/** Desktop: native save dialog. Web: normal browser download. */
-async function saveText(
-  content: string,
-  filename: string,
-  mimeType: string,
-  filters: SaveFilter[],
-): Promise<boolean> {
+/**
+ * Saves a standalone timing JSON, attaching `TIMING_JSON_FORMAT.md` for minimal exports.
+ * Desktop writes the guide into the same directory; Web triggers both downloads.
+ */
+async function saveJsonExport(content: string, filename: string, includeGuide: boolean): Promise<boolean> {
   if (isTauriEnvironment()) {
     const { save } = await import('@tauri-apps/plugin-dialog');
-    const target = await save({ defaultPath: filename, filters });
+    const target = await save({
+      defaultPath: filename,
+      filters: [{ name: 'Timing JSON', extensions: ['json'] }],
+    });
     if (!target) return false;
     await saveFileToPath(target, content);
+    if (includeGuide) {
+      const guideTarget = siblingGuidePath(target, TIMING_GUIDE_FILENAME);
+      if (guideTarget !== target) {
+        await saveFileToPath(guideTarget, TIMING_GUIDE_MD);
+      }
+    }
     return true;
   }
-  downloadFile(content, filename, mimeType);
-  return true;
-}
-
-function saveJson(content: string, filename: string): Promise<boolean> {
-  return saveText(content, filename, 'application/json', [
-    { name: 'Timing JSON', extensions: ['json'] },
-  ]);
-}
-
-/** Saves the same Markdown guide that is bundled inside dataset ZIPs. */
-async function downloadFormatGuide() {
-  if (isExporting.value) return;
-  clearDownloadFeedback();
-  try {
-    await saveText(TIMING_GUIDE_MD, TIMING_GUIDE_FILENAME, 'text/markdown', [
-      { name: 'Markdown guide', extensions: ['md'] },
-    ]);
-  } catch (err) {
-    console.error('Guide download failed:', err);
-    downloadNotice.value = errorMessage(err);
+  downloadFile(content, filename, 'application/json');
+  if (includeGuide) {
+    await new Promise<void>(resolve => setTimeout(resolve, 120));
+    downloadFile(TIMING_GUIDE_MD, TIMING_GUIDE_FILENAME, 'text/markdown');
   }
+  return true;
 }
 
 async function handleDownload() {
@@ -834,9 +1063,9 @@ async function handleDownload() {
     // Let the "Packaging…" state paint before serializing a full mushaf.
     await new Promise<void>(resolve => setTimeout(resolve, 0));
     if (scope.value === 'all' && allMode.value === 'zip') {
-      const blob = await exportSurahsAsZip(project.value);
+      const blob = await exportSurahsAsZip(project.value, true, exportFormat.value);
       downloadBlob(blob, fileName.value);
-    } else if (!(await saveJson(buildFullExportJson(), fileName.value))) {
+    } else if (!(await saveJsonExport(buildFullExportJson(), fileName.value, exportFormat.value === 'minimal'))) {
       return;
     }
     finished = true;
@@ -1173,312 +1402,672 @@ onUnmounted(() => {
 </script>
 
 <style scoped>
-.modal-overlay {
-  position: fixed;
-  inset: 0;
-  background: rgba(5, 6, 10, 0.72);
-  backdrop-filter: blur(14px);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  z-index: 1000;
+.export-backdrop {
+  padding: 20px;
 }
 
-.export-modal {
-  width: 720px;
-  max-width: 95vw;
-  max-height: 88vh;
+.export-dialog {
+  width: min(740px, calc(100vw - 32px));
+  max-height: min(820px, calc(100vh - 40px));
   display: flex;
   flex-direction: column;
-  background: var(--bg-surface);
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-lg);
-  box-shadow: var(--shadow-e3);
   overflow: hidden;
+  border-radius: var(--radius-xl);
+  border: 1px solid var(--border-medium);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-e4);
 }
 
-.modal-header {
+/* ---------- Header ---------- */
+.export-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  padding: 12px 16px;
-  background: var(--bg-surface-elevated);
+  gap: 16px;
+  padding: 14px 20px;
   border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
 }
 
-.header-left { display: flex; align-items: center; gap: 10px; }
-.header-actions { display: flex; align-items: center; gap: 4px; }
-
-.header-icon {
-  width: 32px;
-  height: 32px;
-  border-radius: var(--radius-md);
-  background: var(--accent-subtle);
-  color: var(--accent-primary);
+.header-brand {
   display: flex;
   align-items: center;
-  justify-content: center;
+  gap: 12px;
+  min-width: 0;
 }
 
-.modal-title { margin: 0; font-size: 14px; font-weight: 700; color: var(--text-main); }
-.modal-subtitle { font-size: 11px; color: var(--text-muted); }
-
-.btn-icon {
-  background: transparent;
-  border: none;
-  color: var(--text-muted);
-  cursor: pointer;
-  padding: 4px;
-  border-radius: var(--radius-sm);
+.brand-mark {
+  width: 32px;
+  height: 32px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  border-radius: var(--radius-md);
+  background: var(--accent-primary);
+  color: #fff;
 }
-.btn-icon:hover { color: var(--text-main); background: var(--bg-input); }
 
-.mode-tabs {
+.brand-copy {
   display: flex;
-  gap: 6px;
-  padding: 8px 16px 0;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.modal-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--text-main);
+  line-height: 1.25;
+}
+
+.modal-subtitle {
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+  line-height: 1.35;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.header-controls {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: none;
+}
+
+.header-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.mode-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: var(--radius-md);
   background: var(--bg-input);
-  border-bottom: 1px solid var(--border-subtle);
+  border: 1px solid var(--border-subtle);
 }
 
 .mode-tab {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 7px 14px;
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--text-muted);
+  padding: 6px 11px;
+  border: 0;
+  border-radius: calc(var(--radius-md) - 3px);
   background: transparent;
-  border: none;
-  border-bottom: 2px solid transparent;
+  color: var(--text-muted);
+  font-family: var(--font-ui);
+  font-size: var(--text-xs);
+  font-weight: 500;
+  line-height: 1;
   cursor: pointer;
+  transition: color var(--dur-fast) var(--ease-out), background var(--dur-fast) var(--ease-out);
 }
-.mode-tab.active { color: var(--accent-primary); border-bottom-color: var(--accent-primary); background: var(--bg-surface); }
 
-.hf-emoji { font-size: 12px; }
+.mode-tab:hover {
+  color: var(--text-main);
+}
 
-.tab-body {
+.mode-tab.active {
+  color: var(--text-main);
+  background: var(--bg-surface-elevated);
+  box-shadow: var(--shadow-e1), inset 0 0 0 1px var(--border-subtle);
+}
+
+/* ---------- Body ---------- */
+.export-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px 20px;
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding: 14px 16px;
-  overflow-y: auto;
-  min-height: 0;
+  gap: 12px;
 }
 
-.scope-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-.mode-pills { display: flex; gap: 6px; margin-left: auto; }
-
-.pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 5px 10px;
-  font-size: 11.5px;
-  border-radius: var(--radius-pill);
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-input);
-  color: var(--text-muted);
-  cursor: pointer;
-}
-.pill.active { background: var(--accent-subtle); border-color: var(--accent-border); color: var(--accent-primary); }
-
-.guide-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.guide-toggle {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 2px 0;
-  border: none;
-  background: transparent;
-  font-size: 11px;
-  font-weight: 700;
-  color: var(--accent-primary);
-  cursor: pointer;
-}
-.guide-toggle:hover { text-decoration: underline; }
-.format-note { margin: -4px 0 0; font-size: 11px; line-height: 1.45; color: var(--text-muted); }
-.guide-panel {
-  max-height: 240px;
-  overflow: auto;
+/* Scope / Format controls */
+.controls-card {
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-surface-elevated);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
-  background: var(--bg-input);
 }
+
+.control-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  padding: 9px 12px;
+}
+
+.control-subrow {
+  border-top: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  border-bottom-left-radius: calc(var(--radius-md) - 1px);
+  border-bottom-right-radius: calc(var(--radius-md) - 1px);
+}
+
+.package-hint {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.option-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.option-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.segmented-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+}
+
+.seg-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text-muted);
+  font-family: var(--font-ui);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color var(--dur-fast) var(--ease-out), background var(--dur-fast) var(--ease-out);
+}
+
+.seg-tab:hover {
+  color: var(--text-main);
+}
+
+.seg-tab.active {
+  color: var(--text-main);
+  background: var(--bg-surface-elevated);
+  box-shadow: inset 0 0 0 1px var(--border-subtle);
+}
+
+.seg-badge {
+  color: var(--text-secondary);
+  font-size: 11px;
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.seg-count {
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-surface-hover);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.seg-tab.active .seg-count {
+  background: var(--accent-subtle);
+  color: var(--accent-primary);
+}
+
+/* Format Guide strip */
+.guide-strip {
+  display: flex;
+  flex-direction: column;
+  padding: 8px 12px;
+  background: var(--bg-surface-elevated);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+}
+
+.guide-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.format-note {
+  flex: 1;
+  min-width: 220px;
+  margin: 0;
+  font-size: var(--text-xs);
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+
+.format-note code {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.guide-drawer {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+  max-height: 210px;
+  overflow: auto;
+}
+
 .guide-text {
   margin: 0;
-  padding: 10px;
-  font-family: 'JetBrains Mono', monospace;
-  font-size: 10.5px;
+  font-family: var(--font-mono);
+  font-size: 11px;
   line-height: 1.5;
   color: var(--text-secondary);
   white-space: pre-wrap;
   word-break: break-word;
 }
 
-.preview-head { display: flex; align-items: center; justify-content: space-between; }
-.preview-title { font-size: 11px; font-weight: 700; letter-spacing: 0.4px; color: var(--text-muted); }
+.rotated-180 {
+  transform: rotate(180deg);
+  transition: transform var(--dur-fast) var(--ease-out);
+}
 
-.copy-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  font-size: 11px;
-  padding: 3px 8px;
-  border-radius: var(--radius-sm);
+/* Preview Frame */
+.preview-frame {
+  flex: 0 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
   border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
   background: var(--bg-input);
-  color: var(--text-main);
-  cursor: pointer;
+  overflow: hidden;
+}
+
+.preview-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 12px;
+  background: var(--bg-surface-elevated);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.preview-heading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.preview-title {
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.file-chip {
+  padding: 1px 6px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .preview {
-  flex: 1;
-  min-height: 240px;
   margin: 0;
-  padding: 10px;
+  padding: 11px 14px;
+  max-height: 260px;
+  min-height: 0;
   overflow: auto;
-  font-family: 'JetBrains Mono', monospace;
+  font-family: var(--font-mono);
   font-size: 11px;
-  line-height: 1.5;
+  line-height: 1.55;
   color: var(--text-main);
-  background: var(--bg-input);
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-md);
-  white-space: pre;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
 }
 
-.preview-empty { font-size: 12px; color: var(--text-muted); }
-.preview-error {
-  padding: 10px;
-  border: 1px solid rgba(239, 68, 68, 0.35);
-  border-radius: var(--radius-md);
-  background: rgba(239, 68, 68, 0.12);
-  color: #ef4444;
+.preview-state {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 14px;
+  font-size: var(--text-xs);
+  line-height: 1.5;
+}
+
+.preview-state-error {
+  color: var(--ruby-primary);
+  background: var(--ruby-bg);
   white-space: pre-wrap;
   word-break: break-word;
 }
 
-.hf-card {
+.preview-state-zip {
+  flex-direction: column;
+  gap: 6px;
+  color: var(--text-secondary);
+}
+
+.zip-lead {
+  margin: 0;
+  font-weight: 600;
+  color: var(--text-main);
+}
+
+.zip-contents {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  color: var(--text-muted);
+}
+
+.zip-contents code {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+/* ---------- Shared Quiet Controls ---------- */
+.btn-ghost {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-family: var(--font-ui);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.25;
+  cursor: pointer;
+  transition:
+    background var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out);
+}
+
+.btn-ghost:hover:not(:disabled) {
+  background: var(--bg-surface-hover);
+  border-color: var(--border-medium);
+  color: var(--text-main);
+}
+
+.btn-ghost:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.btn-icon-compact {
+  padding: 5px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-input);
+}
+
+.btn-warning {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 13px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: var(--amber-primary);
+  color: #fff;
+  font-size: var(--text-sm);
+  font-weight: 500;
+  cursor: pointer;
+  transition: opacity var(--dur-fast) var(--ease-out);
+}
+
+.btn-warning:hover:not(:disabled) {
+  opacity: 0.92;
+}
+
+.btn-warning:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* ---------- Hugging Face Cards ---------- */
+.surface-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface-elevated);
+}
+
+.card-head-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 10px 12px;
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-md);
-  background: var(--bg-input);
+  flex-wrap: wrap;
 }
 
-.hf-card-main { min-width: 0; flex: 1; }
-.card-label { font-size: 11px; color: var(--text-muted); display: block; }
-.hf-link { display: inline-flex; align-items: center; gap: 4px; font-size: 13px; font-weight: 600; color: var(--accent-primary); text-decoration: none; }
-.hf-link:hover { text-decoration: underline; }
-.hf-folder { font-size: 11px; color: var(--text-muted); margin-top: 3px; }
-.hf-folder code { color: var(--accent-primary); }
+.card-identity {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
 
-.hf-folder-edit {
+.field-eyebrow {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+
+.card-title {
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--text-main);
+}
+
+.hf-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--accent-primary);
+  text-decoration: none;
+  word-break: break-word;
+}
+
+.hf-link:hover {
+  color: var(--accent-hover);
+  text-decoration: underline;
+}
+
+.card-head-actions {
   display: flex;
   align-items: center;
   gap: 6px;
-  margin-top: 5px;
 }
-.hf-folder-label { font-size: 11px; color: var(--text-muted); white-space: nowrap; }
-.folder-input {
-  flex: 1;
-  min-width: 0;
-  padding: 4px 8px;
-  font-family: 'JetBrains Mono', monospace;
+
+.status-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 9px;
+  border-radius: var(--radius-pill);
   font-size: 11px;
-  color: var(--text-main);
-  background: var(--bg-surface);
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-sm);
+  font-weight: 600;
+  white-space: nowrap;
 }
-.folder-input:focus { outline: none; border-color: var(--accent-primary); }
-.folder-reset-btn {
-  padding: 3px 7px;
-  font-size: 10.5px;
-  color: var(--text-muted);
-  background: var(--bg-surface);
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-sm);
+
+.status-ok {
+  background: var(--emerald-bg);
+  border: 1px solid var(--emerald-border);
+  color: var(--emerald-primary);
+}
+
+.status-danger {
+  background: var(--ruby-bg);
+  border: 1px solid var(--ruby-border);
+  color: var(--ruby-primary);
+}
+
+.status-chip.clickable {
   cursor: pointer;
 }
-.folder-reset-btn:hover { color: var(--text-main); }
 
-.commit-plan-card {
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-  padding: 10px 12px;
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-md);
-  background: var(--bg-input);
-}
-.commit-plan-head {
+.folder-field {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+  gap: 10px;
 }
+
+.inline-label {
+  font-size: var(--text-xs);
+  font-weight: 500;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.folder-static {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--accent-primary);
+  word-break: break-all;
+}
+
+.folder-input-group {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.studio-input {
+  width: 100%;
+  min-width: 0;
+  padding: 6px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-input);
+  color: var(--text-main);
+  font-family: var(--font-ui);
+  font-size: var(--text-xs);
+  transition: border-color var(--dur-fast) var(--ease-out);
+}
+
+.studio-input:focus {
+  outline: none;
+  border-color: var(--border-focus);
+}
+
+.mono-input {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+
+/* Commit Plan */
 .commit-plan-title {
   display: flex;
   align-items: center;
-  gap: 6px;
-  font-size: 12px;
-  font-weight: 700;
-  color: var(--text-main);
+  gap: 7px;
   flex-wrap: wrap;
 }
-.commit-icon { color: var(--accent-primary); }
-.commit-plan-right { display: flex; align-items: center; gap: 6px; }
+
+.commit-icon {
+  color: var(--accent-primary);
+}
+
+.commit-plan-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
 .plan-badge {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 2px 7px;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
   font-size: 10.5px;
   font-weight: 600;
-  border-radius: var(--radius-pill);
 }
-.plan-badge-ready { background: rgba(56, 189, 248, 0.14); color: #38bdf8; }
-.plan-badge-ok { background: rgba(16, 185, 129, 0.14); color: #10b981; }
-.plan-badge-warn { background: rgba(245, 158, 11, 0.14); color: #f59e0b; }
-.plan-badge-muted { background: var(--bg-surface); color: var(--text-muted); border: 1px solid var(--border-subtle); }
 
-.size-pill {
+.plan-badge-ready {
+  background: var(--sky-bg);
+  color: var(--sky-primary);
+}
+
+.plan-badge-ok {
+  background: var(--emerald-bg);
+  color: var(--emerald-primary);
+}
+
+.plan-badge-warn {
+  background: var(--amber-bg);
+  color: var(--amber-primary);
+}
+
+.plan-badge-muted {
+  background: var(--bg-input);
+  color: var(--text-muted);
+  border: 1px solid var(--border-subtle);
+}
+
+.size-chip {
   padding: 3px 9px;
-  font-size: 11.5px;
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
   border-radius: var(--radius-pill);
-  background: var(--accent-subtle);
   border: 1px solid var(--accent-border);
+  background: var(--accent-subtle);
   color: var(--accent-primary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
-.size-pill-zero {
-  background: rgba(16, 185, 129, 0.12);
-  border-color: rgba(16, 185, 129, 0.3);
-  color: #10b981;
+
+.size-chip-zero {
+  background: var(--emerald-bg);
+  border-color: var(--emerald-border);
+  color: var(--emerald-primary);
 }
-.plan-refresh-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 24px;
-  height: 24px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-surface);
-  color: var(--text-muted);
-  cursor: pointer;
-}
-.plan-refresh-btn:hover:not(:disabled) { color: var(--text-main); border-color: var(--accent-border); }
-.plan-refresh-btn:disabled { opacity: 0.5; cursor: wait; }
 
 .commit-plan-stats {
   display: flex;
@@ -1486,22 +2075,42 @@ onUnmounted(() => {
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  font-size: 11px;
+  font-size: var(--text-xs);
   color: var(--text-muted);
 }
-.commit-diff-summary { font-weight: 600; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
-.commit-size-breakdown { font-size: 11px; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
-.muted-note { color: var(--text-muted); }
+
+.commit-diff-summary {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.commit-size-breakdown {
+  font-size: 11px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.muted-note {
+  color: var(--text-muted);
+}
 
 .plan-error-line {
   display: flex;
   align-items: center;
   gap: 6px;
-  font-size: 11px;
-  color: #f59e0b;
+  font-size: 11.5px;
+  color: var(--amber-primary);
 }
 
-.plan-files-toggle-wrap { display: flex; flex-direction: column; gap: 6px; }
+.plan-files-toggle-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
 .plan-files-toggle {
   display: inline-flex;
   align-items: center;
@@ -1510,12 +2119,12 @@ onUnmounted(() => {
   padding: 2px 0;
   background: transparent;
   border: none;
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 600;
   color: var(--accent-primary);
   cursor: pointer;
 }
-.rotated-180 { transform: rotate(180deg); transition: transform 120ms ease; }
+
 .plan-files-list {
   max-height: 120px;
   overflow-y: auto;
@@ -1523,92 +2132,95 @@ onUnmounted(() => {
   flex-direction: column;
   gap: 3px;
   padding: 6px 8px;
-  background: var(--bg-surface);
+  background: var(--bg-input);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-sm);
 }
+
 .plan-file-row {
   display: flex;
   align-items: center;
-  gap: 7px;
-  font-size: 10.5px;
+  gap: 8px;
+  font-size: 11px;
   line-height: 1.4;
 }
+
 .plan-action-tag {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   width: 15px;
   height: 15px;
-  border-radius: 4px;
+  border-radius: var(--radius-xs);
+  font-family: var(--font-mono);
   font-weight: 700;
-  font-family: 'JetBrains Mono', monospace;
   flex-shrink: 0;
 }
-.tag-add { background: rgba(16, 185, 129, 0.16); color: #10b981; }
-.tag-modify { background: rgba(56, 189, 248, 0.16); color: #38bdf8; }
-.tag-delete { background: rgba(239, 68, 68, 0.16); color: #ef4444; }
+
+.tag-add {
+  background: var(--emerald-bg);
+  color: var(--emerald-primary);
+}
+
+.tag-modify {
+  background: var(--sky-bg);
+  color: var(--sky-primary);
+}
+
+.tag-delete {
+  background: var(--ruby-bg);
+  color: var(--ruby-primary);
+}
+
 .plan-file-path {
   flex: 1;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  font-family: var(--font-mono);
   color: var(--text-main);
 }
-.plan-file-size { color: var(--text-muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
 
-.commit-msg-input {
-  width: 100%;
-  box-sizing: border-box;
-  padding: 6px 9px;
-  font-size: 11.5px;
-  color: var(--text-main);
-  background: var(--bg-surface);
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-sm);
-}
-.commit-msg-input:focus { outline: none; border-color: var(--accent-primary); }
-
-.token-pill, .token-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  font-size: 11px;
-  font-weight: 600;
-  padding: 4px 9px;
-  border-radius: var(--radius-pill);
-  border: 1px solid rgba(16, 185, 129, 0.3);
-  background: rgba(16, 185, 129, 0.15);
-  color: #10b981;
-  cursor: default;
+.plan-file-size {
+  font-family: var(--font-mono);
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
-.token-btn { border-color: rgba(225, 29, 72, 0.25); background: rgba(225, 29, 72, 0.12); color: #f43f5e; cursor: pointer; }
 
-.audio-row { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--text-secondary); }
-.audio-row small { color: var(--text-muted); }
-.sync-summary { margin: 2px 0 0; font-size: 11px; color: var(--text-muted); }
-
-.notice {
+.commit-options {
   display: flex;
-  gap: 10px;
-  padding: 10px 12px;
-  border-radius: var(--radius-md);
-  font-size: 12px;
-  border: 1px solid var(--border-subtle);
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 4px;
+  border-top: 1px solid var(--border-subtle);
 }
-.notice p { margin: 2px 0 0; color: var(--text-muted); }
-.notice-warn { background: rgba(245, 158, 11, 0.12); border-color: rgba(245, 158, 11, 0.35); color: #f59e0b; }
-.notice-ok { background: rgba(16, 185, 129, 0.12); border-color: rgba(16, 185, 129, 0.35); color: #10b981; }
-.notice-error { background: rgba(239, 68, 68, 0.12); border-color: rgba(239, 68, 68, 0.35); color: #ef4444; }
-.notice-actions { display: flex; gap: 8px; margin-top: 8px; }
-.notice-inline { margin: 0; color: inherit; font-size: 11.5px; }
 
-.hf-card-actions { display: flex; align-items: center; gap: 6px; }
-.test-btn { cursor: pointer; border-color: rgba(56, 189, 248, 0.3); background: rgba(56, 189, 248, 0.12); color: #38bdf8; }
-.test-btn:disabled { opacity: 0.6; cursor: wait; }
+.audio-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+  cursor: pointer;
+}
 
+.audio-row input[type='checkbox'] {
+  accent-color: var(--accent-primary);
+}
+
+.audio-row small {
+  color: var(--text-muted);
+}
+
+.sync-summary {
+  margin: 2px 0 0;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+/* Progress & Notices */
 .upload-progress {
   display: flex;
   flex-direction: column;
@@ -1618,22 +2230,31 @@ onUnmounted(() => {
   border-radius: var(--radius-md);
   background: var(--accent-subtle);
 }
+
 .progress-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  font-size: 11.5px;
+  font-size: var(--text-xs);
   font-weight: 600;
   color: var(--text-main);
 }
-.progress-head span:last-child { color: var(--text-muted); font-weight: 500; font-variant-numeric: tabular-nums; }
+
+.progress-head span:last-child {
+  font-family: var(--font-mono);
+  color: var(--text-secondary);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
 .progress-track {
   height: 6px;
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   background: var(--bg-input);
   overflow: hidden;
 }
+
 .progress-fill {
   height: 100%;
   border-radius: inherit;
@@ -1641,38 +2262,138 @@ onUnmounted(() => {
   transition: width 120ms linear;
 }
 
-.modal-footer {
+.notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  font-size: var(--text-xs);
+  border: 1px solid var(--border-subtle);
+}
+
+.notice-compact {
+  padding: 8px 10px;
+}
+
+.notice p {
+  margin: 2px 0 0;
+  color: var(--text-secondary);
+}
+
+.notice code {
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.notice-warn {
+  background: var(--amber-bg);
+  border-color: var(--amber-border);
+  color: var(--amber-primary);
+}
+
+.notice-ok {
+  background: var(--emerald-bg);
+  border-color: var(--emerald-border);
+  color: var(--emerald-primary);
+}
+
+.notice-error {
+  background: var(--ruby-bg);
+  border-color: var(--ruby-border);
+  color: var(--ruby-primary);
+}
+
+.notice-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.notice-inline {
+  margin: 0;
+  color: inherit;
+  font-size: var(--text-xs);
+}
+
+/* ---------- Anchored Footer ---------- */
+.export-footer {
   display: flex;
   align-items: center;
-  justify-content: flex-end;
-  gap: 8px;
-  padding-top: 10px;
-  margin-top: auto;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 20px;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--bg-surface-elevated);
 }
 
-.btn {
-  display: inline-flex;
+.footer-note {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.footer-actions {
+  display: flex;
   align-items: center;
-  justify-content: center;
-  gap: 6px;
-  padding: 8px 14px;
-  font-size: 12.5px;
-  font-weight: 600;
-  border-radius: var(--radius-md);
-  border: none;
-  cursor: pointer;
+  gap: 8px;
+  flex: none;
 }
-.btn:disabled { opacity: 0.5; cursor: not-allowed; }
-.btn-primary { background: var(--accent-primary); color: #fff; }
-.btn-secondary { background: var(--bg-input); border: 1px solid var(--border-subtle); color: var(--text-main); }
-.btn-warning { background: #f59e0b; color: #fff; }
 
-.spin { animation: spin 0.9s linear infinite; }
-@keyframes spin { to { transform: rotate(360deg); } }
+.spin {
+  animation: spin 0.9s linear infinite;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
 
 @media (max-width: 640px) {
-  .export-modal { width: 100vw; max-width: 100vw; height: 100dvh; max-height: 100dvh; border-radius: 0; }
-  .mode-pills { margin-left: 0; }
-  .btn { min-height: 40px; }
+  .export-backdrop {
+    padding: 0;
+  }
+
+  .export-dialog {
+    width: 100vw;
+    max-width: 100vw;
+    height: 100dvh;
+    max-height: 100dvh;
+    border-radius: 0;
+    border: none;
+  }
+
+  .export-header {
+    flex-wrap: wrap;
+    padding: 14px 16px;
+  }
+
+  .header-controls {
+    width: 100%;
+    justify-content: space-between;
+  }
+
+  .export-body {
+    padding: 14px 16px;
+  }
+
+  .export-footer {
+    flex-direction: column;
+    align-items: stretch;
+    padding: 12px 16px;
+  }
+
+  .footer-note {
+    display: none;
+  }
+
+  .footer-actions {
+    justify-content: flex-end;
+  }
 }
 </style>

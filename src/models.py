@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import json
+import warnings
 from collections import defaultdict
 from enum import Enum
 from dataclasses import dataclass, field
@@ -321,6 +322,28 @@ class PipelineResult:
     profiling: Optional[PipelineProfiling] = None
     pause_timestamps: List[float] = field(default_factory=list)
     pause_intervals: List[PauseInterval] = field(default_factory=list)
+    qiraat: str = "hafs"
+
+    @staticmethod
+    def _merge_block_intros(segments: List[QuranSegment]) -> Optional[Dict[str, Any]]:
+        intros = [s.intro for s in segments if getattr(s, "intro", None)]
+        if not intros:
+            return None
+        if len(intros) == 1:
+            return intros[0]
+
+        merged_words = sorted(
+            (w for intro in intros for w in (intro.get("words") or [])),
+            key=lambda w: float(w.get("start", 0.0)) if isinstance(w.get("start"), (int, float)) else 0.0,
+        )
+        starts = [float(intro["start"]) for intro in intros if isinstance(intro.get("start"), (int, float))]
+        ends = [float(intro["end"]) for intro in intros if isinstance(intro.get("end"), (int, float))]
+        merged: Dict[str, Any] = {"words": merged_words}
+        if starts:
+            merged["start"] = min(starts)
+        if ends:
+            merged["end"] = max(ends)
+        return merged
 
     def to_output_dict(self) -> Dict[str, Any]:
         """Returns the canonical output dictionary containing chronological surah blocks, ayahs, and word timings."""
@@ -336,7 +359,7 @@ class PipelineResult:
             "surahs": [
                 {
                     "surah": k,
-                    **({"intro": intro} if (intro := next((s.intro for s in v if getattr(s, "intro", None)), None)) else {}),
+                    **({"intro": intro} if (intro := self._merge_block_intros(v)) else {}),
                     "ayahs": [s.to_dict() for s in v],
                 }
                 for k, v in surah_blocks
@@ -381,9 +404,21 @@ class PipelineResult:
         # disk, so a minimal export error can never alter them. If encoding
         # fails, the writer removes any older output_min.json so it cannot be
         # mistaken for the new output.json.
-        from src.minimal_timing import write_minimal_timings
-
         minimal_path = os.path.join(output_dir, "output_min.json")
+        qiraat_norm = (self.qiraat or "hafs").strip().lower()
+        if qiraat_norm != "hafs":
+            if os.path.isfile(minimal_path):
+                os.remove(minimal_path)
+            warnings.warn(
+                f"Skipping output_min.json export for non-Hafs qiraat '{self.qiraat}'. "
+                "Minimal timing export requires Hafs text coordinates.",
+                UserWarning,
+                stacklevel=2,
+            )
+            return paths
+
+        from src.minimal_export import write_minimal_timings
+
         write_minimal_timings(artifacts["output.json"], minimal_path)
         paths["output_min.json"] = minimal_path
         return paths

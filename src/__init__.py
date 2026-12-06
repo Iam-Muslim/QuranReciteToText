@@ -11,6 +11,7 @@ import data.bin.bootstrap
 import gc
 import json
 import time
+import warnings
 from pathlib import Path
 from collections import defaultdict
 from typing import Optional, Callable, Dict, Any, List, Union, Tuple
@@ -41,7 +42,7 @@ from src.models import (
     PipelineStage,
     PipelineProgressEvent,
 )
-from src.minimal_timing import write_minimal_timings
+from src.minimal_export import write_minimal_timings
 from src.audio import AudioDecoder, _resample_audio
 from src.transcriber import ZipformerONNX, SpeechRecoveryEngine
 from src.aligner.ctc_aligner import CtcViterbiAligner, warmup_aligner_jit
@@ -195,6 +196,15 @@ class AudioPipeline:
         succeeded: List[str] = []
         failed: List[Tuple[str, str]] = []
 
+        is_hafs_qiraat = (qiraat or "hafs").strip().lower() == "hafs"
+        if not is_hafs_qiraat:
+            warnings.warn(
+                f"Skipping minimal timing (*_min.json) export for non-Hafs qiraat '{qiraat}'. "
+                "Minimal timing export requires Hafs text coordinates.",
+                UserWarning,
+                stacklevel=2,
+            )
+
         for idx, audio_file in enumerate(audio_files, 1):
             rel_path = audio_file.relative_to(input_root)
             rel_folder = rel_path.parent
@@ -242,7 +252,10 @@ class AudioPipeline:
                     json.dump(out_dict, f, ensure_ascii=False, indent=2)
 
                 target_min_json = target_dir / f"{audio_file.stem}_min.json"
-                write_minimal_timings(out_dict, str(target_min_json))
+                if is_hafs_qiraat:
+                    write_minimal_timings(out_dict, str(target_min_json))
+                elif target_min_json.is_file():
+                    target_min_json.unlink()
 
                 for surah_data in out_dict.get("surahs", []):
                     s_num = surah_data.get("surah")
@@ -253,10 +266,16 @@ class AudioPipeline:
                         }
                         if surah_data.get("intro"):
                             folder_surahs[rel_folder][s_num]["intro"] = surah_data["intro"]
+                    elif surah_data.get("intro"):
+                        entry = folder_surahs[rel_folder][s_num]
+                        if "intro" not in entry:
+                            entry["intro"] = surah_data["intro"]
+                        else:
+                            if "intros" not in entry:
+                                entry["intros"] = [entry["intro"]]
+                            entry["intros"].append(surah_data["intro"])
 
                     folder_surahs[rel_folder][s_num]["ayahs"].extend(surah_data.get("ayahs", []))
-                    if "intro" not in folder_surahs[rel_folder][s_num] and surah_data.get("intro"):
-                        folder_surahs[rel_folder][s_num]["intro"] = surah_data["intro"]
 
                 file_elapsed = time.time() - file_start
                 succeeded.append(str(rel_path))
@@ -319,17 +338,20 @@ class AudioPipeline:
                 json.dump(merged_doc, f, ensure_ascii=False, indent=2)
 
             merged_min_file = folder_target_dir / "all_surahs_min.json"
-            try:
-                write_minimal_timings(merged_doc, str(merged_min_file))
-            except Exception as exc:
-                # The canonical merge is already on disk. A per-file minimal
-                # failure is reported with that file; this reports the
-                # aggregate file without discarding the batch results.
-                print(
-                    f"[!] Failed to write {merged_min_file.name}: {exc}",
-                    file=sys.stderr,
-                    flush=True,
-                )
+            if is_hafs_qiraat:
+                try:
+                    write_minimal_timings(merged_doc, str(merged_min_file))
+                except Exception as exc:
+                    # The canonical merge is already on disk. A per-file minimal
+                    # failure is reported with that file; this reports the
+                    # aggregate file without discarding the batch results.
+                    print(
+                        f"[!] Failed to write {merged_min_file.name}: {exc}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+            elif merged_min_file.is_file():
+                merged_min_file.unlink()
 
         total_time = time.time() - batch_start
         if live_profile:
@@ -585,6 +607,7 @@ class AudioPipeline:
             segments=segments,
             pause_timestamps=raw_result.pause_timestamps,
             pause_intervals=raw_result.pause_intervals,
+            qiraat=qiraat,
         )
 
         if export_json_files:
