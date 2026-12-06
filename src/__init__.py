@@ -41,6 +41,7 @@ from src.models import (
     PipelineStage,
     PipelineProgressEvent,
 )
+from src.minimal_timing import write_minimal_timings
 from src.audio import AudioDecoder, _resample_audio
 from src.transcriber import ZipformerONNX, SpeechRecoveryEngine
 from src.aligner.ctc_aligner import CtcViterbiAligner, warmup_aligner_jit
@@ -157,7 +158,8 @@ class AudioPipeline:
     ) -> Dict[str, Any]:
         """Transcribes all audio files in a directory recursively, preserving folder hierarchy.
 
-        Outputs <audio_stem>.json for each audio, and an ordered all_surahs.json per subfolder.
+        Outputs <audio_stem>.json and <audio_stem>_min.json for each audio, plus
+        an ordered all_surahs.json and all_surahs_min.json per subfolder.
         """
         input_root = Path(input_dir).resolve()
         out_root = Path(output_dir).resolve()
@@ -239,6 +241,9 @@ class AudioPipeline:
                 with open(target_json, "w", encoding="utf-8") as f:
                     json.dump(out_dict, f, ensure_ascii=False, indent=2)
 
+                target_min_json = target_dir / f"{audio_file.stem}_min.json"
+                write_minimal_timings(out_dict, str(target_min_json))
+
                 for surah_data in out_dict.get("surahs", []):
                     s_num = surah_data.get("surah")
                     if s_num not in folder_surahs[rel_folder]:
@@ -312,6 +317,19 @@ class AudioPipeline:
             }
             with open(merged_file, "w", encoding="utf-8") as f:
                 json.dump(merged_doc, f, ensure_ascii=False, indent=2)
+
+            merged_min_file = folder_target_dir / "all_surahs_min.json"
+            try:
+                write_minimal_timings(merged_doc, str(merged_min_file))
+            except Exception as exc:
+                # The canonical merge is already on disk. A per-file minimal
+                # failure is reported with that file; this reports the
+                # aggregate file without discarding the batch results.
+                print(
+                    f"[!] Failed to write {merged_min_file.name}: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
 
         total_time = time.time() - batch_start
         if live_profile:

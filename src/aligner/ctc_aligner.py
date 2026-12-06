@@ -738,10 +738,10 @@ def _find_logprob_held_split(
             speech_p85=speech_p85,
         )
 
-    # Short non-sustained CV transitioning into any pure Madd of its own vowel cannot hold
-    # for >=280ms without a pause; split once the CV release has settled into the steady vowel.
+    # Short non-sustained CV (or post-release plosive geminate) transitioning into any pure Madd
+    # of its own vowel cannot hold for >=280ms without a pause; split once release settles into vowel.
     req_vowel = madd_vowel.get(id1)
-    if req_vowel is not None and id0 not in sustained_ids and req_vowel in tok0_str and span >= 7:
+    if req_vowel is not None and (id0 not in sustained_ids or id0 in plosive_geminate_ids) and req_vowel in tok0_str and span >= 7:
         last_strong = -1
         for t in range(min_k_frames, span):
             if float(raw_lp0[t]) >= -6.0 or float(lp_span[t, blank_id]) < -0.5:

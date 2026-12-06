@@ -6,6 +6,7 @@ import type {
 } from '../types/aligner';
 import JSZip from 'jszip';
 import { encodeMinimalTimings } from './minimalTiming';
+import { TIMING_GUIDE_FILENAME, TIMING_GUIDE_MD } from './timingGuide';
 
 /**
  * Export pipeline.
@@ -331,7 +332,8 @@ export function exportMinimalProjectPreview(
 
 function manifestEntry(project: AlignerProject, folder: string, audioFormat: string) {
   const reciter = project.reciter ?? project.settings?.reciter_name ?? project.project_name;
-  const number = project.surahs.map(surah => surah.surah_number).sort((a, b) => a - b);
+  const projectSurahs = project.surahs || [];
+  const number = projectSurahs.map(surah => surah.surah_number).sort((a, b) => a - b);
   return {
     id: folder.replace(/^reciters\//, ''),
     ...(project.id ? { project_id: project.id } : {}),
@@ -360,10 +362,14 @@ export async function exportSurahsAsZip(project: AlignerProject, minify: boolean
   const zip = new JSZip();
   const jsonFolder = zip.folder(`${folder}/json`);
   const surahs = [...(project.surahs || [])].sort((a, b) => a.surah_number - b.surah_number);
+  if (surahs.length === 0) {
+    throw new Error('Project has no surahs to export.');
+  }
   for (const surah of surahs) {
     const name = String(surah.surah_number).padStart(3, '0');
     jsonFolder?.file(`${name}.json`, exportMinimalSurahJson(surah, minify));
   }
+  zip.file(TIMING_GUIDE_FILENAME, TIMING_GUIDE_MD);
   zip.file('projects.json', JSON.stringify([manifestEntry(project, folder, '')]));
 
   return zip.generateAsync({ type: 'blob' });

@@ -16,7 +16,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from quran_transcript import Aya, chunck_phonemes, default_moshaf, quran_phonetizer
 from quran_transcript.alphabet import phonetic_groups as _phg, phonetics as _ph_alpha
 
-from src.matching.phonetics import get_sub_cost_table
+from src.matching.phonetics import detect_cross_word_sakin_merge, get_sub_cost_table
 
 logger = logging.getLogger(__name__)
 
@@ -221,7 +221,36 @@ def _phonetize_words(
     return res.phonemes, res.mappings.uth_to_ph, spans
 
 
-def _pair_cost(ref_chunk: str, pred_ph: str) -> float:
+def _resolve_next_word_text(
+    word_idx: int,
+    words_text: Sequence[str],
+    next_clause_word: Optional[str],
+    loc: str,
+) -> Optional[str]:
+    """Resolves the immediately following Mushaf word text for cross-word Tajweed context."""
+    nxt_w = words_text[word_idx + 1] if word_idx + 1 < len(words_text) else next_clause_word
+    return nxt_w if nxt_w is not None else _next_mushaf_word(loc)
+
+
+def _resolve_trailing_assim_context(
+    word_text: str,
+    next_word_text: Optional[str],
+) -> Optional[Tuple[int, Tuple[str, str]]]:
+    """Returns ``(trailing_letter_idx, (ref_base, target_base))`` for assimilated cross-word merges."""
+    merge_info = detect_cross_word_sakin_merge(word_text, next_word_text)
+    if merge_info is None:
+        return None
+    letter_idx, lch, target_base = merge_info
+    if lch == target_base:
+        return None
+    return (letter_idx, (lch, target_base))
+
+
+def _pair_cost(
+    ref_chunk: str,
+    pred_ph: str,
+    trailing_assim: Optional[Tuple[str, str]] = None,
+) -> float:
     """Acoustic-aware substitution cost between a reference phoneme chunk and an aligned token."""
     if ref_chunk == pred_ph:
         return 0.0
@@ -229,6 +258,8 @@ def _pair_cost(ref_chunk: str, pred_ph: str) -> float:
     pb = pred_ph[0]
     if rb == pb:
         return 0.01
+    if trailing_assim is not None and (rb, pb) == trailing_assim:
+        return 0.05
     rc = ord(rb)
     pc = ord(pb)
     if rc < 2048 and pc < 2048:
@@ -247,6 +278,7 @@ def _pair_cost(ref_chunk: str, pred_ph: str) -> float:
 def _align_slots_to_tokens(
     slots: Sequence[_PhonemeSlot],
     tokens: Sequence[Dict[str, Any]],
+    trailing_assim_ctx: Optional[Tuple[int, Tuple[str, str]]] = None,
 ) -> Tuple[float, List[Tuple[int, int]]]:
     """Aligns canonical letter slots against ASR-aligned ``w['phonemes']`` via DP.
 
@@ -271,13 +303,21 @@ def _align_slots_to_tokens(
         back[0][j] = 3
 
     for i in range(1, n + 1):
-        ref_ck = slots[i - 1].chunk
+        slot_i = slots[i - 1]
+        ref_ck = slot_i.chunk
+        row_assim = (
+            trailing_assim_ctx[1]
+            if (trailing_assim_ctx is not None and slot_i.letter_idx == trailing_assim_ctx[0])
+            else None
+        )
         dp_i = dp[i]
         dp_prev = dp[i - 1]
         back_i = back[i]
         for j in range(1, m + 1):
             pred_ph = str(tokens[j - 1].get("phoneme", ""))
-            sub_val = dp_prev[j - 1] + (_pair_cost(ref_ck, pred_ph) if pred_ph else 1.2)
+            sub_val = dp_prev[j - 1] + (
+                _pair_cost(ref_ck, pred_ph, trailing_assim=row_assim) if pred_ph else 1.2
+            )
             del_val = dp_prev[j] + del_cost
             ins_val = dp_i[j - 1] + ins_cost
             if sub_val <= del_val and sub_val <= ins_val:
@@ -394,16 +434,18 @@ def _pick_best_slots_and_align(
     next_clause_word: Optional[str],
 ) -> Tuple[List[_PhonemeSlot], List[Tuple[int, int]]]:
     """Uses primary segment context first, and falls back to Waqf/Wasl contexts only on mismatch."""
-    best_cost, best_pairs = _align_slots_to_tokens(primary_slots, tokens)
+    nxt_w = _resolve_next_word_text(word_idx, words_text, next_clause_word, loc)
+    cur_w = words_text[word_idx]
+    trailing_assim_ctx = _resolve_trailing_assim_context(cur_w, nxt_w)
+
+    best_cost, best_pairs = _align_slots_to_tokens(
+        primary_slots, tokens, trailing_assim_ctx=trailing_assim_ctx
+    )
     if best_cost <= 0.05 and len(best_pairs) == len(primary_slots):
         return primary_slots, best_pairs
 
     best_slots = primary_slots
     prev_w = words_text[word_idx - 1] if word_idx > 0 else None
-    cur_w = words_text[word_idx]
-    nxt_w = words_text[word_idx + 1] if word_idx + 1 < len(words_text) else next_clause_word
-    if nxt_w is None:
-        nxt_w = _next_mushaf_word(loc)
 
     candidates: List[Tuple[List[str], int]] = []
     # 1. Waqf right after this word (handles mid-segment pauses)
@@ -423,7 +465,9 @@ def _pick_best_slots_and_align(
         cand_slots = _extract_word_slots(
             cand_words[target_pos], spans[target_pos][0], ph_text, uth_to_ph
         )
-        cost, pairs = _align_slots_to_tokens(cand_slots, tokens)
+        cost, pairs = _align_slots_to_tokens(
+            cand_slots, tokens, trailing_assim_ctx=trailing_assim_ctx
+        )
         if cost + 1e-6 < best_cost:
             best_cost = cost
             best_slots = cand_slots
@@ -506,6 +550,9 @@ def diagnose_word_clause(
 
     for idx, w in enumerate(words):
         w_text = words_text[idx]
+        w_loc = _get_word_loc(w)
+        nxt_w = _resolve_next_word_text(idx, words_text, next_clause_word, w_loc)
+        trailing_assim_ctx = _resolve_trailing_assim_context(w_text, nxt_w)
         tokens = _get_word_phonemes(w)
         primary_slots = _extract_word_slots(w_text, spans[idx][0], ph_text, uth_to_ph)
         best_slots, pairs = _pick_best_slots_and_align(
@@ -513,7 +560,7 @@ def diagnose_word_clause(
             word_idx=idx,
             words_text=words_text,
             sura_idx=sura_idx,
-            loc=_get_word_loc(w),
+            loc=w_loc,
             tokens=tokens,
             next_clause_word=next_clause_word,
         )
@@ -577,8 +624,17 @@ def diagnose_word_clause(
                 raw_ends = [float(t["raw_end"]) for t in matched_toks if t.get("raw_end") is not None]
                 held_ms = max(0.0, (end - max(raw_ends)) * 1000.0) if raw_ends else 0.0
 
+                row_assim = (
+                    trailing_assim_ctx[1]
+                    if (trailing_assim_ctx is not None and l_idx == trailing_assim_ctx[0])
+                    else None
+                )
                 costs = [
-                    _pair_cost(best_slots[s_i].chunk, str(tokens[pair_by_slot[s_i]].get("phoneme", "")))
+                    _pair_cost(
+                        best_slots[s_i].chunk,
+                        str(tokens[pair_by_slot[s_i]].get("phoneme", "")),
+                        trailing_assim=row_assim,
+                    )
                     for s_i in s_indices if s_i in pair_by_slot
                 ]
                 max_c = max(costs) if costs else 0.0

@@ -22,7 +22,9 @@ import {
   fetchCloudProjects,
 } from '../cloudDataset';
 import { parseCanonicalSurahs } from '../segmentIngest';
-import type { AlignerProject, AlignedWord, SurahItem } from '../../types/aligner';
+import { INTRO_PHRASES } from '../minimalTiming';
+import { TIMING_GUIDE_FILENAME, TIMING_GUIDE_MD } from '../timingGuide';
+import type { AlignerProject, AlignedWord, LetterTimingTuple, SurahItem } from '../../types/aligner';
 
 describe('Canonical JSON Exporter & Cloud Helpers', () => {
   const dummySurah: SurahItem = {
@@ -790,5 +792,155 @@ describe('Minimal production timing export', () => {
     const manifest = JSON.parse(await manifestFile!.async('string'));
     expect(manifest[0].available_surahs).toEqual([36]);
     expect(manifest[0].folder).toBe('reciters/Benchmark');
+  });
+
+  it('includes the format guide at the ZIP root', async () => {
+    const [surah] = loadBenchmarkSurahs('036');
+    const blob = await exportSurahsAsZip(minimalProject([surah]));
+    const zip = await JSZip.loadAsync(await blob.arrayBuffer());
+    const guide = zip.file(TIMING_GUIDE_FILENAME);
+
+    expect(guide).toBeTruthy();
+    expect(await guide!.async('string')).toBe(TIMING_GUIDE_MD);
+    expect(TIMING_GUIDE_MD).toContain('100 ticks = 1 second');
+  });
+
+  it('emits all four intro phrase IDs and preserves repeated phrases', () => {
+    const [base] = loadBenchmarkSurahs('036');
+    const phraseIds = [1, 2, 3, 4, 2] as const;
+    let time = 0;
+    const words: AlignedWord[] = phraseIds.flatMap(phraseId =>
+      INTRO_PHRASES[phraseId].map((text, index) => {
+        const start = time;
+        time += 0.2;
+        return {
+          word: text,
+          location: `36:0:${index + 1}`,
+          start,
+          end: start + 0.19,
+        };
+      }));
+
+    const surah: SurahItem = {
+      ...base,
+      intro: { text: '', start: 0, end: time, words },
+    };
+    const document = JSON.parse(exportMinimalSurahJson(surah));
+
+    expect(document.intros.map((intro: unknown[]) => intro[1])).toEqual([1, 2, 3, 4, 2]);
+    expect(document.intros.map((intro: unknown[]) => intro[0])).toEqual([36, 36, 36, 36, 36]);
+    const restored = parseCanonicalSurahs(document).surahs[0];
+    expect(restored.intro?.words?.map(word => word.word)).toEqual(words.map(word => word.word));
+  });
+
+  it('rejects an intro that exists without word timings', () => {
+    const [base] = loadBenchmarkSurahs('036');
+    const surah: SurahItem = { ...base, intro: { text: '', start: 0, end: 1 } };
+    expect(() => exportMinimalSurahJson(surah)).toThrow(/intro exists but has no word timings/);
+  });
+
+  it('preserves sub-tick words and letters with a one-tick duration', () => {
+    const [base] = loadBenchmarkSurahs('036');
+    const first = base.ayahs[0].segments[0].words[0];
+    const tiny: AlignedWord = {
+      ...first,
+      start: 1.00001,
+      end: 1.00002,
+      letters: [[0, 1.00001, 1.00002] as LetterTimingTuple],
+    };
+    const surah: SurahItem = {
+      ...base,
+      ayahs: [{
+        ...base.ayahs[0],
+        start: 1,
+        segments: [{ ...base.ayahs[0].segments[0], words: [tiny] }],
+      }],
+    };
+
+    const document = JSON.parse(exportMinimalSurahJson(surah));
+    const tuple = document.surahs[0].a[0][2][0];
+    expect(tuple[2]).toBe(1);
+    expect(tuple[3]).toEqual([0, 0, 1]);
+
+    const restored = parseCanonicalSurahs(document).surahs[0].ayahs[0].segments[0].words[0];
+    expect(restored.start).toBe(1);
+    expect(restored.end).toBe(1.01);
+  });
+
+  it('reconstructs inferred repeated takes from repeated word indices', () => {
+    const [base] = loadBenchmarkSurahs('036');
+    const sourceAyah = base.ayahs[1];
+    const firstTake = sourceAyah.segments[0].words.slice(0, 2);
+    const secondTake = firstTake.map(word => ({
+      ...word,
+      start: word.start + 5,
+      end: word.end + 5,
+      letters: word.letters?.map(([charIndex, start, end]) =>
+        [charIndex, start + 5, end + 5] as LetterTimingTuple),
+    }));
+    const sourceSegment = sourceAyah.segments[0];
+    const surah: SurahItem = {
+      ...base,
+      ayahs: [{
+        ...sourceAyah,
+        start: firstTake[0].start,
+        segments: [
+          { ...sourceSegment, segment: 1, words: firstTake },
+          { ...sourceSegment, segment: 2, words: secondTake },
+        ],
+      }],
+    };
+
+    const restored = parseCanonicalSurahs(JSON.parse(exportMinimalSurahJson(surah))).surahs[0].ayahs[0];
+    expect(restored.segments).toHaveLength(2);
+    expect(restored.segments[1].is_repetition).toBe(true);
+    expect(restored.segments.map(segment => segment.words.map(word => word.location))).toEqual([
+      ['36:2:1', '36:2:2'],
+      ['36:2:1', '36:2:2'],
+    ]);
+  });
+
+  it('rejects empty projects, empty surahs, and duplicate surahs', async () => {
+    expect(() => exportMinimalProjectJson(minimalProject([]))).toThrow(/at least one surah/);
+    await expect(exportSurahsAsZip(minimalProject([]))).rejects.toThrow(/no surahs/);
+
+    const [surah] = loadBenchmarkSurahs('036');
+    expect(() => exportMinimalSurahJson({ ...surah, ayahs: [] })).toThrow(/has no ayahs/);
+    expect(() => exportMinimalProjectJson(minimalProject([surah, surah]))).toThrow(/Duplicate surah block/);
+  });
+
+  it('rejects word locations that claim a different ayah', () => {
+    const [surah] = loadBenchmarkSurahs('036');
+    const firstWord = surah.ayahs[0].segments[0].words[0];
+    const mismatched: SurahItem = {
+      ...surah,
+      ayahs: [{
+        ...surah.ayahs[0],
+        segments: [{
+          ...surah.ayahs[0].segments[0],
+          words: [{ ...firstWord, location: '36:2:1' }],
+        }],
+      }],
+    };
+
+    expect(() => exportMinimalSurahJson(mismatched)).toThrow(/does not belong to surah 36 ayah 1/);
+  });
+
+  it('rejects malformed minimal documents instead of repairing them silently', () => {
+    expect(() => parseCanonicalSurahs({
+      surahs: [{ s: 36, a: [[1, 0, [[1, 0, 0]]]] }],
+    })).toThrow(/duration must be a positive integer tick/);
+
+    expect(() => parseCanonicalSurahs({
+      surahs: [{ s: 36, a: [[1, 0, [[1, 0, 10]]]] }],
+      intros: [[36, 9, 0, []]],
+    })).toThrow(/phraseId/);
+
+    expect(() => parseCanonicalSurahs({
+      surahs: [
+        { s: 36, a: [[1, 0, [[1, 0, 10]]]] },
+        { s: 36, a: [[1, 0, [[1, 0, 10]]]] },
+      ],
+    })).toThrow(/duplicate surah block/);
   });
 });

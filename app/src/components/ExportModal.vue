@@ -46,21 +46,50 @@
           </div>
         </div>
 
+        <div class="guide-row">
+          <button type="button" class="guide-toggle" @click="showGuide = !showGuide">
+            <BookOpen :size="12" />
+            <span>{{ showGuide ? 'Hide format guide' : 'Format guide' }}</span>
+            <ChevronDown :size="12" :class="{ 'rotated-180': showGuide }" />
+          </button>
+          <button type="button" class="copy-btn" :disabled="isExporting" @click="downloadFormatGuide">
+            <FileDown :size="12" />
+            <span>Download .md</span>
+          </button>
+        </div>
+        <p class="format-note">
+          Word text is intentionally omitted. The guide explains text hydration, letter indexing,
+          repetitions, and a reference parser.
+        </p>
+        <div v-if="showGuide" class="guide-panel">
+          <pre class="guide-text">{{ timingGuideMd }}</pre>
+        </div>
+
         <div class="preview-head">
           <span class="preview-title">{{ previewLabel }}</span>
-          <button v-if="canPreview" class="copy-btn" @click="copyPreview">
+          <button v-if="canPreview" class="copy-btn" :disabled="Boolean(previewError)" @click="copyPreview">
             <Check v-if="copied" :size="12" /><Copy v-else :size="12" />
             <span>{{ copied ? 'Copied' : 'Copy' }}</span>
           </button>
         </div>
-        <pre v-if="canPreview" class="preview">{{ preview }}</pre>
+        <pre v-if="canPreview && !previewError" class="preview">{{ preview }}</pre>
+        <p v-else-if="previewError" class="preview-empty preview-error">{{ previewError }}</p>
         <p v-else class="preview-empty">
-          ZIP contains one minimal timing JSON file per surah plus the projects.json manifest.
+          ZIP contains one minimal timing JSON file per surah, the projects.json manifest, and
+          TIMING_JSON_FORMAT.md.
         </p>
+
+        <div v-if="downloadNotice" class="notice notice-error">
+          <AlertTriangle :size="14" />
+          <div>
+            <strong>Export failed.</strong>
+            <p>{{ downloadNotice }}</p>
+          </div>
+        </div>
 
         <footer class="modal-footer">
           <button class="btn btn-secondary" @click="close">Cancel</button>
-          <button class="btn btn-primary" :disabled="isExporting || surahCount === 0" @click="handleDownload">
+          <button class="btn btn-primary" :disabled="isExporting || !canExport" @click="handleDownload">
             <Loader2 v-if="isExporting" :size="14" class="spin" /><Download v-else :size="14" />
             <span>{{ isExporting ? 'Packaging…' : `Download ${fileName}` }}</span>
           </button>
@@ -346,6 +375,7 @@ import {
   downloadBlob,
   sanitizeBatchExportFileName,
 } from '../services/exporters';
+import { TIMING_GUIDE_FILENAME, TIMING_GUIDE_MD } from '../services/timingGuide';
 import { isTauriEnvironment, saveFileToPath } from '../services/api';
 import {
   getHfRepo,
@@ -363,6 +393,7 @@ import {
 import {
   Download, UploadCloud, X, Copy, Check, FileText, Layers, Loader2, Minimize2,
   ExternalLink, ShieldCheck, ShieldAlert, AlertTriangle, RefreshCw, GitCommitHorizontal, ChevronDown,
+  BookOpen, FileDown,
 } from 'lucide-vue-next';
 
 const visible = ref(false);
@@ -373,6 +404,9 @@ const scope = ref<'current' | 'all'>('current');
 const allMode = ref<'combined' | 'zip'>('combined');
 const copied = ref(false);
 const isExporting = ref(false);
+const showGuide = ref(false);
+const downloadNotice = ref('');
+const timingGuideMd = TIMING_GUIDE_MD;
 
 const currentHfRepo = ref(getHfRepo());
 const currentHfToken = ref(getHfToken());
@@ -499,8 +533,16 @@ const defaultCommitPlaceholder = computed(() => {
   return `Commit message (optional): ${verb} ${name}: ${count} updated, ${del} removed`;
 });
 
+function safeExportBase(name: string): string {
+  try {
+    return sanitizeBatchExportFileName(name || 'quran_timings');
+  } catch {
+    return 'quran_timings';
+  }
+}
+
 const fileName = computed(() => {
-  const safeProject = sanitizeBatchExportFileName(projectName.value);
+  const safeProject = safeExportBase(projectName.value);
   if (scope.value === 'current') {
     const number = String(activeSurah.value?.surah_number ?? 1).padStart(3, '0');
     return `${number}.json`;
@@ -512,7 +554,8 @@ const fileName = computed(() => {
 });
 
 const canPreview = computed(() =>
-  scope.value === 'current' ? Boolean(activeSurah.value) : allMode.value === 'combined');
+  surahCount.value > 0 &&
+  (scope.value === 'current' ? Boolean(activeSurah.value) : allMode.value === 'combined'));
 const PREVIEW_CHAR_LIMIT = 80_000;
 
 /** Keep the on-screen preview small; a 114-surah document is tens of MB. */
@@ -521,12 +564,28 @@ function clipTextPreview(text: string): string {
   return `${text.slice(0, PREVIEW_CHAR_LIMIT)}\n\n… preview truncated. The full file is generated when you copy or download.`;
 }
 
-const preview = computed(() => {
-  if (scope.value === 'current') {
-    if (!activeSurah.value) return '';
-    return clipTextPreview(exportMinimalSurahJson(activeSurah.value));
+/** A broken project must show the exact validation error instead of crashing the dialog. */
+const previewResult = computed<{ text: string; error: string }>(() => {
+  if (!canPreview.value) return { text: '', error: '' };
+  try {
+    if (scope.value === 'current') {
+      const surah = activeSurah.value;
+      return {
+        text: surah ? clipTextPreview(exportMinimalSurahJson(surah)) : '',
+        error: '',
+      };
+    }
+    return { text: exportMinimalProjectPreview(project.value).text, error: '' };
+  } catch (err) {
+    return { text: '', error: err instanceof Error ? err.message : String(err) };
   }
-  return exportMinimalProjectPreview(project.value).text;
+});
+const preview = computed(() => previewResult.value.text);
+const previewError = computed(() => previewResult.value.error);
+
+const canExport = computed(() => {
+  if (isExporting.value || surahCount.value === 0) return false;
+  return scope.value === 'current' ? Boolean(activeSurah.value) : true;
 });
 
 /** The complete document, built only when the user copies or downloads. */
@@ -548,20 +607,40 @@ const previewLabel = computed(() => {
     : 'Minimal project JSON';
 });
 
+function clearDownloadFeedback() {
+  downloadNotice.value = '';
+  copied.value = false;
+}
+
 function setScope(next: 'current' | 'all') {
+  if (scope.value === next) return;
   scope.value = next;
+  clearDownloadFeedback();
 }
 function setAllMode(next: 'combined' | 'zip') {
+  if (allMode.value === next) return;
   allMode.value = next;
+  clearDownloadFeedback();
+}
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
 }
 
 async function copyPreview() {
-  if (!canPreview.value) return;
-  // Yield first so the button state paints before a large document is built.
-  await new Promise<void>(resolve => setTimeout(resolve, 0));
-  await navigator.clipboard.writeText(buildFullExportJson());
-  copied.value = true;
-  setTimeout(() => { copied.value = false; }, 1500);
+  if (!canPreview.value || previewError.value) return;
+  clearDownloadFeedback();
+  try {
+    const full = buildFullExportJson();
+    if (!full) throw new Error('There is no timing JSON to copy for this scope.');
+    // Yield first so the button state paints before a large document is built.
+    await new Promise<void>(resolve => setTimeout(resolve, 0));
+    await navigator.clipboard.writeText(full);
+    copied.value = true;
+    setTimeout(() => { copied.value = false; }, 1500);
+  } catch (err) {
+    downloadNotice.value = errorMessage(err);
+  }
 }
 
 async function open() {
@@ -573,6 +652,8 @@ async function open() {
   visible.value = true;
   tab.value = 'download';
   scope.value = activeSurah.value && surahCount.value === 1 ? 'current' : surahCount.value > 1 ? 'all' : 'current';
+  showGuide.value = false;
+  clearDownloadFeedback();
   currentHfRepo.value = getHfRepo();
   currentHfToken.value = getHfToken();
   targetFolderInput.value = proposedFolder.value;
@@ -632,7 +713,7 @@ watchEffect(() => {
   const running = isUploading.value || isSyncing.value || isExporting.value;
   const status = running
     ? 'running'
-    : (error.value && !conflict.value) || conflict.value || syncDecision.value
+    : (downloadNotice.value && !isExporting.value) || (error.value && !conflict.value) || conflict.value || syncDecision.value
       ? 'error'
       : success.value || syncOk.value
         ? 'done'
@@ -644,15 +725,17 @@ watchEffect(() => {
       ? 'Refetching from Hugging Face'
       : isExporting.value
         ? 'Packaging Export'
-        : success.value
-          ? 'Published to Hugging Face'
-          : syncOk.value
-            ? 'Dataset Synced'
-            : conflict.value || syncDecision.value
-              ? 'Sync conflict detected'
-              : error.value
-                ? 'Upload failed'
-                : 'Export & Hugging Face';
+        : downloadNotice.value
+          ? 'Export failed'
+          : success.value
+            ? 'Published to Hugging Face'
+            : syncOk.value
+              ? 'Dataset Synced'
+              : conflict.value || syncDecision.value
+                ? 'Sync conflict detected'
+                : error.value
+                  ? 'Upload failed'
+                  : 'Export & Hugging Face';
 
   const subtitle = isUploading.value
     ? (uploadTotalBytes.value > 0
@@ -662,17 +745,19 @@ watchEffect(() => {
       ? (progress.value || 'Checking Hugging Face dataset…')
       : isExporting.value
         ? 'Creating export file…'
-        : success.value
-          ? (uploadedFiles.value.length > 0
-              ? `${uploadedFiles.value.length} file(s) synced to ${uploadedFolder.value}`
-              : 'Already up to date')
-          : syncOk.value
-            ? (syncMessage.value || 'Synced with Hugging Face')
-            : conflict.value || syncDecision.value
-              ? 'Click to review and refetch'
-              : error.value
-                ? error.value
-                : 'Minimized — click to reopen';
+        : downloadNotice.value
+          ? downloadNotice.value
+          : success.value
+            ? (uploadedFiles.value.length > 0
+                ? `${uploadedFiles.value.length} file(s) synced to ${uploadedFolder.value}`
+                : 'Already up to date')
+            : syncOk.value
+              ? (syncMessage.value || 'Synced with Hugging Face')
+              : conflict.value || syncDecision.value
+                ? 'Click to review and refetch'
+                : error.value
+                  ? error.value
+                  : 'Minimized — click to reopen';
 
   const percent = isUploading.value
     ? (uploadTotalBytes.value > 0 ? uploadPercent.value : null)
@@ -697,25 +782,54 @@ watchEffect(() => {
   });
 });
 
+interface SaveFilter {
+  name: string;
+  extensions: string[];
+}
+
 /** Desktop: native save dialog. Web: normal browser download. */
-async function saveJson(content: string, filename: string): Promise<boolean> {
+async function saveText(
+  content: string,
+  filename: string,
+  mimeType: string,
+  filters: SaveFilter[],
+): Promise<boolean> {
   if (isTauriEnvironment()) {
     const { save } = await import('@tauri-apps/plugin-dialog');
-    const target = await save({
-      defaultPath: filename,
-      filters: [{ name: 'Timing JSON', extensions: ['json'] }],
-    });
+    const target = await save({ defaultPath: filename, filters });
     if (!target) return false;
     await saveFileToPath(target, content);
     return true;
   }
-  downloadFile(content, filename, 'application/json');
+  downloadFile(content, filename, mimeType);
   return true;
 }
 
-async function handleDownload() {
+function saveJson(content: string, filename: string): Promise<boolean> {
+  return saveText(content, filename, 'application/json', [
+    { name: 'Timing JSON', extensions: ['json'] },
+  ]);
+}
+
+/** Saves the same Markdown guide that is bundled inside dataset ZIPs. */
+async function downloadFormatGuide() {
   if (isExporting.value) return;
+  clearDownloadFeedback();
+  try {
+    await saveText(TIMING_GUIDE_MD, TIMING_GUIDE_FILENAME, 'text/markdown', [
+      { name: 'Markdown guide', extensions: ['md'] },
+    ]);
+  } catch (err) {
+    console.error('Guide download failed:', err);
+    downloadNotice.value = errorMessage(err);
+  }
+}
+
+async function handleDownload() {
+  if (!canExport.value) return;
+  clearDownloadFeedback();
   isExporting.value = true;
+  let finished = false;
   try {
     // Let the "Packaging…" state paint before serializing a full mushaf.
     await new Promise<void>(resolve => setTimeout(resolve, 0));
@@ -725,14 +839,15 @@ async function handleDownload() {
     } else if (!(await saveJson(buildFullExportJson(), fileName.value))) {
       return;
     }
-    close();
+    finished = true;
   } catch (err) {
     console.error('Export failed:', err);
-    error.value = err instanceof Error ? err.message : String(err);
-    tab.value = 'upload';
+    // Keep export errors inside the Download tab. Upload state is unrelated.
+    downloadNotice.value = errorMessage(err);
   } finally {
     isExporting.value = false;
   }
+  if (finished) close();
 }
 
 function resetUpload() {
@@ -1170,6 +1285,39 @@ onUnmounted(() => {
 }
 .pill.active { background: var(--accent-subtle); border-color: var(--accent-border); color: var(--accent-primary); }
 
+.guide-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.guide-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 0;
+  border: none;
+  background: transparent;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--accent-primary);
+  cursor: pointer;
+}
+.guide-toggle:hover { text-decoration: underline; }
+.format-note { margin: -4px 0 0; font-size: 11px; line-height: 1.45; color: var(--text-muted); }
+.guide-panel {
+  max-height: 240px;
+  overflow: auto;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-input);
+}
+.guide-text {
+  margin: 0;
+  padding: 10px;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 10.5px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
 .preview-head { display: flex; align-items: center; justify-content: space-between; }
 .preview-title { font-size: 11px; font-weight: 700; letter-spacing: 0.4px; color: var(--text-muted); }
 
@@ -1203,6 +1351,15 @@ onUnmounted(() => {
 }
 
 .preview-empty { font-size: 12px; color: var(--text-muted); }
+.preview-error {
+  padding: 10px;
+  border: 1px solid rgba(239, 68, 68, 0.35);
+  border-radius: var(--radius-md);
+  background: rgba(239, 68, 68, 0.12);
+  color: #ef4444;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
 
 .hf-card {
   display: flex;

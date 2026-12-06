@@ -98,7 +98,7 @@ pip install -r requirements.txt
 # Single audio/video file -> ./output/output.json
 python run.py --audio recitation.mp3
 
-# Batch directory (recursive, mirrors folder structure + generates all_surahs.json)
+# Batch directory (recursive, mirrors folder structure; writes canonical + minimal JSON)
 python run.py --dir ./recitations --fast
 
 # Specify Qiraat tradition (default: hafs)
@@ -114,7 +114,7 @@ python run.py
 | Flag | Description |
 | :--- | :--- |
 | `--audio <path>` | Input audio/video file (`.mp3`, `.wav`, `.m4a`, `.flac`, `.ogg`, `.opus`, `.mp4`, `.webm`, `.mkv`, etc.). |
-| `--dir <folder>` | Recursive batch mode. Outputs `<stem>.json` per file and `all_surahs.json` per folder. |
+| `--dir <folder>` | Recursive batch mode. Outputs `<stem>.json` + `<stem>_min.json` per file and `all_surahs.json` + `all_surahs_min.json` per folder. |
 | `--fast` | Auto-scales parallel segment workers and ONNX threads for your CPU cores. |
 | `--workers <n>` | Override parallel segment worker count. |
 | `--threads <n>` | Override ONNX intra-op thread count. |
@@ -158,7 +158,7 @@ summary = pipeline.process_directory(
 
 ## Output Schema
 
-Single-file runs export `output.json`, `raw_transcription.json`, and `ctc_aligned_phonemes.json` to `./output/` (configurable in [`config.py`](config.py)). Batch runs export `<stem>.json` and `all_surahs.json`.
+Single-file runs export `output.json`, `output_min.json`, `raw_transcription.json`, and `ctc_aligned_phonemes.json` to `./output/` (configurable in [`config.py`](config.py)). `output_min.json` is the compact production timing file described in [`app/src/data/TIMING_JSON_FORMAT.md`](app/src/data/TIMING_JSON_FORMAT.md); `output.json` remains the canonical, fully detailed artifact. Minimal export validates every word against the bundled Hafs aligner text (`data/ordered_quran_phonemes.json`) and rejects a mismatch instead of emitting incorrect letter indices. Batch runs export the same pair per audio (`<stem>.json`, `<stem>_min.json`) plus `<folder>/all_surahs.json` and `all_surahs_min.json`; the canonical files are unchanged by minimal encoding.
 
 <details>
 <summary>Sample <code>output.json</code> (word + letter/phoneme timings)</summary>

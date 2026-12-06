@@ -26,6 +26,7 @@ from src.models import (
 from src.matching.phonetics import (
     get_sub_cost_table,
     normalize_phoneme_query,
+    detect_cross_word_sakin_merge,
     _compute_insertion_costs_fast,
     _compute_deletion_costs_fast,
     ISTIAADHA_TEXT,
@@ -1441,6 +1442,22 @@ def _restore_saved_intra_word_splits(
         phs[j]["start"] = split_t
 
 
+def _collect_linear_words(
+    segments: List[QuranSegment],
+) -> List[Tuple[QuranSegment, Optional[AyahSubSegment], QuranWord]]:
+    """Flattens segments (preferring sub-segments when present) into chronological word triples."""
+    linear: List[Tuple[QuranSegment, Optional[AyahSubSegment], QuranWord]] = []
+    for seg in segments:
+        if seg.sub_segments:
+            for sub in seg.sub_segments:
+                for w in sub.words:
+                    linear.append((seg, sub, w))
+        else:
+            for w in seg.words:
+                linear.append((seg, None, w))
+    return linear
+
+
 def _refine_wasl_geminate_boundaries(
     segments: List[QuranSegment],
     audio_pcm: Optional[np.ndarray],
@@ -1451,15 +1468,7 @@ def _refine_wasl_geminate_boundaries(
     if not segments:
         return
 
-    linear: List[Tuple[QuranSegment, Optional[AyahSubSegment], QuranWord]] = []
-    for seg in segments:
-        if seg.sub_segments:
-            for sub in seg.sub_segments:
-                for w in sub.words:
-                    linear.append((seg, sub, w))
-        else:
-            for w in seg.words:
-                linear.append((seg, None, w))
+    linear = _collect_linear_words(segments)
 
     _restore_held_cross_word_boundaries(linear, held_baseline_starts, held_baseline_ends)
 
@@ -1906,6 +1915,182 @@ def _reclaim_trailing_unconsumed_madd(
             _update_word_right_boundary(seg_p, sub_p, pw, bound_t)
 
 
+def _snapshot_trailing_phoneme_ends(
+    linear: List[Tuple[QuranSegment, Optional[AyahSubSegment], QuranWord]],
+) -> Dict[int, float]:
+    """Records each word's pre-refinement last-phoneme end timestamp by object id."""
+    ends: Dict[int, float] = {}
+    for _, _, w in linear:
+        phs = w.phonemes
+        if phs and id(w) not in ends:
+            ends[id(w)] = float(phs[-1]["end"])
+    return ends
+
+
+def _split_cross_word_tajweed_merges(
+    linear: List[Tuple[QuranSegment, Optional[AyahSubSegment], QuranWord]],
+    pre_refine_ends: Dict[int, float],
+) -> None:
+    """Splits absorbed cross-word Idgham holds out of ``pw.phonemes[-1]`` with zero word-boundary drift.
+
+    When Phase 3 stretches ``pw.phonemes[-1]`` forward across an assimilated geminate hold,
+    the preceding phoneme regains its pre-refinement end time ``t_pre`` and ``pw`` receives
+    a trailing recovered consonant token spanning ``[t_pre, pw.end]`` so Phase 5 letter timing
+    can time word 1's final consonant without shifting any word start or end boundary.
+    """
+    for i in range(1, len(linear)):
+        seg_p, sub_p, pw = linear[i - 1]
+        seg_c, sub_c, cw = linear[i]
+        if not _is_sequential_word_pair(seg_p, sub_p, pw, seg_c, sub_c, cw, same_ayah_only=False):
+            continue
+        if abs(float(cw.start) - float(pw.end)) > 0.005:
+            continue
+
+        merge_info = detect_cross_word_sakin_merge(pw.word, cw.word)
+        if merge_info is None:
+            continue
+        _, lch, target_base = merge_info
+
+        pphs = pw.phonemes
+        cphs = cw.phonemes
+        if not pphs or not cphs or cphs[0].get("is_recovered"):
+            continue
+        c0_base = str(cphs[0].get("phoneme", ""))[:1]
+        p_last = pphs[-1]
+        lph_str = str(p_last.get("phoneme", ""))
+        lph_base = lph_str[:1]
+        is_bare_coda = bool(lph_base) and all(ch == lph_base for ch in lph_str)
+        if c0_base != target_base or not lph_base or (is_bare_coda and lph_base in (lch, target_base)):
+            continue
+
+        t_pre = pre_refine_ends.get(id(pw))
+        if t_pre is None:
+            continue
+        p_s = float(p_last["start"])
+        pw_e = float(pw.end)
+        t_pre_r = round(t_pre, 3)
+        pw_e_r = round(pw_e, 3)
+        p_s_r = round(p_s, 3)
+        if not (p_s + 1e-4 < t_pre < pw_e - 1e-4 and p_s_r < t_pre_r < pw_e_r):
+            continue
+
+        p_last["end"] = t_pre_r
+        if p_last.get("peak_timestamp") is not None and float(p_last["peak_timestamp"]) > t_pre:
+            p_last["peak_timestamp"] = t_pre_r
+        pphs.append({
+            "phoneme": target_base,
+            "start": t_pre_r,
+            "end": pw_e_r,
+            "is_recovered": True,
+        })
+
+
+def _close_intra_word_gaps(
+    linear: List[Tuple[QuranSegment, Optional[AyahSubSegment], QuranWord]],
+    audio_pcm: Optional[np.ndarray],
+    logprobs_matrix: Optional[np.ndarray],
+    token2id: Optional[Dict[str, int]],
+    blank_id: int = config.BLANK_ID,
+    frame_step: float = FRAME_STEP,
+    lookahead_frames: float = config.LOOKAHEAD_OFFSET_FRAMES,
+) -> None:
+    """Pulls pause-stranded trailing tokens back to pre-pause speech and closes continuous internal gaps."""
+    if not linear:
+        return
+    rms10 = compute_10ms_rms_db(audio_pcm) if (audio_pcm is not None and len(audio_pcm) > 0) else None
+    n10 = len(rms10) if rms10 is not None else 0
+    if n10 > 0:
+        valid10 = rms10[rms10 > -70.0]
+        floor_db = float(np.percentile(valid10, 5)) if len(valid10) > 50 else float(np.percentile(rms10, 5))
+    else:
+        floor_db = -55.0
+    la_s = float(lookahead_frames) * float(frame_step)
+    has_lp = logprobs_matrix is not None and len(logprobs_matrix) > 0 and bool(token2id)
+
+    def _pct(t0: float, t1: float, fn: Any, default: float) -> float:
+        if n10 == 0:
+            return default
+        a = max(0, min(n10 - 1, int(round(t0 / 0.010))))
+        b = min(n10, max(a + 1, int(round(t1 / 0.010))))
+        return float(fn(rms10[a:b])) if b > a else default
+
+    def _blank_split_before(p0: Dict[str, Any], s0: float, e0: float, min_tail_s: float) -> Optional[float]:
+        if not has_lp or (e0 - s0) < 0.200:
+            return None
+        id0 = token2id.get(str(p0.get("phoneme", "")))
+        if id0 is None:
+            return None
+        f0 = max(1, int(round((s0 + la_s) / frame_step)) + 2)
+        f1 = min(len(logprobs_matrix) - 1, int(round((e0 + la_s) / frame_step)))
+        sf = f1
+        while sf > f0 and float(logprobs_matrix[sf, blank_id]) >= -0.5 and float(logprobs_matrix[sf, id0]) < -6.0:
+            sf -= 1
+        if not (f0 <= sf < f1):
+            return None
+        cand = round(float(sf) * frame_step - la_s, 3)
+        return cand if (s0 + 0.040 <= cand <= e0 - min_tail_s) else None
+
+    for idx, (seg_p, sub_p, pw) in enumerate(linear):
+        phs = pw.phonemes or []
+        if len(phs) < 2:
+            continue
+        nw = linear[idx + 1][2] if idx + 1 < len(linear) else None
+        nw_gap = (float(nw.start) - float(pw.end)) if nw is not None else 999.0
+
+        for i in range(len(phs) - 1):
+            p0, p1 = phs[i], phs[i + 1]
+            s0, e0 = float(p0.get("start", pw.start)), float(p0.get("end", pw.end))
+            s1, e1 = float(p1.get("start", pw.end)), float(p1.get("end", pw.end))
+            gap_s = s1 - e0
+            if gap_s <= 0.005:
+                continue
+
+            p1_tok = str(p1.get("phoneme", ""))
+            is_sustained_p1 = p1_tok in _MADD_VOWEL_TOKENS or (len(p1_tok) >= 2 and p1_tok[0] == p1_tok[1])
+            tail_rem = len(phs) - (i + 1)
+
+            if rms10 is not None and i >= 1 and (e0 - float(pw.start)) >= 0.200:
+                left85 = _pct(float(pw.start), e0, lambda x: np.percentile(x, 85), -20.0)
+                gap_min = _pct(e0, s1, np.min, -55.0)
+                tail_hi = (float(pw.end) - 0.040) if (nw is not None and nw_gap <= 0.020 and (float(pw.end) - s1) >= 0.080) else float(pw.end)
+                tail75 = _pct(s1, max(s1 + 0.015, tail_hi), lambda x: np.percentile(x, 75), -55.0)
+                is_quiet_tail = gap_s >= 0.120 and tail75 <= left85 - 7.5 and gap_min <= left85 - 11.0
+                is_madd_dip_tail = (
+                    tail_rem == 1 and p1_tok in _MADD_VOWEL_TOKENS and nw_gap >= 0.120
+                    and gap_s >= 0.035 and tail75 <= left85 - 9.0 and gap_min <= floor_db + 1.0
+                )
+                is_paused_end_tail = (
+                    gap_s >= 0.120 and gap_min <= floor_db + 1.0
+                    and (
+                        (tail_rem == 1 and nw_gap <= 0.020 and (e1 - s1) <= 0.160)
+                        or (gap_s >= 0.250 and i >= 2 and (e0 - float(pw.start)) >= 0.400)
+                    )
+                )
+                if is_quiet_tail or is_madd_dip_tail or is_paused_end_tail:
+                    pre_end = round(e0, 3)
+                    split_t = _blank_split_before(p0, s0, pre_end, 0.040) if is_sustained_p1 else None
+                    if split_t is None:
+                        split_t = round(max(s0 + 0.030, pre_end - min(0.080, 0.4 * (e0 - s0))), 3)
+                    p0["end"] = split_t
+                    if p0.get("peak_timestamp") is not None and float(p0["peak_timestamp"]) > split_t:
+                        p0["peak_timestamp"] = split_t
+                    phs[i + 1 :] = [p1]
+                    p1["start"] = split_t
+                    p1["end"] = pre_end
+                    pw.end = pre_end
+                    _update_word_right_boundary(seg_p, sub_p, pw, pre_end)
+                    break
+
+            split_t = _blank_split_before(p0, s0, round(e0, 3), 0.020) if is_sustained_p1 else None
+            if split_t is not None:
+                p0["end"] = split_t
+                if p0.get("peak_timestamp") is not None and float(p0["peak_timestamp"]) > split_t:
+                    p0["peak_timestamp"] = split_t
+                p1["start"] = split_t
+            else:
+                p1["start"] = round(e0, 3)
+
+
 def _finalize_segment_boundaries(
     segments: List[QuranSegment],
     aligned_phonemes: List[PhonemeToken],
@@ -1915,11 +2100,20 @@ def _finalize_segment_boundaries(
     logprobs_matrix: Optional[np.ndarray],
     token2id: Optional[Dict[str, int]],
 ) -> None:
-    """Applies cross-word Wasl refinement, unconsumed madd reclaim, and missing-head logprob recovery."""
+    """Applies cross-word Wasl refinement, unconsumed madd reclaim, missing-head recovery, merge splits, and gap closure."""
+    linear = _collect_linear_words(segments)
+    pre_refine_ends = _snapshot_trailing_phoneme_ends(linear)
     _refine_wasl_geminate_boundaries(segments, audio_pcm, held_baseline_starts, held_baseline_ends)
     _reclaim_trailing_unconsumed_madd(segments, aligned_phonemes, logprobs_matrix)
     _recover_missing_leading_phonemes_from_logprobs(
         segments,
+        logprobs_matrix=logprobs_matrix,
+        token2id=token2id,
+    )
+    _split_cross_word_tajweed_merges(linear, pre_refine_ends)
+    _close_intra_word_gaps(
+        linear,
+        audio_pcm=audio_pcm,
         logprobs_matrix=logprobs_matrix,
         token2id=token2id,
     )

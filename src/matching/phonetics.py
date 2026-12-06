@@ -7,7 +7,7 @@ Tashkeel classifications, and acoustic confusion lookups.
 
 from __future__ import annotations
 
-from typing import Dict
+from typing import Dict, Optional, Tuple
 import numpy as np
 
 try:
@@ -204,3 +204,85 @@ def _compute_deletion_costs_fast(
         elif j > 0 and code == r_codes[j - 1]:
             costs[j] = confusion_cost
     return costs
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# 4. CROSS-WORD SAKIN TAJWEED MERGE DETECTION
+# ═══════════════════════════════════════════════════════════════════════════════
+
+_ARABIC_CONSONANTS_EXCLUDING_ALEF_MATRES: Tuple[str, ...] = tuple(
+    "بتثجحخدذرزسشصضطظعغفقكلمنهوي"
+)
+
+# Cross-word Form A sakin-consonant Idgham merges: (pw_last_letter, cw_first_letter) -> surface_phoneme_base.
+# Covers Idgham Mithlayn (c + c) as well as Kamil/Naqis/Mutajanisayn/Mutaqaribayn assimilations.
+TAJWEED_CROSS_WORD_MERGE_TARGETS: Dict[Tuple[str, str], str] = {
+    **{(c, c): c for c in _ARABIC_CONSONANTS_EXCLUDING_ALEF_MATRES},
+    ("\u0646", "\u0645"): "\u0645",  # ن + م -> م
+    ("\u0646", "\u0648"): "\u0648",  # ن + و -> و
+    ("\u0646", "\u064A"): "\u064A",  # ن + ي -> ي
+    ("\u0646", "\u0631"): "\u0631",  # ن + ر -> ر
+    ("\u0646", "\u0644"): "\u0644",  # ن + ل -> ل
+    ("\u062F", "\u062A"): "\u062A",  # د + ت -> ت
+    ("\u062A", "\u062F"): "\u062F",  # ت + د -> د
+    ("\u062A", "\u0637"): "\u0637",  # ت + ط -> ط
+    ("\u0637", "\u062A"): "\u062A",  # ط + ت -> ت
+    ("\u0628", "\u0645"): "\u0645",  # ب + م -> م
+    ("\u0644", "\u0631"): "\u0631",  # ل + ر -> ر
+    ("\u0630", "\u0638"): "\u0638",  # ذ + ظ -> ظ
+    ("\u0630", "\u062A"): "\u062A",  # ذ + ت -> ت
+    ("\u062B", "\u0630"): "\u0630",  # ث + ذ -> ذ
+    ("\u0642", "\u0643"): "\u0643",  # ق + ك -> ك
+}
+
+_DISALLOWED_SAKIN_TAIL_MARKS = frozenset("\u064E\u064F\u0650\u064B\u064C\u064D\u0670\u06E5\u06E6")
+_EXPLICIT_SUKUN_MARKS = frozenset("\u0652\u06E1")
+
+
+def detect_cross_word_sakin_merge(
+    prev_word_uthmani: Optional[str],
+    next_word_uthmani: Optional[str],
+) -> Optional[Tuple[int, str, str]]:
+    """Detects an eligible cross-word sakin-consonant Idgham pair from Uthmani words.
+
+    Returns ``(prev_last_letter_idx, prev_last_base, target_surface_base)`` or ``None``.
+    Excludes voweled codas, Tanween forms, Hamzat Wasl (``ٱ``), and Madd ``و``/``ي``.
+    """
+    if not prev_word_uthmani or not next_word_uthmani:
+        return None
+
+    last_idx = -1
+    prev_base_idx = -1
+    for idx, ch in enumerate(prev_word_uthmani):
+        if 0x0621 <= ord(ch) <= 0x064A:
+            prev_base_idx = last_idx
+            last_idx = idx
+    if last_idx < 0:
+        return None
+
+    lch = prev_word_uthmani[last_idx]
+    tail_marks = prev_word_uthmani[last_idx + 1 :]
+    if any(m in _DISALLOWED_SAKIN_TAIL_MARKS for m in tail_marks):
+        return None
+
+    # Exclude pure long-vowel Madd و/ي (preceded by damma/kasra with no sukun),
+    # while preserving consonantal Layyin codas such as أَو وَّزَنُوهُمْ.
+    if lch in ("\u0648", "\u064A") and not any(m in _EXPLICIT_SUKUN_MARKS for m in tail_marks):
+        prev_marks = prev_word_uthmani[prev_base_idx + 1 : last_idx] if prev_base_idx >= 0 else ""
+        if (lch == "\u0648" and "\u064F" in prev_marks) or (
+            lch == "\u064A" and "\u0650" in prev_marks
+        ):
+            return None
+
+    rch: Optional[str] = None
+    for ch in next_word_uthmani:
+        if 0x0621 <= ord(ch) <= 0x064A or ch == "\u0671":
+            rch = ch
+            break
+    if not rch:
+        return None
+
+    target_base = TAJWEED_CROSS_WORD_MERGE_TARGETS.get((lch, rch))
+    if not target_base:
+        return None
+    return (last_idx, lch, target_base)

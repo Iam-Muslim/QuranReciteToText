@@ -344,7 +344,7 @@ class PipelineResult:
         }
 
     def export_json(self, output_dir: str = ".") -> Dict[str, str]:
-        """Exports all canonical JSON artifacts into the specified directory."""
+        """Exports all canonical JSON artifacts plus the minimal timing file."""
         os.makedirs(output_dir, exist_ok=True)
         dur = round(self.audio_duration_seconds, 3)
 
@@ -376,6 +376,16 @@ class PipelineResult:
             with open(fpath, "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False, indent=2)
             paths[fname] = fpath
+
+        # Derived production timing file. Canonical artifacts are already on
+        # disk, so a minimal export error can never alter them. If encoding
+        # fails, the writer removes any older output_min.json so it cannot be
+        # mistaken for the new output.json.
+        from src.minimal_timing import write_minimal_timings
+
+        minimal_path = os.path.join(output_dir, "output_min.json")
+        write_minimal_timings(artifacts["output.json"], minimal_path)
+        paths["output_min.json"] = minimal_path
         return paths
 
 
