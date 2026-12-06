@@ -200,10 +200,11 @@
 
             <span class="word-uthmani-text">{{ formatTimelineWord(block.word.word) }}</span>
 
-            <!-- Letter or Phoneme cells: positioned on their own time span
-                 below the word so the cursor moves letter by letter. -->
+            <!-- Letter cells in every view except Phonemes; the Phoneme tab
+                 keeps its phoneme cells. Both sit on their own time span
+                 below the word so the cursor moves cell by cell. -->
             <div
-              v-if="projectStore.viewMode.value === 'letter_inspector' && block.word.letters && block.word.letters.length > 0"
+              v-if="projectStore.viewMode.value !== 'phoneme_inspector' && hasTimedLetterTimings(block.word.letters)"
               class="word-phonemes-layer word-letters-layer"
             >
               <div
@@ -522,7 +523,7 @@ import {
 import { usePlaybackTransport } from '../composables/usePlaybackTransport';
 import { useTimelineDrag } from '../composables/useTimelineDrag';
 import { useTimelineWindow } from '../composables/useTimelineWindow';
-import { formatPhonemeLabel, getTimedLetterChips, toDisplayArabic } from '../services/arabicText';
+import { formatPhonemeLabel, getTimedLetterChips, hasTimedLetterTimings, toDisplayArabic } from '../services/arabicText';
 import {
   computeTimelineScrollForTime,
   END_CROSSING_GRACE_SECONDS,

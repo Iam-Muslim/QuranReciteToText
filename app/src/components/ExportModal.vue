@@ -5,8 +5,8 @@
         <div class="header-left">
           <div class="header-icon"><Download v-if="tab === 'download'" :size="16" /><UploadCloud v-else :size="16" /></div>
           <div>
-            <h3 class="modal-title">{{ tab === 'download' ? 'Download timing JSON' : 'Publish to Hugging Face' }}</h3>
-            <span class="modal-subtitle">{{ tab === 'download' ? 'Canonical word timings, exactly as they will be stored' : currentHfRepo }}</span>
+            <h3 class="modal-title">{{ tab === 'download' ? downloadTitle : 'Publish to Hugging Face' }}</h3>
+            <span class="modal-subtitle">{{ tab === 'download' ? downloadSubtitle : currentHfRepo }}</span>
           </div>
         </div>
         <div class="header-actions">
@@ -54,7 +54,9 @@
           </button>
         </div>
         <pre v-if="canPreview" class="preview">{{ preview }}</pre>
-        <p v-else class="preview-empty">ZIP contains one JSON file per surah plus the projects.json manifest.</p>
+        <p v-else class="preview-empty">
+          ZIP contains one minimal timing JSON file per surah plus the projects.json manifest.
+        </p>
 
         <footer class="modal-footer">
           <button class="btn btn-secondary" @click="close">Cancel</button>
@@ -336,9 +338,9 @@ import {
 } from '../services/backgroundDialogs';
 import { projectStore } from '../services/projectStore';
 import {
-  exportCanonicalJson,
-  exportAllCanonicalJson,
-  exportAllCanonicalJsonPreview,
+  exportMinimalSurahJson,
+  exportMinimalProjectJson,
+  exportMinimalProjectPreview,
   exportSurahsAsZip,
   downloadFile,
   downloadBlob,
@@ -417,6 +419,9 @@ const project = computed(() => projectStore.project);
 const projectName = computed(() => project.value.project_name);
 const activeSurah = computed(() => projectStore.activeSurah.value);
 const surahCount = computed(() => project.value.surahs?.length || 0);
+
+const downloadTitle = computed(() => 'Download timing JSON');
+const downloadSubtitle = computed(() => 'Minimal surah, ayah, word, and letter timings');
 const ayahCount = computed(() =>
   (project.value.surahs || []).reduce((total, surah) => total + (surah.ayahs?.length || 0), 0));
 const isCloudOrigin = computed(() => Boolean(project.value.settings?.cloud_origin && project.value.settings?.cloud_folder));
@@ -500,7 +505,10 @@ const fileName = computed(() => {
     const number = String(activeSurah.value?.surah_number ?? 1).padStart(3, '0');
     return `${number}.json`;
   }
-  return allMode.value === 'zip' ? `${safeProject}_dataset.zip` : `${safeProject}_all_surahs.json`;
+  if (allMode.value === 'zip') {
+    return `${safeProject}_dataset.zip`;
+  }
+  return `${safeProject}_all_surahs.json`;
 });
 
 const canPreview = computed(() =>
@@ -515,21 +523,29 @@ function clipTextPreview(text: string): string {
 
 const preview = computed(() => {
   if (scope.value === 'current') {
-    return activeSurah.value ? clipTextPreview(exportCanonicalJson(activeSurah.value)) : '';
+    if (!activeSurah.value) return '';
+    return clipTextPreview(exportMinimalSurahJson(activeSurah.value));
   }
-  return exportAllCanonicalJsonPreview(project.value).text;
+  return exportMinimalProjectPreview(project.value).text;
 });
 
 /** The complete document, built only when the user copies or downloads. */
 function buildFullExportJson(): string {
   if (scope.value === 'current') {
-    return activeSurah.value ? exportCanonicalJson(activeSurah.value) : '';
+    if (!activeSurah.value) return '';
+    return exportMinimalSurahJson(activeSurah.value);
   }
-  return exportAllCanonicalJson(project.value);
+  return exportMinimalProjectJson(project.value);
 }
 const previewLabel = computed(() => {
-  if (scope.value === 'current') return activeSurah.value ? `Surah ${String(activeSurah.value.surah_number).padStart(3, '0')}.json` : 'No active surah';
-  return allMode.value === 'zip' ? 'Dataset ZIP' : 'Combined project JSON';
+  if (scope.value === 'current') {
+    return activeSurah.value
+      ? `Surah ${String(activeSurah.value.surah_number).padStart(3, '0')} · Timing JSON`
+      : 'No active surah';
+  }
+  return allMode.value === 'zip'
+    ? 'Minimal timing dataset ZIP'
+    : 'Minimal project JSON';
 });
 
 function setScope(next: 'current' | 'all') {
@@ -704,7 +720,8 @@ async function handleDownload() {
     // Let the "Packaging…" state paint before serializing a full mushaf.
     await new Promise<void>(resolve => setTimeout(resolve, 0));
     if (scope.value === 'all' && allMode.value === 'zip') {
-      downloadBlob(await exportSurahsAsZip(project.value), fileName.value);
+      const blob = await exportSurahsAsZip(project.value);
+      downloadBlob(blob, fileName.value);
     } else if (!(await saveJson(buildFullExportJson(), fileName.value))) {
       return;
     }

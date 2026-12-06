@@ -1,8 +1,16 @@
+/// <reference types="node" />
 import { describe, it, expect, vi, afterEach } from 'vitest';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import path from 'node:path';
+import JSZip from 'jszip';
 import {
   exportCanonicalJson,
   exportAllCanonicalJson,
   exportAllCanonicalJsonPreview,
+  exportMinimalSurahJson,
+  exportMinimalProjectJson,
+  exportMinimalProjectPreview,
+  exportSurahsAsZip,
   exportPeaksJson,
   cleanPhonemes,
   cleanWordItem,
@@ -14,7 +22,7 @@ import {
   fetchCloudProjects,
 } from '../cloudDataset';
 import { parseCanonicalSurahs } from '../segmentIngest';
-import type { AlignerProject, SurahItem } from '../../types/aligner';
+import type { AlignerProject, AlignedWord, SurahItem } from '../../types/aligner';
 
 describe('Canonical JSON Exporter & Cloud Helpers', () => {
   const dummySurah: SurahItem = {
@@ -512,5 +520,275 @@ describe('Hugging Face dataset discovery without projects.json', () => {
     expect(calls).toBe(2);
     expect(projects).toHaveLength(1);
     expect(projects[0].folder).toBe('reciters/Retried');
+  });
+});
+
+/* -------------------------------------------------------------------------
+ * Minimal production timings
+ * ---------------------------------------------------------------------- */
+
+const BENCHMARK_ROOT = (() => {
+  const candidates = [
+    path.resolve(process.cwd(), '..', 'benchmark', 'model_bench'),
+    path.resolve(process.cwd(), 'benchmark', 'model_bench'),
+  ];
+  return candidates.find(candidate => existsSync(candidate)) ?? candidates[0];
+})();
+
+const BENCHMARK_FIXTURES = existsSync(BENCHMARK_ROOT)
+  ? readdirSync(BENCHMARK_ROOT, { withFileTypes: true })
+    .filter(entry => entry.isDirectory() && existsSync(path.join(BENCHMARK_ROOT, entry.name, 'output.json')))
+    .map(entry => entry.name)
+    .sort()
+  : [];
+
+const TIMING_TOLERANCE_SECONDS = 0.011;
+
+function expectTimingClose(actual: number, expected: number, label: string): void {
+  expect(Math.abs(actual - expected), label).toBeLessThanOrEqual(TIMING_TOLERANCE_SECONDS);
+}
+
+function loadBenchmarkSurahs(fixture: string): SurahItem[] {
+  const file = path.join(BENCHMARK_ROOT, fixture, 'output.json');
+  expect(existsSync(file), `Missing benchmark fixture ${fixture}/output.json`).toBe(true);
+  const document = JSON.parse(readFileSync(file, 'utf8'));
+  return parseCanonicalSurahs(document).surahs;
+}
+
+function minimalProject(surahs: SurahItem[]): AlignerProject {
+  return {
+    project_name: 'Benchmark',
+    reciter: 'Benchmark',
+    app_version: 'test',
+    created_at: '2026-01-01T00:00:00Z',
+    updated_at: '2026-01-01T00:00:00Z',
+    settings: { snapping_tolerance_ms: 25, auto_save_interval_s: 30, riwayah: 'Hafs' },
+    surahs,
+  };
+}
+
+function expectWordRoundTrip(
+  restored: AlignedWord,
+  original: AlignedWord,
+  label: string,
+  checkLocation: boolean,
+): void {
+  expect(restored.word, `${label}: text`).toBe(original.word);
+  if (checkLocation) {
+    expect(restored.location, `${label}: location`).toBe(original.location);
+  }
+  expectTimingClose(restored.start, original.start, `${label}: start`);
+  expectTimingClose(restored.end, original.end, `${label}: end`);
+
+  const originalLetters = original.letters ?? [];
+  const restoredLetters = restored.letters ?? [];
+  expect(restoredLetters.length, `${label}: letter count`).toBe(originalLetters.length);
+  originalLetters.forEach((letter, index) => {
+    const restoredLetter = restoredLetters[index];
+    expect(restoredLetter, `${label}: missing letter ${index + 1}`).toBeDefined();
+    expect(restoredLetter[0], `${label}: letter ${index + 1} charIndex`).toBe(letter[0]);
+    expectTimingClose(restoredLetter[1], letter[1], `${label}: letter ${index + 1} start`);
+    expectTimingClose(restoredLetter[2], letter[2], `${label}: letter ${index + 1} end`);
+  });
+}
+
+function expectSurahRoundTrip(restored: SurahItem, original: SurahItem, label: string): void {
+  expect(restored.surah_number, `${label}: surah number`).toBe(original.surah_number);
+
+  const originalIntro = original.intro?.words ?? [];
+  const restoredIntro = restored.intro?.words ?? [];
+  expect(Boolean(restored.intro), `${label}: intro presence`).toBe(Boolean(original.intro));
+  expect(restoredIntro.length, `${label}: intro word count`).toBe(originalIntro.length);
+  originalIntro.forEach((word, index) => {
+    expectWordRoundTrip(restoredIntro[index], word, `${label}: intro word ${index + 1}`, false);
+  });
+
+  expect(restored.ayahs.length, `${label}: ayah occurrence count`).toBe(original.ayahs.length);
+  original.ayahs.forEach((originalAyah, ayahIndex) => {
+    const restoredAyah = restored.ayahs[ayahIndex];
+    expect(restoredAyah, `${label}: missing ayah occurrence ${ayahIndex + 1}`).toBeDefined();
+    expect(restoredAyah.ayah, `${label}: ayah occurrence ${ayahIndex + 1} number`).toBe(originalAyah.ayah);
+
+    const originalWords = originalAyah.segments.flatMap(segment => segment.words);
+    const restoredWords = restoredAyah.segments.flatMap(segment => segment.words);
+    expect(restoredWords.length, `${label}: ayah ${originalAyah.ayah} word count`).toBe(originalWords.length);
+    originalWords.forEach((word, wordIndex) => {
+      expectWordRoundTrip(
+        restoredWords[wordIndex],
+        word,
+        `${label}: ayah ${originalAyah.ayah} occurrence ${ayahIndex + 1} word ${wordIndex + 1}`,
+        true,
+      );
+    });
+  });
+}
+
+function countLetters(words: AlignedWord[]): number {
+  return words.reduce((total, word) => total + (word.letters?.length ?? 0), 0);
+}
+
+function countMinimalLetters(words: unknown[][]): number {
+  return words.reduce((total, word) => {
+    const flat = word[3];
+    return total + (Array.isArray(flat) ? flat.length / 3 : 0);
+  }, 0);
+}
+
+describe('Minimal production timing export', () => {
+  it('finds the real benchmark fixtures', () => {
+    expect(BENCHMARK_FIXTURES.length).toBeGreaterThanOrEqual(10);
+  });
+
+  describe.each(BENCHMARK_FIXTURES)('%s/output.json', (fixture) => {
+    it('round-trips every ayah occurrence, word, and letter', () => {
+      const original = loadBenchmarkSurahs(fixture);
+      const text = exportMinimalProjectJson(minimalProject(original));
+      const document = JSON.parse(text);
+
+      expect(Object.keys(document).sort()).toEqual(
+        document.intros ? ['intros', 'surahs'] : ['surahs'],
+      );
+      // No Arabic text, display metadata, or per-file format flags.
+      expect(text).not.toMatch(/[\u0600-\u06FF]/);
+      expect(text).not.toContain('"word"');
+      expect(text).not.toContain('"text"');
+      expect(text).not.toContain('"unit"');
+      expect(text).not.toContain('"base"');
+      expect(text).not.toContain('"v"');
+
+      for (const block of document.surahs) {
+        expect(Object.keys(block).sort()).toEqual(['a', 's']);
+        for (const ayah of block.a) {
+          expect(ayah).toHaveLength(3);
+          for (const word of ayah[2]) {
+            expect(word.length === 3 || word.length === 4).toBe(true);
+            if (word[3] !== undefined) expect(word[3].length % 3).toBe(0);
+          }
+        }
+      }
+
+      const originalAyahWords = original.flatMap(surah =>
+        surah.ayahs.flatMap(ayah => ayah.segments.flatMap(segment => segment.words)));
+      const originalIntroWords = original.flatMap(surah => surah.intro?.words ?? []);
+      const minimalAyahWords = document.surahs.flatMap((block: { a: unknown[][] }) =>
+        block.a.flatMap(ayah => ayah[2] as unknown[][]));
+      const minimalIntroWords = (document.intros ?? []).flatMap((intro: unknown[]) =>
+        intro[3] as unknown[][]);
+
+      expect(minimalAyahWords.length).toBe(originalAyahWords.length);
+      expect(minimalIntroWords.length).toBe(originalIntroWords.length);
+      expect(countMinimalLetters(minimalAyahWords)).toBe(countLetters(originalAyahWords));
+      expect(countMinimalLetters(minimalIntroWords)).toBe(countLetters(originalIntroWords));
+
+      const restored = parseCanonicalSurahs(document).surahs;
+      expect(restored.map(surah => surah.surah_number)).toEqual(original.map(surah => surah.surah_number));
+      original.forEach((surah, index) => {
+        expectSurahRoundTrip(restored[index], surah, `${fixture} surah ${surah.surah_number}`);
+      });
+    });
+  });
+
+  it('sorts combined surahs and keeps every intro at the bottom', () => {
+    const original = [...loadBenchmarkSurahs('069'), ...loadBenchmarkSurahs('036')];
+    const document = JSON.parse(exportMinimalProjectJson(minimalProject(original)));
+
+    expect(Object.keys(document)).toEqual(['surahs', 'intros']);
+    expect(document.surahs.map((block: { s: number }) => block.s)).toEqual([36, 69]);
+    expect(document.intros.map((intro: unknown[]) => intro[0])).toEqual([36, 69]);
+
+    const sortedOriginal = [...original].sort((a, b) => a.surah_number - b.surah_number);
+    const restored = parseCanonicalSurahs(document).surahs;
+    restored.forEach((surah, index) => {
+      expectSurahRoundTrip(surah, sortedOriginal[index], `combined surah ${surah.surah_number}`);
+    });
+  });
+
+  it('exports one surah without text, metadata, or unit fields', () => {
+    const [surah] = loadBenchmarkSurahs('036');
+    const text = exportMinimalSurahJson(surah);
+    const document = JSON.parse(text);
+    const originalWords = surah.ayahs.flatMap(ayah =>
+      ayah.segments.flatMap(segment => segment.words));
+    const minimalWords = document.surahs[0].a.flatMap((ayah: unknown[]) => ayah[2] as unknown[][]);
+
+    expect(document.surahs).toHaveLength(1);
+    expect(document.surahs[0].s).toBe(36);
+    expect(minimalWords.length).toBe(originalWords.length);
+    expect(countMinimalLetters(minimalWords)).toBe(countLetters(originalWords));
+    expect(text).not.toMatch(/[\u0600-\u06FF]/);
+  });
+
+  it('refuses to export a word that does not match the exact aligner text', () => {
+    const [surah] = loadBenchmarkSurahs('036');
+    const mismatched: SurahItem = {
+      ...surah,
+      ayahs: [{
+        ...surah.ayahs[0],
+        segments: [{
+          ...surah.ayahs[0].segments[0],
+          words: [{
+            ...surah.ayahs[0].segments[0].words[0],
+            word: 'بِسْمِ',
+          }],
+        }],
+      }],
+    };
+
+    expect(() => exportMinimalSurahJson(mismatched)).toThrow(/does not match the bundled aligner timing text/);
+  });
+
+  it('keeps repeated ayah occurrences instead of deduplicating them', () => {
+    const [surah] = loadBenchmarkSurahs('069');
+    const repeatedAyahs = [22, 23, 24];
+    const snapshot = (value: SurahItem) => value.ayahs
+      .filter(ayah => repeatedAyahs.includes(ayah.ayah))
+      .map(ayah => ({
+        ayah: ayah.ayah,
+        words: ayah.segments.flatMap(segment => segment.words.map(word => word.word)),
+      }));
+
+    const original = snapshot(surah);
+    expect(original).toHaveLength(6);
+
+    const restored = parseCanonicalSurahs(JSON.parse(exportMinimalSurahJson(surah))).surahs[0];
+    expect(snapshot(restored)).toEqual(original);
+  });
+
+  it('bounds the preview while the full export keeps every surah', () => {
+    const original = [
+      ...loadBenchmarkSurahs('036'),
+      ...loadBenchmarkSurahs('050'),
+      ...loadBenchmarkSurahs('069'),
+    ];
+    const project = minimalProject(original);
+    const preview = exportMinimalProjectPreview(project);
+
+    expect(preview.truncated).toBe(true);
+    expect(preview.text).toContain('"s":36');
+    expect(preview.text).toContain('"s":50');
+    expect(preview.text).not.toContain('"s":69');
+    expect(preview.text).toContain('preview limited to the first 2 of 3 surahs');
+
+    const full = JSON.parse(exportMinimalProjectJson(project));
+    expect(full.surahs.map((block: { s: number }) => block.s)).toEqual([36, 50, 69]);
+  });
+
+  it('writes minimal timing files into the dataset ZIP', async () => {
+    const [surah] = loadBenchmarkSurahs('036');
+    const blob = await exportSurahsAsZip(minimalProject([surah]));
+    const zip = await JSZip.loadAsync(await blob.arrayBuffer());
+
+    const timingFile = zip.file('reciters/Benchmark/json/036.json');
+    expect(timingFile).toBeTruthy();
+    const text = await timingFile!.async('string');
+    const document = JSON.parse(text);
+    expect(document.surahs[0].s).toBe(36);
+    expect(text).not.toMatch(/[\u0600-\u06FF]/);
+
+    const manifestFile = zip.file('projects.json');
+    expect(manifestFile).toBeTruthy();
+    const manifest = JSON.parse(await manifestFile!.async('string'));
+    expect(manifest[0].available_surahs).toEqual([36]);
+    expect(manifest[0].folder).toBe('reciters/Benchmark');
   });
 });

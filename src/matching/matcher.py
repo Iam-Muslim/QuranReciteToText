@@ -1818,6 +1818,113 @@ def _recover_missing_leading_phonemes_from_logprobs(
                 prv_seg.end_time = new_t
 
 
+_MADD_SUFFIX_TOKENS = ("اااا", "اا", "ۥۥۥۥ", "ۥۥ", "ۦۦۦۦ", "ۦۦ")
+
+
+def _reclaim_trailing_unconsumed_madd(
+    segments: List[QuranSegment],
+    aligned_phonemes: List[PhonemeToken],
+    logprobs_matrix: Optional[np.ndarray],
+    blank_id: int = config.BLANK_ID,
+    frame_step: float = config.FRAME_STEP,
+    lookahead_frames: float = config.LOOKAHEAD_OFFSET_FRAMES,
+) -> None:
+    """Reclaims a trailing madd phoneme left unconsumed before a dropped word or pause, bounded by next emission peak."""
+    if not segments or not aligned_phonemes or logprobs_matrix is None or len(logprobs_matrix) == 0:
+        return
+    lp = logprobs_matrix
+    num_frames, vocab_n = lp.shape
+    use_slice = blank_id == vocab_n - 1
+    lookahead_s = float(lookahead_frames) * float(frame_step)
+
+    linear: List[Tuple[QuranSegment, Optional[AyahSubSegment], QuranWord]] = []
+    for seg in segments:
+        if seg.sub_segments:
+            for sub in seg.sub_segments:
+                for w in sub.words:
+                    linear.append((seg, sub, w))
+        else:
+            for w in seg.words:
+                linear.append((seg, None, w))
+
+    consumed_starts = {
+        round(float(p["start"]), 3)
+        for _, _, w in linear
+        for p in (w.phonemes or [])
+        if p.get("start") is not None
+    }
+    ap_by_start: Dict[float, PhonemeToken] = {}
+    for ap in aligned_phonemes:
+        ap_by_start.setdefault(round(float(ap.start), 3), ap)
+
+    for i, (seg_p, sub_p, pw) in enumerate(linear):
+        nw = linear[i + 1][2] if i + 1 < len(linear) else None
+        gap = (float(nw.start) - float(pw.end)) if nw is not None else 999.0
+        if gap < 0.250 or not pw.phonemes or not pw.ref:
+            continue
+        lph = str(pw.phonemes[-1].get("phoneme", ""))
+        tail_madd: Optional[str] = None
+        for m_tok in _MADD_SUFFIX_TOKENS:
+            if pw.ref.endswith(m_tok) and not lph.startswith(m_tok[0]):
+                tail_madd = m_tok[0]
+                break
+        if not tail_madd:
+            continue
+
+        pw_e = round(float(pw.end), 3)
+        cand_ap: Optional[PhonemeToken] = None
+        for dt in (0.0, 0.005, -0.005, 0.010, -0.010, 0.015, -0.015):
+            key = round(pw_e + dt, 3)
+            ap = ap_by_start.get(key)
+            if ap is not None and ap.phoneme.startswith(tail_madd) and key not in consumed_starts:
+                cand_ap = ap
+                break
+        if cand_ap is None:
+            continue
+
+        hi_cap = min(float(cand_ap.end), float(nw.start)) if nw is not None else float(cand_ap.end)
+        f0 = max(0, int(round((pw_e + lookahead_s) / frame_step)) + 1)
+        f1 = min(num_frames - 1, int(round((hi_cap + lookahead_s) / frame_step)))
+        bound_t = round(hi_cap, 3)
+        for fi in range(f0, f1 + 1):
+            if use_slice:
+                top_nb = float(np.max(lp[fi, :blank_id]))
+            else:
+                row = lp[fi].copy()
+                row[blank_id] = -1e9
+                top_nb = float(np.max(row))
+            if top_nb >= -2.5:
+                bound_t = min(bound_t, round(fi * frame_step - lookahead_s, 3))
+                break
+
+        if bound_t > pw_e + 0.020:
+            ph_dict = cand_ap.to_dict()
+            ph_dict["start"] = pw_e
+            ph_dict["end"] = bound_t
+            pw.phonemes.append(ph_dict)
+            pw.end = bound_t
+            _update_word_right_boundary(seg_p, sub_p, pw, bound_t)
+
+
+def _finalize_segment_boundaries(
+    segments: List[QuranSegment],
+    aligned_phonemes: List[PhonemeToken],
+    audio_pcm: Optional[np.ndarray],
+    held_baseline_starts: Dict[Tuple[Optional[int], str], float],
+    held_baseline_ends: Dict[Tuple[Optional[int], str], float],
+    logprobs_matrix: Optional[np.ndarray],
+    token2id: Optional[Dict[str, int]],
+) -> None:
+    """Applies cross-word Wasl refinement, unconsumed madd reclaim, and missing-head logprob recovery."""
+    _refine_wasl_geminate_boundaries(segments, audio_pcm, held_baseline_starts, held_baseline_ends)
+    _reclaim_trailing_unconsumed_madd(segments, aligned_phonemes, logprobs_matrix)
+    _recover_missing_leading_phonemes_from_logprobs(
+        segments,
+        logprobs_matrix=logprobs_matrix,
+        token2id=token2id,
+    )
+
+
 class QuranMatcher:
     """Unified Quran Recitation Alignment Engine."""
 
@@ -1922,9 +2029,12 @@ class QuranMatcher:
                 start_ayah=detected_start_ayah or 1,
                 end_ayah=detected_end_ayah,
             )
-            _refine_wasl_geminate_boundaries(segs, audio_pcm, held_baseline_starts, held_baseline_ends)
-            _recover_missing_leading_phonemes_from_logprobs(
+            _finalize_segment_boundaries(
                 segs,
+                aligned_phonemes=aligned_phonemes,
+                audio_pcm=audio_pcm,
+                held_baseline_starts=held_baseline_starts,
+                held_baseline_ends=held_baseline_ends,
                 logprobs_matrix=logprobs_matrix,
                 token2id=token2id,
             )
@@ -1966,9 +2076,12 @@ class QuranMatcher:
                 global_seg_idx += 1
                 all_segments.append(seg)
 
-        _refine_wasl_geminate_boundaries(all_segments, audio_pcm, held_baseline_starts, held_baseline_ends)
-        _recover_missing_leading_phonemes_from_logprobs(
+        _finalize_segment_boundaries(
             all_segments,
+            aligned_phonemes=aligned_phonemes,
+            audio_pcm=audio_pcm,
+            held_baseline_starts=held_baseline_starts,
+            held_baseline_ends=held_baseline_ends,
             logprobs_matrix=logprobs_matrix,
             token2id=token2id,
         )

@@ -11,6 +11,7 @@ import type {
 import { QURAN_SURAHS } from '../data/quranMetadata';
 import { resolveAudioSourceUrl } from './api';
 import { numberOr, secondsOf } from './jsonGuards';
+import { isMinimalTimingsDocument, minimalTimingsToCanonical } from './minimalTiming';
 
 /**
  * Timings ingest.
@@ -218,9 +219,13 @@ function parseWord(
     location: `${surah}:${ayah}:${position}`,
     start: round(start),
     end: round(end),
-    is_edited: false,
+    // Preserve review/editing provenance when a rich canonical document is
+    // re-imported. Older aligner documents simply omit these booleans.
+    is_edited: value.is_edited === true,
     is_repetition: value.is_repetition === true,
   };
+  if (value.is_verified === true) word.is_verified = true;
+  if (value.is_phantom === true) word.is_phantom = true;
   if (typeof value.ref === 'string' && value.ref.trim()) word.ref = value.ref.trim();
   if (score !== undefined && score >= 0 && score <= 1) word.score = score;
   const phonemes = parsePhonemes(value.phonemes, `${label} phonemes`, ctx);
@@ -492,7 +497,12 @@ export function parseCanonicalSurahs(
   options: IngestOptions = {},
 ): IngestResult {
   const ctx: Context = { strict: options.strict ?? true, warnings: [] };
-  const root = objectAt(canonicalOutput, 'Timings JSON');
+  // Minimal production documents omit word text and use compact arrays. Hydrate
+  // them back to the canonical shape so every importer keeps one parser.
+  const hydrated = isMinimalTimingsDocument(canonicalOutput)
+    ? minimalTimingsToCanonical(canonicalOutput)
+    : canonicalOutput;
+  const root = objectAt(hydrated, 'Timings JSON');
 
   const blocks: unknown[] = Array.isArray(root.surahs)
     ? root.surahs

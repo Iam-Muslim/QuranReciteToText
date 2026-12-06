@@ -53,7 +53,8 @@ function visualClusterStart(rawWord: string, charIndex: number): number {
   let start = charIndex;
   while (start > 0) {
     const previous = rawWord[start - 1];
-    if (previous !== TATWEEL && !COMBINING_MARK_RE.test(previous)) break;
+    const invisible = toDisplayArabic(previous).length === 0;
+    if (previous !== TATWEEL && !COMBINING_MARK_RE.test(previous) && !invisible) break;
     start--;
   }
   // The loop stops on the first base letter; include it. A mark with no base

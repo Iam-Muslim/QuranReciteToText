@@ -1,16 +1,29 @@
-import type { SurahItem, AlignerProject, PhonemeItem, LetterTimingTuple } from '../types/aligner';
+import type {
+  SurahItem,
+  AlignerProject,
+  PhonemeItem,
+  LetterTimingTuple,
+} from '../types/aligner';
 import JSZip from 'jszip';
+import { encodeMinimalTimings } from './minimalTiming';
 
 /**
  * Export pipeline.
  *
- * The app exports exactly one data product: canonical word-timing JSON.
- *   - single surah  -> 001.json
- *   - whole project -> one combined JSON, or a dataset ZIP
- *   - Hugging Face  -> the same per-surah JSON (see cloudDataset.ts)
+ * The app has two distinct data products:
  *
- * Hierarchy: surah -> ayah -> word. Every word carries its canonical mushaf
- * index `w`, so repeated phrases keep their true position on the timeline.
+ * 1. Minimal production timings (downloads)
+ *    `minimalTiming.ts` documents the compact array format. It preserves every
+ *    word/letter timing occurrence while omitting text, phonemes, scores, and
+ *    provenance. Word text is hydrated from the exact aligner Uthmani table on
+ *    import, so letter indices stay valid. This is what the Download tab emits.
+ *
+ * 2. Canonical timings (the aligner / Hugging Face format)
+ *    Compact `{ surah, ayahs }` JSON used for aligner interoperability and
+ *    cloud datasets. cloudDataset.ts and the aligner response keep using it.
+ *
+ * Both preserve the canonical word index and the compact letter tuples
+ * `[charIndex, start, end]`, so either document can be re-imported.
  */
 
 export function sanitizeBatchExportFileName(name: string): string {
@@ -232,6 +245,30 @@ export function exportAllCanonicalJson(project: AlignerProject, minify: boolean 
   return minify ? JSON.stringify(doc) : JSON.stringify(doc, null, 2);
 }
 
+/* -------------------------------------------------------------------------
+ * Minimal production export
+ *
+ * Downloadable timing JSON carries only what playback and highlighting need:
+ * surah, ayah, word index/timing, and letter timings. Word text is hydrated on
+ * import from the exact aligner Uthmani table, so letter char indices remain
+ * valid. See minimalTiming.ts for the format contract.
+ * ---------------------------------------------------------------------- */
+
+function stringifyTimingDocument(document: unknown, minify: boolean): string {
+  return minify ? JSON.stringify(document) : JSON.stringify(document, null, 2);
+}
+
+/** Single-surah minimal document. The root is still `{ surahs: [...] }`. */
+export function exportMinimalSurahJson(surah: SurahItem, minify: boolean = true): string {
+  return stringifyTimingDocument(encodeMinimalTimings([surah]), minify);
+}
+
+/** Combined multi-surah minimal document. Every intro is emitted after surahs. */
+export function exportMinimalProjectJson(project: AlignerProject, minify: boolean = true): string {
+  const surahs = [...(project.surahs || [])].sort((a, b) => a.surah_number - b.surah_number);
+  return stringifyTimingDocument(encodeMinimalTimings(surahs), minify);
+}
+
 export interface CanonicalPreview {
   text: string;
   truncated: boolean;
@@ -266,6 +303,32 @@ export function exportAllCanonicalJsonPreview(
   };
 }
 
+/**
+ * Bounded minimal-timing preview. Only the first few surahs are encoded so a
+ * whole-mushaf preview cannot block the WebView; the complete document is built
+ * by exportMinimalProjectJson() when the user copies or downloads.
+ */
+export function exportMinimalProjectPreview(
+  project: AlignerProject,
+  options: { maxSurahs?: number; maxChars?: number } = {},
+): CanonicalPreview {
+  const maxSurahs = Math.max(1, options.maxSurahs ?? 2);
+  const maxChars = Math.max(1_000, options.maxChars ?? 80_000);
+  const surahs = [...(project.surahs || [])].sort((a, b) => a.surah_number - b.surah_number);
+  const sampleSurahs = surahs.slice(0, maxSurahs);
+  const text = JSON.stringify(encodeMinimalTimings(sampleSurahs));
+  if (sampleSurahs.length >= surahs.length && text.length <= maxChars) {
+    return { text, truncated: false };
+  }
+  const reason = sampleSurahs.length < surahs.length
+    ? `… preview limited to the first ${sampleSurahs.length} of ${surahs.length} surahs.`
+    : '… preview truncated.';
+  return {
+    text: `${text.slice(0, maxChars)}\n\n${reason} The full file is generated when you copy or download.`,
+    truncated: true,
+  };
+}
+
 function manifestEntry(project: AlignerProject, folder: string, audioFormat: string) {
   const reciter = project.reciter ?? project.settings?.reciter_name ?? project.project_name;
   const number = project.surahs.map(surah => surah.surah_number).sort((a, b) => a - b);
@@ -285,7 +348,7 @@ function manifestEntry(project: AlignerProject, folder: string, audioFormat: str
   };
 }
 
-/** Dataset ZIP: reciters/<reciter>/json/NNN.json + projects.json manifest. */
+/** Dataset ZIP: reciters/<reciter>/json/NNN.json (minimal) + projects.json manifest. */
 export async function exportSurahsAsZip(project: AlignerProject, minify: boolean = true): Promise<Blob> {
   const rawName = project.reciter ?? project.settings?.reciter_name ?? project.project_name;
   if (typeof rawName !== 'string' || rawName.trim().length === 0) {
@@ -296,9 +359,10 @@ export async function exportSurahsAsZip(project: AlignerProject, minify: boolean
 
   const zip = new JSZip();
   const jsonFolder = zip.folder(`${folder}/json`);
-  for (const surah of project.surahs) {
+  const surahs = [...(project.surahs || [])].sort((a, b) => a.surah_number - b.surah_number);
+  for (const surah of surahs) {
     const name = String(surah.surah_number).padStart(3, '0');
-    jsonFolder?.file(`${name}.json`, exportCanonicalJson(surah, minify));
+    jsonFolder?.file(`${name}.json`, exportMinimalSurahJson(surah, minify));
   }
   zip.file('projects.json', JSON.stringify([manifestEntry(project, folder, '')]));
 

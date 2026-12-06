@@ -231,6 +231,15 @@ describe('buildLetterDisplaySlices', () => {
     ]);
   });
 
+  it('walks past dropped marks back to the visible base letter', () => {
+    // The ZWSP at raw index 1 is removed, so the dagger alef at raw 2 sits on
+    // ق. Painting the mark alone would miss the letter the reader sees.
+    const slices = buildLetterDisplaySlices('ق\u200B\u0670', [[2, 0.1, 0.2]]);
+    expect(slices).toEqual([
+      expect.objectContaining({ charIndex: 2, displayStart: 0, displayLength: 2 }),
+    ]);
+  });
+
   it('adjusts offsets when display cleaning drops or expands characters', () => {
     // ZWSP at raw index 1 is dropped, shifting the following letter from raw 2 to display 1.
     const withZwsp = buildLetterDisplaySlices('ق\u200Bل', [
