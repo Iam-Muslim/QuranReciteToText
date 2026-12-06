@@ -176,7 +176,13 @@ export async function vaultList(): Promise<ProjectSummary[]> {
       console.warn(`Skipping unreadable vault project "${row.file_name}":`, error);
     }
   }
-  return summaries.sort((a, b) => (a.updated_at < b.updated_at ? 1 : -1));
+  // Sort by the project's creation/import date so the list order stays stable
+  // instead of jumping every time a project is saved or opened.
+  return summaries.sort((a, b) => {
+    const ta = new Date(a.created_at || a.updated_at || 0).getTime() || 0;
+    const tb = new Date(b.created_at || b.updated_at || 0).getTime() || 0;
+    return tb - ta;
+  });
 }
 
 export async function vaultLoad(file_name: string): Promise<{ project: AlignerProject; audio: Map<number, Blob> } | null> {

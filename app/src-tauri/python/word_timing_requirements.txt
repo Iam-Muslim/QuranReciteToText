@@ -1,5 +1,19 @@
-numpy
-onnxruntime
-numba
-miniaudio
-scipy
+# Runtime packages installed into the app's isolated engine venv.
+#
+# This file and the root `requirements.txt` must declare the same packages: the
+# `bundled_requirements_match_root_requirements` test enforces that, because a
+# package added for the CLI but forgotten here used to break app exports
+# (`ModuleNotFoundError: No module named 'quran_transcript'`).
+numpy>=1.26,<3
+onnxruntime>=1.17,<2
+numba>=0.59,<0.66
+miniaudio>=1.60,<2
+scipy>=1.11,<2
+
+# Uthmani letter timing (src/dephonemizer.py). Alignment itself does not need
+# it, but the final letter-timing phase does, so the export fails without it.
+quran-transcript>=0.7.1,<0.8
+
+# Root CA bundle. Used by src/vad.py for the model download fallback so we
+# never have to disable TLS verification process-wide.
+certifi>=2023.7.22

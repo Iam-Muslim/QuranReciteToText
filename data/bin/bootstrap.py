@@ -62,6 +62,38 @@ def fix_ssl_certificates() -> None:
         pass
 
 
+# Fallback only: `requirements.txt` at the project root is the source of truth,
+# the same list the desktop app installs into its engine venv.
+_FALLBACK_REQUIREMENTS = ("numpy", "onnxruntime", "numba", "miniaudio", "scipy")
+
+
+def _requirement_specs() -> list[str]:
+    """Returns pip specs from the shared `requirements.txt`.
+
+    Reading the file keeps this bootstrap in lockstep with the app and CLI
+    lists, so a package added there is never silently skipped on first run.
+    """
+    try:
+        raw_lines = (_PROJECT_ROOT / "requirements.txt").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return list(_FALLBACK_REQUIREMENTS)
+
+    specs = []
+    for raw_line in raw_lines:
+        line = raw_line.split("#", 1)[0].strip()
+        if line and not line.startswith("-"):
+            specs.append(line)
+    return specs or list(_FALLBACK_REQUIREMENTS)
+
+
+def _distribution_name(spec: str) -> str:
+    """Strips version specifiers/extras so a spec can be checked by name."""
+    name = spec
+    for separator in ("=", "<", ">", "~", "!", "[", ";", " "):
+        name = name.split(separator, 1)[0]
+    return name.strip()
+
+
 def _is_package_installed(pkg_name: str) -> bool:
     """Checks if a distribution package or module is installed in the current environment."""
     try:
@@ -74,18 +106,17 @@ def _is_package_installed(pkg_name: str) -> bool:
 
 def ensure_pip_dependencies() -> None:
     """Installs missing requirements via pip on first run."""
-    base_required = ("numpy", "onnxruntime", "numba", "miniaudio", "scipy")
-    missing_base = [pkg for pkg in base_required if not _is_package_installed(pkg)]
+    missing_specs = [spec for spec in _requirement_specs() if not _is_package_installed(_distribution_name(spec))]
 
     pip_cmd = [sys.executable, "-m", "pip", "install", "--disable-pip-version-check", "--no-warn-script-location"]
 
-    if missing_base:
+    if missing_specs:
         print("=" * 60)
-        print(f"[*] Missing base dependencies: {', '.join(missing_base)}")
+        print(f"[*] Missing base dependencies: {', '.join(_distribution_name(spec) for spec in missing_specs)}")
         print("[*] Installing base requirements via pip. Please wait...")
         print("=" * 60, flush=True)
         try:
-            subprocess.check_call([*pip_cmd, *missing_base])
+            subprocess.check_call([*pip_cmd, *missing_specs])
             print("[*] Base dependencies installed successfully!\n", flush=True)
         except Exception as exc:
             print(f"[!] Failed to install base dependencies: {exc}", file=sys.stderr)

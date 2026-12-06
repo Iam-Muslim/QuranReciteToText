@@ -419,7 +419,9 @@
 
             <!-- Card Footer: Relative date & Open hint on hover -->
             <div class="card-footer-row">
-              <span v-if="p.updated_at" class="time-text">{{ formatDateRelative(p.updated_at) }}</span>
+              <span v-if="p.created_at || p.updated_at" class="time-text">
+                {{ p.cloud_origin ? 'Imported on' : 'Made on' }} {{ formatDateShort(p.created_at || p.updated_at) }}
+              </span>
               <span class="open-hint">
                 <span>Open</span>
                 <ArrowRight :size="11" />
@@ -1979,20 +1981,17 @@ function hfUploadDateTooltip(item: CloudReciterProject): string {
   return `First uploaded: ${parsed.toLocaleString()}`;
 }
 
-function formatDateRelative(dateStr: string): string {
+function formatDateShort(dateStr: string): string {
   try {
     const d = new Date(dateStr);
-    const now = new Date();
-    const diffSec = Math.floor((now.getTime() - d.getTime()) / 1000);
-    if (diffSec < 60) return 'Just now';
-    if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
-    if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
-    return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+    if (Number.isNaN(d.getTime())) return dateStr;
+    return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
   } catch (error) {
     console.warn('Could not format date:', error);
     return dateStr;
   }
 }
+
 </script>
 
 <style scoped src="./projects/projectsHub.css"></style>

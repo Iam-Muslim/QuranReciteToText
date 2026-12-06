@@ -30,6 +30,10 @@ pub const MAX_PYTHON_MINOR: u8 = 12;
 
 /// Written inside the engine venv after `word_timing_requirements.txt` is
 /// successfully installed, so readiness checks never report a half-built env.
+/// Its contents are the fingerprint of the requirements file that was
+/// installed; a release that adds a package changes the fingerprint, which
+/// makes `resolve_ready_python_exe` treat the old env as not ready and lets
+/// setup install the missing package instead of reusing the stale venv.
 const DEPENDENCIES_MARKER: &str = ".word_timing_deps_ready";
 
 const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -1199,6 +1203,27 @@ fn read_requirement_modules(path: &Path) -> Result<Vec<String>, String> {
     Ok(modules)
 }
 
+/// Reads a requirements file as normalized text so fingerprints do not depend
+/// on line endings.
+fn read_requirements_text(path: &Path) -> Result<String, String> {
+    let text = fs::read_to_string(path)
+        .map_err(|e| format!("Failed to read requirements file '{}': {}", path.display(), e))?;
+    Ok(text.replace("\r\n", "\n").trim().to_string())
+}
+
+/// Reads the fingerprint recorded in a marker or override file. Legacy markers
+/// (`ok`, or a bare path with no fingerprint line) never match, which is what
+/// forces existing installs through setup after an update.
+fn marker_fingerprint(path: &Path) -> Option<String> {
+    let raw = fs::read_to_string(path).ok()?;
+    let token = raw.trim();
+    if token.is_empty() {
+        None
+    } else {
+        Some(token.to_string())
+    }
+}
+
 fn collect_bundled_msvc_dll_dirs(app_handle: &AppHandle) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     let mut push_if_dir = |candidate: PathBuf| {
@@ -1497,22 +1522,52 @@ fn write_system_python_override(app_handle: &AppHandle, python_exe: &Path) {
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        let _ = fs::write(path, python_exe.to_string_lossy().as_bytes());
+        // Second line pins the requirements revision this interpreter was
+        // verified against; `resolve_ready_python_exe` rejects stale overrides
+        // so an update re-validates (and re-installs) instead of reusing it.
+        let fingerprint = requirements_fingerprint(app_handle).unwrap_or_default();
+        let contents = format!("{}\n{}\n", python_exe.to_string_lossy(), fingerprint);
+        let _ = fs::write(path, contents.as_bytes());
     }
 }
 
+/// Stable FNV-1a 64-bit hash of the requirements text.
+///
+/// `std::hash::DefaultHasher` is deliberately not used here: its output is not
+/// guaranteed stable across Rust releases, which would invalidate every engine
+/// venv on a toolchain bump.
+fn fingerprint_requirements(text: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in text.as_bytes() {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("fnv1a64:{:016x}", hash)
+}
+
+/// Fingerprint of the requirements file bundled with the running app.
+fn requirements_fingerprint(app_handle: &AppHandle) -> Option<String> {
+    let req_path = resolve_word_timing_requirements(app_handle).ok()?;
+    let text = read_requirements_text(&req_path).ok()?;
+    Some(fingerprint_requirements(&text))
+}
+
 fn resolve_ready_python_exe(app_handle: &AppHandle) -> Option<PathBuf> {
+    let expected = requirements_fingerprint(app_handle)?;
+
     if let Ok(venv_dir) = get_engine_venv_path(app_handle) {
         let venv_python = get_venv_python_exe(&venv_dir);
-        if venv_python.exists() && venv_dir.join(DEPENDENCIES_MARKER).is_file() {
+        if venv_python.exists() && marker_fingerprint(&venv_dir.join(DEPENDENCIES_MARKER)).as_deref() == Some(expected.as_str()) {
             return Some(venv_python);
         }
     }
 
     if let Ok(override_file) = get_system_python_override_file(app_handle) {
         if let Ok(raw) = fs::read_to_string(&override_file) {
-            let candidate = PathBuf::from(raw.trim());
-            if candidate.is_file() {
+            let mut lines = raw.lines();
+            let candidate = PathBuf::from(lines.next().unwrap_or("").trim());
+            let recorded = lines.next().unwrap_or("").trim();
+            if recorded == expected && candidate.is_file() {
                 return Some(candidate);
             }
         }
@@ -1706,7 +1761,11 @@ async fn setup_python_and_deps(
     // Fast path: isolated venv already completed on this machine
     if let Ok(venv_dir) = get_engine_venv_path(app_handle) {
         let venv_exe = get_venv_python_exe(&venv_dir);
-        if venv_exe.exists() && venv_dir.join(DEPENDENCIES_MARKER).is_file() {
+        let marker = venv_dir.join(DEPENDENCIES_MARKER);
+        let marker_current = requirements_fingerprint(app_handle)
+            .map(|fp| marker_fingerprint(&marker).as_deref() == Some(fp.as_str()))
+            .unwrap_or(false);
+        if venv_exe.exists() && marker_current {
             clear_system_python_override(app_handle);
             set_status_progress(Some(app_handle), "Python runtime and packages ready.", 85, false);
             return Some(venv_exe);
@@ -1857,22 +1916,38 @@ async fn setup_python_and_deps(
             .unwrap_or_else(|_| "word_timing_requirements.txt".to_string());
         missing_items.push(SetupMissingItem {
             id: "python_deps".to_string(),
-            title: "Python Packages (numpy, onnxruntime, numba, miniaudio, scipy)".to_string(),
+            title: "Python Packages".to_string(),
             url: "https://pypi.org/".to_string(),
             target_path: clean_py_path.clone(),
             target_dir: clean_venv_dir,
             instructions: format!(
-                "Run: \"{}\" -m pip install -r \"{}\" (or \"{}\" -m pip install numpy onnxruntime numba miniaudio scipy), then click Retry Setup.",
-                clean_py_path,
-                req_path,
-                clean_py_path
+                "Run: \"{}\" -m pip install -r \"{}\", then click Retry Setup.",
+                clean_py_path, req_path
             ),
             reason: deps_err,
         });
         return None;
     }
 
-    if let Err(err) = fs::write(venv_dir.join(DEPENDENCIES_MARKER), b"ok") {
+    // The marker records which requirements revision is installed, so the next
+    // release can tell an up-to-date venv from one that is merely populated.
+    let marker_value = match requirements_fingerprint(app_handle) {
+        Some(fp) => fp,
+        None => {
+            missing_items.push(SetupMissingItem {
+                id: "deps_marker".to_string(),
+                title: "Environment Marker File".to_string(),
+                url: String::new(),
+                target_path: venv_dir.join(DEPENDENCIES_MARKER).to_string_lossy().to_string(),
+                target_dir: venv_dir.to_string_lossy().to_string(),
+                instructions: "Reinstall the application so bundled requirements are intact, then click Retry Setup.".to_string(),
+                reason: "Could not read `word_timing_requirements.txt` to fingerprint the installed packages.".to_string(),
+            });
+            return None;
+        }
+    };
+
+    if let Err(err) = fs::write(venv_dir.join(DEPENDENCIES_MARKER), marker_value.as_bytes()) {
         missing_items.push(SetupMissingItem {
             id: "deps_marker".to_string(),
             title: "Environment Marker File".to_string(),
@@ -2629,7 +2704,52 @@ mod tests {
         let modules = read_requirement_modules(&req_path).expect("requirements readable");
         assert_eq!(
             modules,
-            vec!["numpy", "onnxruntime", "numba", "miniaudio", "scipy"]
+            vec![
+                "numpy",
+                "onnxruntime",
+                "numba",
+                "miniaudio",
+                "scipy",
+                "quran_transcript",
+                "certifi"
+            ]
+        );
+    }
+
+    /// The app venv and the CLI read different files; a package added to one
+    /// must never be missing from the other (that is how `quran_transcript`
+    /// disappeared from app installs and broke letter-timing exports).
+    #[test]
+    fn bundled_requirements_match_root_requirements() {
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let bundled = read_requirement_modules(
+            &manifest.join("python").join(WORD_TIMING_REQUIREMENTS_NAME),
+        )
+        .expect("bundled requirements readable");
+        let root = read_requirement_modules(&manifest.join("..").join("..").join("requirements.txt"))
+            .expect("root requirements readable");
+        assert_eq!(bundled, root);
+    }
+
+    #[test]
+    fn requirement_fingerprint_changes_when_packages_change() {
+        let before = "numpy\nonnxruntime\n";
+        let after = "numpy\nonnxruntime\nquran-transcript>=0.7.1,<0.8\n";
+        assert_eq!(fingerprint_requirements(before), fingerprint_requirements(before));
+        assert_ne!(fingerprint_requirements(before), fingerprint_requirements(after));
+        assert!(fingerprint_requirements(before).starts_with("fnv1a64:"));
+    }
+
+    #[test]
+    fn read_requirement_modules_keeps_hyphenated_packages() {
+        let path = std::env::temp_dir().join("qrt_requirements_parse_test.txt");
+        fs::write(&path, "# comment\r\nquran-transcript>=0.7.1,<0.8  # letters\r\ncertifi>=2023.7.22\r\n")
+            .expect("temp requirements writable");
+        let modules = read_requirement_modules(&path);
+        let _ = fs::remove_file(&path);
+        assert_eq!(
+            modules.expect("requirements readable"),
+            vec!["quran_transcript", "certifi"]
         );
     }
 }
