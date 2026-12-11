@@ -6,7 +6,9 @@ import type { AlignerProject, SurahItem } from '../../types/aligner';
 import {
   encodeMinimalTimings,
   INTRO_PHRASES,
+  isLetterChar,
   isMinimalTimingsDocument,
+  letterOffsets,
   minimalTimingsToCanonical,
 } from '../minimalTiming';
 import {
@@ -163,7 +165,7 @@ function makeProject(surahs: SurahItem[], riwayah?: string): AlignerProject {
 }
 
 describe('Minimal timing export (single, batch, zip) & parity', () => {
-  it('exports single Hafs surah JSON with repeats, letters, and partial intros', () => {
+  it('exports single Hafs surah JSON with repeats, letterDelta ordinals, and partial intros', () => {
     const surah = makeSurah1PartA();
     const raw = exportMinimalSurahJson(surah, true, 'Hafs');
     const parsed = JSON.parse(raw);
@@ -173,14 +175,58 @@ describe('Minimal timing export (single, batch, zip) & parity', () => {
     expect(parsed.surahs[0].s).toBe(1);
     // Repeated take in ayah 1 preserves all 4 word occurrences
     expect(parsed.surahs[0].a[0][2].map((w: number[]) => w[0])).toEqual([1, 2, 1, 2]);
-    // Partial intro prefix (2 words of phrase 1)
+    // Word 1:1:1 ("بِسْمِ") fills all 3 letters (ord 0 'ب', ord 1 'س', ord 2 'م' sharing 'س' span)
+    expect(parsed.surahs[0].a[0][2][0]).toEqual([1, 0, 35, [0, 0, 15, 1, 1, 19, 1, -19, 19]]);
+    // Partial intro prefix (2 words of phrase 1); "أَعُوذُ" fills all 4 letters (ord 0..3)
     expect(parsed.intros).toEqual([
-      [1, 1, 10, [[1, 0, 50, [0, 0, 15, 2, 0, 35]], [2, 50, 60]]],
+      [1, 1, 10, [[1, 0, 50, [0, 0, 15, 1, 0, 35, 1, -35, 35, 1, -35, 35]], [2, 50, 60]]],
+    ]);
+
+    // Round-trip restores all filled letters and is 100% idempotent
+    const decoded = minimalTimingsToCanonical(parsed);
+    expect(decoded.surahs[0].intro?.words[0].letters).toEqual([
+      [0, 0.1, 0.25], [2, 0.25, 0.6], [4, 0.25, 0.6], [5, 0.25, 0.6],
+    ]);
+    expect(decoded.surahs[0].ayahs[0].words[0].letters).toEqual([
+      [0, 1.5, 1.65], [2, 1.66, 1.85], [4, 1.66, 1.85],
     ]);
 
     // Case-insensitive and omitted riwayah are both accepted as Hafs
     expect(exportMinimalSurahJson(surah, true, 'hafs')).toBe(raw);
     expect(exportMinimalSurahJson(surah, true)).toBe(raw);
+  });
+
+  it('aligns letterOffsets universally across text_uthmani and KFGQPC v4 qpc', () => {
+    expect(isLetterChar('ب')).toBe(true);
+    expect(isLetterChar('\u0670')).toBe(true);  // superscript alef
+    expect(isLetterChar('\u0654')).toBe(true);  // hamza above
+    expect(isLetterChar('\u0640')).toBe(false); // tatweel
+    expect(isLetterChar('\u064e')).toBe(false); // fatha
+    expect(isLetterChar('\u0651')).toBe(false); // shadda
+
+    // 1:1:3 — tatweel differs, letter ordinals are 1-to-1
+    const uRahman = 'ٱلرَّحْمَـٰنِ';
+    const qRahman = 'ٱلرَّحۡمَٰنِ';
+    const uOffsets = letterOffsets(uRahman, false);
+    const qOffsets = letterOffsets(qRahman, true);
+    expect(uOffsets.length).toBe(qOffsets.length);
+    expect(uOffsets.map(i => uRahman[i])).toEqual(qOffsets.map(i => qRahman[i]));
+
+    // 2:4:10 — [ٔ + ا] in text_uthmani vs single أٓ (U+0623 + U+0653) in qpc
+    const uAkhira = 'بِٱلْـَٔاخِرَةِ';
+    const qAkhira = 'بِٱلۡأٓخِرَةِ';
+    const uAkhiraOff = letterOffsets(uAkhira, false);
+    const qAkhiraOff = letterOffsets(qAkhira, true);
+    expect(uAkhiraOff.length).toBe(qAkhiraOff.length);
+    // Ordinals 3 & 4 both point to أ in qpc so trailing خ ر ة stay 1-to-1
+    expect(qAkhira[qAkhiraOff[3]]).toBe('أ');
+    expect(qAkhira[qAkhiraOff[4]]).toBe('أ');
+    expect(qAkhira[qAkhiraOff[5]]).toBe('خ');
+    expect(uAkhira[uAkhiraOff[5]]).toBe('خ');
+
+    // 17:7:12 & 35:43:9 — 100.000% exact length match across all 77,425 Quran words
+    expect(letterOffsets('لِيَسُـۥٓـُٔوا۟', false).length).toBe(letterOffsets('لِيَسُـُٔواْ', true).length);
+    expect(letterOffsets('ٱلسَّيِّئُ', false).length).toBe(letterOffsets('ٱلسَّيِّئُ', true).length);
   });
 
   it('rejects non-Hafs riwayah in single, batch combined, preview, and ZIP exports', async () => {

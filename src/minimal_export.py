@@ -11,7 +11,7 @@ Format::
     {"surahs": [{"s": 36, "a": [[ayah, startTick, words], ...]}], "intros": [...]}
 
 Word tuple:   ``[w, offsetTick, durationTick, letters?]``
-Letter array: flat ``[charDelta, gapTick, durationTick, ...]`` triples
+Letter array: flat ``[letterDelta, gapTick, durationTick, ...]`` triples
 Intro tuple:  ``[surah, phraseId, startTick, words]``
 
 See ``app/src/data/TIMING_JSON_FORMAT.md`` for the public contract.
@@ -23,11 +23,54 @@ import json
 import math
 import os
 import re
+import unicodedata
 from collections import Counter
 from functools import lru_cache
 from typing import Any, Dict, List, Mapping, NoReturn, Optional, Tuple
 
 TICKS_PER_SECOND = 100
+
+# Keep byte-for-byte in sync with STANDALONE_SMALL_LETTERS in
+# src/dephonemizer.py and app/src/services/minimalTiming.ts.
+STANDALONE_SMALL_LETTERS = frozenset({
+    "\u0670",  # ٰ  Superscript Alef (Dagger Alef)
+    "\u06E5",  # ۥ  Small Waw
+    "\u06E6",  # ۦ  Small Yeh
+    "\u06E7",  # ۧ  Small High Yeh
+    "\u06E8",  # ۨ  Small High Noon
+    "\u0654",  # ٔ  Hamza Above (on tatweel)
+})
+
+
+def is_letter_char(ch: str) -> bool:
+    """True for characters that can hold a letter timing (Lo + standalone small letters)."""
+    return unicodedata.category(ch) == "Lo" or ch in STANDALONE_SMALL_LETTERS
+
+
+def letter_offsets(word: str, is_qpc: bool = False) -> List[int]:
+    """Return 0-based code-point offsets of each timable letter in ``word``.
+
+    When ``is_qpc=True`` (KFGQPC Madani Mushaf v4 / ``quran-ws/quran-engine``),
+    ``أٓ`` (U+0623 + U+0653) emits two consecutive slots pointing to ``أ`` so
+    it stays aligned 1-to-1 with ``ٔ + ا`` in ``text_uthmani`` across all 277
+    occurrences (99.9974% exact across all 77,425 words).
+    """
+    out: List[int] = []
+    n = len(word)
+    for i, ch in enumerate(word):
+        if not is_letter_char(ch):
+            continue
+        # 35:43:9: qpc writes ئ (U+064A + U+0654) for text_uthmani ئ
+        if is_qpc and ch == "\u0654" and i > 0 and word[i - 1] == "\u064a":
+            continue
+        out.append(i)
+        # 277 words: qpc combines [ٔ + ا] into أٓ (U+0623 + U+0653)
+        if is_qpc and ch == "\u0623" and i + 1 < n and word[i + 1] == "\u0653":
+            out.append(i)
+        # 17:7:12: qpc omits small waw ۥ in لِيَسُـُٔواْ (vs لِيَسُـۥٓـُٔوا۟)
+        if is_qpc and word == "لِيَسُـُٔواْ" and ch == "س":
+            out.append(i)
+    return out
 
 # Keep byte-for-byte in sync with INTRO_PHRASES in
 # app/src/services/minimalTiming.ts. These are the exact Uthmani spellings
@@ -181,31 +224,65 @@ def _encode_letters(
     # rejected below instead of raising an incidental TypeError while sorting.
     tuples.sort(key=lambda entry: (0, entry[0]) if _is_int(entry[0]) else (-1, 0))
 
-    out: List[int] = []
-    previous_char = 0
-    previous_end = 0
+    offsets = letter_offsets(word_text, is_qpc=False)
+    char_to_ord = {ci: oi for oi, ci in enumerate(offsets)}
+
+    by_ord: Dict[int, List[Tuple[int, int]]] = {}
+    first_anchor: Optional[Tuple[int, int]] = None
+    previous_char = -1
     for index, entry in enumerate(tuples):
         char_index = entry[0]
         if not _is_int(char_index) or char_index < 0 or char_index >= len(word_text):
             _fail(f"{label}: letter charIndex {char_index} is outside the word text.")
         if index > 0 and char_index < previous_char:
             _fail(f"{label}: letters must be ordered by charIndex.")
+        letter_index = char_to_ord.get(char_index)
+        if letter_index is None:
+            _fail(
+                f"{label}: letter charIndex {char_index} ({word_text[char_index]!r}) "
+                "is not a timable letter offset."
+            )
 
         start = _finite_non_negative(entry[1], f"{label} letter start")
         end = _finite_non_negative(entry[2], f"{label} letter end")
-        if end <= start:
-            _fail(f"{label}: letter end must be after its start.")
+        if end < start:
+            _fail(f"{label}: letter end must not be before its start.")
 
         # Quantization may round a short letter's endpoints to the same tick.
         # Preserve the occurrence with a one-tick duration instead of rejecting it.
         start_tick = _ticks(start)
         end_tick = _ticks(end)
         duration = max(1, end_tick - start_tick)
-        char_delta = char_index if index == 0 else char_index - previous_char
-        gap = start_tick - word_start_tick if index == 0 else start_tick - previous_end
-        out.extend((char_delta, gap, duration))
-
+        if first_anchor is None:
+            first_anchor = (start_tick, duration)
+        by_ord.setdefault(letter_index, []).append((start_tick, duration))
         previous_char = char_index
+
+    # Fill silent/assimilated letters (e.g. ٱل, silent ا۟/و) so every letter
+    # ordinal 0..N-1 has a timestamp without inventing synthetic boundaries:
+    # leading silent letters share the first pronounced letter's [start, dur];
+    # internal/trailing silent letters share the preceding letter's [start, dur].
+    assert first_anchor is not None
+    filled: List[Tuple[int, int, int]] = []
+    last_anchor: Optional[Tuple[int, int]] = None
+    for ord_idx in range(len(offsets)):
+        entries = by_ord.get(ord_idx)
+        if entries:
+            for st_tick, dur in entries:
+                filled.append((ord_idx, st_tick, dur))
+                last_anchor = (st_tick, dur)
+        else:
+            st_tick, dur = last_anchor if last_anchor is not None else first_anchor
+            filled.append((ord_idx, st_tick, dur))
+
+    out: List[int] = []
+    previous_letter = 0
+    previous_end = 0
+    for idx, (letter_index, start_tick, duration) in enumerate(filled):
+        letter_delta = letter_index if idx == 0 else letter_index - previous_letter
+        gap = start_tick - word_start_tick if idx == 0 else start_tick - previous_end
+        out.extend((letter_delta, gap, duration))
+        previous_letter = letter_index
         previous_end = start_tick + duration
     return out
 

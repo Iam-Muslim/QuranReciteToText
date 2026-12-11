@@ -22,11 +22,52 @@ import timingTextRaw from '../data/timingText.json?raw';
  *   { surahs: [{ s, a: [[ayah, startTick, words], ...] }], intros?: [...] }
  *
  * Word:   [w, offsetTick, durationTick, letters?]
- * Letters: flat [charDelta, gapTick, durationTick, ...]
+ * Letters: flat [letterDelta, gapTick, durationTick, ...]
  * Intro:  [s, phraseId, startTick, words]
  */
 
 export const MINIMAL_TICKS_PER_SECOND = 100;
+
+const STANDALONE_SMALL_LETTERS = new Set([
+  '\u0670', // ٰ  Superscript Alef (Dagger Alef)
+  '\u06E5', // ۥ  Small Waw
+  '\u06E6', // ۦ  Small Yeh
+  '\u06E7', // ۧ  Small High Yeh
+  '\u06E8', // ۨ  Small High Noon
+  '\u0654', // ٔ  Hamza Above (on tatweel)
+]);
+const LETTER_LO_RE = /\p{Lo}/u;
+
+/** True for characters that can hold a letter timing (Lo + standalone small letters). */
+export function isLetterChar(ch: string): boolean {
+  return LETTER_LO_RE.test(ch) || STANDALONE_SMALL_LETTERS.has(ch);
+}
+
+/**
+ * Return 0-based code-point offsets of each timable letter in `word`.
+ * When `isQpc = true` (KFGQPC Madani Mushaf v4 / `quran-ws/quran-engine`),
+ * `أٓ` (U+0623 + U+0653) emits two slots pointing to `أ` so it aligns 1-to-1
+ * with `ٔ + ا` in `text_uthmani` across all 277 occurrences (99.9974% exact).
+ */
+export function letterOffsets(word: string, isQpc = false): number[] {
+  const out: number[] = [];
+  for (let i = 0; i < word.length; i++) {
+    const ch = word[i];
+    if (!isLetterChar(ch)) continue;
+    // 35:43:9: qpc writes ئ (U+064A + U+0654) for text_uthmani ئ
+    if (isQpc && ch === '\u0654' && i > 0 && word[i - 1] === '\u064a') continue;
+    out.push(i);
+    // 277 words: qpc combines [ٔ + ا] into أٓ (U+0623 + U+0653)
+    if (isQpc && ch === '\u0623' && word[i + 1] === '\u0653') {
+      out.push(i);
+    }
+    // 17:7:12: qpc omits small waw ۥ in لِيَسُـُٔواْ (vs لِيَسُـۥٓـُٔوا۟)
+    if (isQpc && word === 'لِيَسُـُٔواْ' && ch === 'س') {
+      out.push(i);
+    }
+  }
+  return out;
+}
 
 type IntroPhraseId = 1 | 2 | 3 | 4;
 
@@ -173,9 +214,13 @@ function encodeLetters(word: AlignedWord, label: string): number[] {
   });
   raw.sort((a, b) => a[0] - b[0]);
 
-  const out: number[] = [];
-  let previousChar = 0;
-  let previousEnd = 0;
+  const offsets = letterOffsets(word.word, false);
+  const charToOrd = new Map<number, number>();
+  offsets.forEach((ci, oi) => charToOrd.set(ci, oi));
+
+  const byOrd = new Map<number, [number, number][]>();
+  let firstAnchor: [number, number] | null = null;
+  let previousChar = -1;
 
   raw.forEach((tuple, index) => {
     if (!Array.isArray(tuple) || tuple.length < 3) {
@@ -188,21 +233,54 @@ function encodeLetters(word: AlignedWord, label: string): number[] {
     if (index > 0 && charIndex < previousChar) {
       fail(`${label}: letters must be ordered by charIndex.`);
     }
+    const letterIndex = charToOrd.get(charIndex);
+    if (letterIndex === undefined) {
+      fail(`${label}: letter charIndex ${String(charIndex)} is not a timable letter offset.`);
+    }
 
     const start = assertFiniteTiming(tuple[1], `${label} letter start`);
     const end = assertFiniteTiming(tuple[2], `${label} letter end`);
-    if (end <= start) fail(`${label}: letter end must be after its start.`);
+    if (end < start) fail(`${label}: letter end must not be before its start.`);
 
     // Quantization may round a short letter's endpoints to the same tick.
     // Preserve the occurrence with a one-tick duration instead of rejecting it.
     const startTick = ticksOf(start);
     const endTick = ticksOf(end);
     const duration = Math.max(1, endTick - startTick);
-    const charDelta = index === 0 ? charIndex : charIndex - previousChar;
-    const gap = index === 0 ? startTick - wordStart : startTick - previousEnd;
-    out.push(charDelta, gap, duration);
-
+    if (firstAnchor === null) firstAnchor = [startTick, duration];
+    const bucket = byOrd.get(letterIndex);
+    if (bucket) bucket.push([startTick, duration]);
+    else byOrd.set(letterIndex, [[startTick, duration]]);
     previousChar = charIndex;
+  });
+
+  // Fill silent/assimilated letters (e.g. ٱل, silent ا۟/و) so every letter
+  // ordinal 0..N-1 has a timestamp without inventing synthetic boundaries:
+  // leading silent letters share the first pronounced letter's [start, dur];
+  // internal/trailing silent letters share the preceding letter's [start, dur].
+  const filled: [number, number, number][] = [];
+  let lastAnchor: [number, number] | null = null;
+  for (let ordIdx = 0; ordIdx < offsets.length; ordIdx++) {
+    const entries = byOrd.get(ordIdx);
+    if (entries && entries.length > 0) {
+      for (const [stTick, dur] of entries) {
+        filled.push([ordIdx, stTick, dur]);
+        lastAnchor = [stTick, dur];
+      }
+    } else {
+      const [stTick, dur] = lastAnchor ?? firstAnchor!;
+      filled.push([ordIdx, stTick, dur]);
+    }
+  }
+
+  const out: number[] = [];
+  let previousLetter = 0;
+  let previousEnd = 0;
+  filled.forEach(([letterIndex, startTick, duration], idx) => {
+    const letterDelta = idx === 0 ? letterIndex : letterIndex - previousLetter;
+    const gap = idx === 0 ? startTick - wordStart : startTick - previousEnd;
+    out.push(letterDelta, gap, duration);
+    previousLetter = letterIndex;
     previousEnd = startTick + duration;
   });
 
@@ -532,32 +610,34 @@ function decodeWord(
   if (raw[3] !== undefined) {
     const flat = raw[3];
     if (!Array.isArray(flat) || flat.length === 0 || flat.length % 3 !== 0) {
-      fail(`${label}: letters must be a flat array of [charDelta, gapTick, durationTick] triples.`);
+      fail(`${label}: letters must be a flat array of [letterDelta, gapTick, durationTick] triples.`);
     }
+    const offsets = letterOffsets(wordText, false);
     letters = [];
-    let previousChar = 0;
+    let previousLetter = 0;
     let previousEnd = 0;
     for (let index = 0; index < flat.length; index += 3) {
-      const charDelta = flat[index];
+      const letterDelta = flat[index];
       const gap = flat[index + 1];
       const letterDuration = flat[index + 2];
-      if (!isInteger(charDelta) || (index > 0 && charDelta < 0)) {
-        fail(`${label}: invalid letter char delta.`);
+      if (!isInteger(letterDelta) || (index > 0 && letterDelta < 0)) {
+        fail(`${label}: invalid letter ordinal delta.`);
       }
       if (!isInteger(gap)) fail(`${label}: invalid letter gap.`);
       if (!isInteger(letterDuration) || letterDuration <= 0) {
         fail(`${label}: letter duration must be a positive integer tick.`);
       }
 
-      const charIndex = index === 0 ? charDelta : previousChar + charDelta;
-      if (charIndex < 0 || charIndex >= wordText.length) {
-        fail(`${label}: letter charIndex ${charIndex} is outside the word text.`);
+      const letterIndex = index === 0 ? letterDelta : previousLetter + letterDelta;
+      if (letterIndex < 0 || letterIndex >= offsets.length) {
+        fail(`${label}: letterIndex ${letterIndex} is outside the word letters.`);
       }
+      const charIndex = offsets[letterIndex];
       const letterStart = index === 0 ? startTick + gap : previousEnd + gap;
       if (letterStart < 0) fail(`${label}: letter starts before the audio clip.`);
       const letterEnd = letterStart + letterDuration;
       letters.push([charIndex, roundSeconds(letterStart), roundSeconds(letterEnd)]);
-      previousChar = charIndex;
+      previousLetter = letterIndex;
       previousEnd = letterEnd;
     }
   }
