@@ -183,7 +183,12 @@ describe('Minimal timing export (single, batch, zip) & parity', () => {
     ]);
 
     // Round-trip restores all filled letters and is 100% idempotent
-    const decoded = minimalTimingsToCanonical(parsed);
+    const decoded = minimalTimingsToCanonical(parsed) as {
+      surahs: Array<{
+        intro?: { words: Array<{ letters?: Array<[number, number, number]> }> };
+        ayahs: Array<{ words: Array<{ letters?: Array<[number, number, number]> }> }>;
+      }>;
+    };
     expect(decoded.surahs[0].intro?.words[0].letters).toEqual([
       [0, 0.1, 0.25], [2, 0.25, 0.6], [4, 0.25, 0.6], [5, 0.25, 0.6],
     ]);
@@ -196,7 +201,7 @@ describe('Minimal timing export (single, batch, zip) & parity', () => {
     expect(exportMinimalSurahJson(surah, true)).toBe(raw);
   });
 
-  it('aligns letterOffsets universally across text_uthmani and KFGQPC v4 qpc', () => {
+  it('aligns letterOffsets 1-to-1 across text_uthmani and KFGQPC v4 qpc', () => {
     expect(isLetterChar('ب')).toBe(true);
     expect(isLetterChar('\u0670')).toBe(true);  // superscript alef
     expect(isLetterChar('\u0654')).toBe(true);  // hamza above

@@ -1,6 +1,6 @@
 [package]
 name = "quran-recite2text"
-version = "1.2.1"
+version = "2.2.0"
 description = "Quran Recite2Text - Interactive Recitation Alignment Studio"
 edition = "2021"
 
