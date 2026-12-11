@@ -77,18 +77,31 @@ jobs:
       - name: Download and extract ffmpeg and ffprobe (Windows)
         if: matrix.os == 'windows-latest'
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $ErrorActionPreference = "Stop"
           $binDir = "app/src-tauri/binaries"
           New-Item -ItemType Directory -Path $binDir -Force | Out-Null
 
-          $ffmpegArchive = "ffmpeg.zip"
-          curl.exe -fSL --retry 5 --retry-delay 5 -o $ffmpegArchive "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip"
-          if ($LASTEXITCODE -ne 0) { throw "Failed to download Windows FFmpeg zip" }
+          # Fetch Gyan's official essentials build directly from GitHub (GyanD/codexffmpeg)
+          # Avoids gyan.dev Cloudflare blocks while keeping the small ~68 MB Windows installer size.
+          $rel = gh api repos/GyanD/codexffmpeg/releases/latest | ConvertFrom-Json
+          $asset = $rel.assets | Where-Object { $_.name -like "*-essentials_build.7z" } | Select-Object -First 1
+          if (-not $asset) { throw "Could not find essentials_build.7z in GyanD/codexffmpeg latest release" }
+
+          $ffmpegArchive = "ffmpeg.7z"
+          curl.exe -fSL --retry 5 --retry-delay 5 -o $ffmpegArchive $asset.browser_download_url
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download $($asset.name)" }
 
           $extractDir = "ffmpeg-extracted"
           if (Test-Path $extractDir) { Remove-Item -Recurse -Force $extractDir }
-          Expand-Archive -Path $ffmpegArchive -DestinationPath $extractDir -Force
+          New-Item -ItemType Directory -Path $extractDir -Force | Out-Null
+
+          $sevenZip = (Get-Command 7z -ErrorAction SilentlyContinue).Source
+          if (-not $sevenZip) { throw "7z not found on runner" }
+          & $sevenZip x $ffmpegArchive "-o$extractDir" -y
+          if ($LASTEXITCODE -ne 0) { throw "7z extraction failed" }
 
           $ffmpegBin = Get-ChildItem -Path $extractDir -Recurse -File -Filter "ffmpeg.exe" | Select-Object -First 1
           $ffprobeBin = Get-ChildItem -Path $extractDir -Recurse -File -Filter "ffprobe.exe" | Select-Object -First 1
