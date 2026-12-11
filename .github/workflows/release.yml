@@ -78,26 +78,26 @@ jobs:
         if: matrix.os == 'windows-latest'
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           $binDir = "app/src-tauri/binaries"
           New-Item -ItemType Directory -Path $binDir -Force | Out-Null
 
-          $ffmpegArchive = "ffmpeg.7z"
-          curl.exe -L -o $ffmpegArchive "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.7z"
+          $ffmpegArchive = "ffmpeg.zip"
+          curl.exe -fSL --retry 5 --retry-delay 5 -o $ffmpegArchive "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip"
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download Windows FFmpeg zip" }
 
           $extractDir = "ffmpeg-extracted"
           if (Test-Path $extractDir) { Remove-Item -Recurse -Force $extractDir }
-          New-Item -ItemType Directory -Path $extractDir -Force | Out-Null
+          Expand-Archive -Path $ffmpegArchive -DestinationPath $extractDir -Force
 
-          $sevenZip = (Get-Command 7z -ErrorAction SilentlyContinue).Source
-          if (-not $sevenZip) {
-            curl.exe -L -o 7zr.exe "https://www.7-zip.org/a/7zr.exe"
-            $sevenZip = (Resolve-Path ".\7zr.exe").Path
+          $ffmpegBin = Get-ChildItem -Path $extractDir -Recurse -File -Filter "ffmpeg.exe" | Select-Object -First 1
+          $ffprobeBin = Get-ChildItem -Path $extractDir -Recurse -File -Filter "ffprobe.exe" | Select-Object -First 1
+          if (-not $ffmpegBin -or -not $ffprobeBin) {
+            throw "Unable to find ffmpeg.exe / ffprobe.exe in extracted archive"
           }
-          & $sevenZip x $ffmpegArchive "-o$extractDir" -y
-
-          $rootDir = Get-ChildItem -Directory -Path $extractDir | Select-Object -First 1
-          Copy-Item -Path (Join-Path $rootDir.FullName "bin/ffmpeg.exe") -Destination $binDir -Force
-          Copy-Item -Path (Join-Path $rootDir.FullName "bin/ffprobe.exe") -Destination $binDir -Force
+          Copy-Item -Path $ffmpegBin.FullName -Destination (Join-Path $binDir "ffmpeg.exe") -Force
+          Copy-Item -Path $ffprobeBin.FullName -Destination (Join-Path $binDir "ffprobe.exe") -Force
+          Get-Item (Join-Path $binDir "ffmpeg.exe"), (Join-Path $binDir "ffprobe.exe")
 
       # ─── Linux binary & library setup ───
       - name: Install Linux build dependencies
@@ -113,7 +113,7 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: |
           mkdir -p app/src-tauri/binaries
-          curl -L -o ffmpeg.tar.xz "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz"
+          curl -fSL --retry 5 --retry-delay 5 -o ffmpeg.tar.xz "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz"
           rm -rf ffmpeg-extracted
           mkdir ffmpeg-extracted
           tar -xJf ffmpeg.tar.xz -C ffmpeg-extracted

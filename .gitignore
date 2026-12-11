@@ -1,6 +1,7 @@
 # Ignore ONNX models
 *.onnx
 data/onnx/*.onnx
+!silero_vad_half.onnx
 
 # Ignore python caches
 __pycache__/
