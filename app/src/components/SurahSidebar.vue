@@ -9,7 +9,7 @@
         </span>
       </div>
       <div class="header-actions">
-        <button class="btn-icon add-btn" @click="$emit('add-surah')" title="Align New Recitation Audio (Ctrl+Shift+A)">
+        <button class="btn-icon add-btn" @click="$emit('add-surah')" :title="isTauri ? 'Align New Recitation Audio (Ctrl+Shift+A)' : 'Import Recitation Timings'">
           <Plus :size="13" />
         </button>
         <button class="export-labeled-btn" @click="$emit('export')" title="Export Subtitles & Audio">
@@ -412,8 +412,7 @@ function confirmDelete() {
     opacity: 0.65;
   }
 }
-.btn-remove:hover,
-.btn-remove.armed {
+.btn-remove:hover {
   color: var(--ruby-primary);
   background: var(--ruby-bg);
   opacity: 1;

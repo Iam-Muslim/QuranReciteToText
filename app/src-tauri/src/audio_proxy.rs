@@ -673,30 +673,39 @@ async fn stream_chunk_into_flight(
         }
     }
 
-    let snapshot = {
+    let full_bytes = {
         let guard = flight.state.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.data.len() == expected_len {
-            Some(guard.data.clone())
-        } else {
-            None
-        }
+        complete_chunk_bytes(&guard.data, expected_len)?
     };
 
-    if let Some(full_bytes) = snapshot {
-        let _ = tokio::fs::create_dir_all(item_dir).await;
-        let tmp = item_dir.join(format!(
-            "{}.tmp",
-            chunk_path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("chunk")
-        ));
-        if tokio::fs::write(&tmp, &full_bytes).await.is_ok() {
-            let _ = tokio::fs::rename(&tmp, chunk_path).await;
-        }
+    let _ = tokio::fs::create_dir_all(item_dir).await;
+    let tmp = item_dir.join(format!(
+        "{}.tmp",
+        chunk_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("chunk")
+    ));
+    if tokio::fs::write(&tmp, &full_bytes).await.is_ok() {
+        let _ = tokio::fs::rename(&tmp, chunk_path).await;
     }
 
     Ok(())
+}
+
+/// A connection dropped by the server ends the stream without an error, so the
+/// length is the only proof that a chunk is whole. Reporting a short chunk as
+/// finished would leave the player waiting for bytes that never arrive; an error
+/// closes the connection and lets the player ask for the range again.
+fn complete_chunk_bytes(data: &[u8], expected_len: usize) -> Result<Vec<u8>, String> {
+    if data.len() != expected_len {
+        return Err(format!(
+            "Upstream closed the connection early ({} of {} bytes)",
+            data.len(),
+            expected_len
+        ));
+    }
+    Ok(data.to_vec())
 }
 
 async fn await_flight_complete(flight: &InFlightChunk) -> Result<Vec<u8>, String> {
@@ -1047,6 +1056,13 @@ async fn write_simple_status<W: tokio::io::AsyncWrite + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_a_chunk_cut_short_by_the_server() {
+        assert_eq!(complete_chunk_bytes(&[1, 2, 3], 3), Ok(vec![1, 2, 3]));
+        assert!(complete_chunk_bytes(&[1, 2], 3).is_err());
+        assert!(complete_chunk_bytes(&[], 3).is_err());
+    }
 
     #[test]
     fn parses_open_and_bounded_ranges() {

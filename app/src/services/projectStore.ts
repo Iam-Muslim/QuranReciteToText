@@ -3,7 +3,6 @@ import type {
   AlignerProject,
   SurahItem,
   AyahItem,
-  AyahSegment,
   TimelineSegmentItem,
   AlignedWord,
   ConfidenceIssue,
@@ -36,17 +35,24 @@ function readStoredFontSize(): number {
   }
 }
 
-const EMPTY_PROJECT: AlignerProject = {
-  project_name: 'مشروع جديد',
-  app_version: '2.0.0',
-  created_at: new Date().toISOString(),
-  updated_at: new Date().toISOString(),
-  settings: {
-    snapping_tolerance_ms: 25,
-    auto_save_interval_s: 30,
-  },
-  surahs: [],
-};
+/**
+ * A new object with its own dates every time. `created_at` tells two projects
+ * with the same name apart in the browser vault, so it must never be shared.
+ */
+function createEmptyProject(): AlignerProject {
+  const now = new Date().toISOString();
+  return {
+    project_name: 'مشروع جديد',
+    app_version: '2.0.0',
+    created_at: now,
+    updated_at: now,
+    settings: {
+      snapping_tolerance_ms: 25,
+      auto_save_interval_s: 30,
+    },
+    surahs: [],
+  };
+}
 
 import {
   getAudioStreamUrl,
@@ -59,7 +65,7 @@ import {
   deleteProject,
   duplicateProject
 } from './api';
-import { vaultSave, vaultLoad, vaultDelete, vaultDuplicate, persistProjectAudio, safeProjectFileName, uniqueVaultFileName, vaultList } from './projectVault';
+import { vaultSave, vaultLoad, vaultDelete, vaultDuplicate, persistProjectAudio, rememberStoredAudio, safeProjectFileName, uniqueVaultFileName, vaultList } from './projectVault';
 import { auditSurah, hasCanonicalPhonemeMap, loadCanonicalPhonemes } from './auditorEngine';
 import { hasTimedLetterTimings } from './arabicText';
 import { Quran } from './Quran';
@@ -70,9 +76,19 @@ import type { Ref } from 'vue';
 
 export { getAudioStreamUrl };
 
+export function countAlignedWords(surahs: SurahItem[]): number {
+  let count = 0;
+  for (const surah of surahs) {
+    for (const ayah of surah.ayahs) {
+      for (const segment of ayah.segments) count += segment.words.length;
+    }
+  }
+  return count;
+}
+
 class ProjectStore {
   // Main Project Document (Starts empty, 0 demo surahs)
-  public project = reactive<AlignerProject>(JSON.parse(JSON.stringify(EMPTY_PROJECT)));
+  public project = reactive<AlignerProject>(createEmptyProject());
 
   // Global View Tab ('projects' or 'studio')
   public currentTab = ref<'projects' | 'studio'>('projects');
@@ -111,6 +127,8 @@ class ProjectStore {
    * `currentTime` is published at display rate.
    */
   public latestPlaybackTime = 0;
+  /** Called on every playhead move, also those too small for `currentTime`. */
+  public onPlayheadMoved: (() => void) | null = null;
   public currentKaraokeLocation = ref<string | null>(null);
   /**
    * Word under the playhead, cached so the animation loop never filters the
@@ -127,8 +145,6 @@ class ProjectStore {
 
   /** Imported timings JSON without audio: which surahs still need a recitation file. */
   public audioPrompt = ref<{ label: string; surahNumbers: number[] } | null>(null);
-  public volume = ref<number>(1.0);
-  public isMuted = ref<boolean>(false);
 
   // UI & View Mode States
   public viewMode = ref<StudioViewMode>('letter_inspector');
@@ -136,7 +152,6 @@ class ProjectStore {
   public autoScrollMushaf = ref<boolean>(true);
   public issuesDrawerOpen = ref<boolean>(false);
   public sidebarCollapsed = ref<boolean>(false);
-  public isAuditing = ref<boolean>(true);
   public resolvedIssueIds = ref<Set<string>>(new Set());
 
   // Typography Sizing
@@ -197,20 +212,56 @@ class ProjectStore {
     this.autosave.markDirty();
   }
 
-  public clearScheduledAutosave(): void {
-    this.autosave.clearDebounce();
-  }
-
   public async flushAutosave(): Promise<void> {
     await this.autosave.flush();
+  }
+
+  /**
+   * Runs a file operation after every save requested so far, and holds later
+   * saves until it is done, so two writers never touch a project file at once.
+   */
+  private runAfterSaves<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.saveChain.then(task);
+    this.saveChain = run.then(() => true, () => false);
+    return run;
   }
 
   public saveActiveProject(): Promise<boolean> {
     // Serialized: a save requested while another runs waits for it instead of
     // being dropped, so the last edit set always reaches disk.
-    const run = this.saveChain.then(() => this.performSave());
-    this.saveChain = run.catch(() => false);
-    return run;
+    const requestedEpoch = this.documentEpoch;
+    return this.runAfterSaves(async () => {
+      // The project this save was for was closed or deleted while it waited;
+      // the one open now has nothing to save.
+      if (this.documentEpoch !== requestedEpoch && !this.isDirty.value) return true;
+      return this.performSave();
+    });
+  }
+
+  /**
+   * Finishes saving the open project. Called before another project replaces it
+   * and before its file is read again, so the last edits are never lost.
+   */
+  public async settlePendingEdits(): Promise<void> {
+    await this.saveChain;
+    if (!this.isDirty.value) return;
+    if (!this.project.file_name && !this.project.surahs?.length) return;
+    const saved = await this.saveActiveProject().catch(() => false);
+    if (!saved) console.warn('The open project could not be saved before continuing.');
+  }
+
+  /**
+   * Last save before the app goes away (window closed, update installed). Never
+   * fails and never takes longer than `limitMs`, so the app can always close.
+   */
+  public async settleBeforeExit(limitMs = 10_000): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const limit = new Promise<void>(resolve => { timer = setTimeout(resolve, limitMs); });
+    const settled = this.settlePendingEdits().catch(error => {
+      console.error('Could not save before closing:', error);
+    });
+    await Promise.race([settled, limit]);
+    clearTimeout(timer);
   }
 
   private async performSave(): Promise<boolean> {
@@ -219,6 +270,8 @@ class ProjectStore {
     // captured before the first await, and the document epoch is re-checked
     // after each one, so one project can never be written into another's file.
     for (let attempt = 0; attempt < 2; attempt++) {
+      // The project changed during the first attempt and the new one is clean.
+      if (attempt > 0 && !this.isDirty.value) return true;
       if (!this.project?.project_name) return false;
       const epoch = this.documentEpoch;
       const snapshot = this.buildPersistentSnapshot();
@@ -266,6 +319,9 @@ class ProjectStore {
         this.isSaving.value = false;
       }
     }
+    // The project was switched twice while saving: never leave "saving" on screen.
+    this.saveStatus.value = this.isDirty.value ? 'unsaved' : 'saved';
+    if (this.isDirty.value) this.autosave.scheduleDebounced();
     return false;
   }
 
@@ -308,19 +364,6 @@ class ProjectStore {
   public activeAyah = computed<AyahItem | undefined>(() => {
     if (!this.activeSurah.value || this.activeAyahNumber.value === null) return undefined;
     return (this.activeSurah.value.ayahs || []).find(a => a.ayah === this.activeAyahNumber.value);
-  });
-
-  // Flat list of words in active Ayah (or intro)
-  public activeAyahWords = computed<AlignedWord[]>(() => {
-    if (!this.activeSurah.value) return [];
-    if (this.activeAyahNumber.value === null || this.activeAyahNumber.value === 0) {
-      if (this.activeSurah.value.intro && this.activeSurah.value.intro.words) {
-        return this.activeSurah.value.intro.words;
-      }
-    }
-    const a = this.activeAyah.value;
-    if (!a) return [];
-    return (a.segments || []).flatMap(s => s.words || []);
   });
 
   // Flat list of words in active Surah
@@ -488,6 +531,7 @@ class ProjectStore {
   // progress listeners never force a full re-render on every animation frame.
   public updateCurrentTime(t: number, force: boolean = false) {
     this.latestPlaybackTime = t;
+    this.onPlayheadMoved?.();
     // Fast path: still inside the cached word (no array scan).
     const cached = this.karaokeWord;
     if (cached && t >= cached.start && t <= cached.end) {
@@ -681,26 +725,6 @@ class ProjectStore {
     this.autosave.markDirty();
   }
 
-  public markIssueResolved(issueId: string, resolved: boolean = true) {
-    const nextSet = new Set(this.resolvedIssueIds.value);
-    if (resolved) {
-      nextSet.add(issueId);
-    } else {
-      nextSet.delete(issueId);
-    }
-    this.resolvedIssueIds.value = nextSet;
-    this.project.resolved_issue_ids = Array.from(nextSet);
-
-    const issue = this.issues.value.find(i => i.id === issueId);
-    if (issue) {
-      const word = this.findWordByLocation(issue.location, issue.timestamp);
-      if (word) {
-        word.is_verified = resolved;
-      }
-    }
-    this.autosave.markDirty();
-  }
-
   // Update State & History
   private recordHistory(action: HistoryAction) {
     this.undoStack.push(action);
@@ -742,7 +766,7 @@ class ProjectStore {
     this.autosave.markDirty();
   }
 
-  private clearHistory() {
+  public clearHistory() {
     this.undoStack = [];
     this.redoStack = [];
     this.updateHistoryFlags();
@@ -822,6 +846,7 @@ class ProjectStore {
   }
 
   public async fetchCloudSurahTimingsOnDemand(s: SurahItem) {
+    const epoch = this.documentEpoch;
     try {
       const repo = this.project.settings?.cloud_repo || '';
       const folder = this.project.settings?.cloud_folder || '';
@@ -844,6 +869,8 @@ class ProjectStore {
       if (res.ok) {
         const raw = await res.json();
         const { normalizeRawAyahsToStudio } = await import('./cloudDataset');
+        // Another project was opened while these timings were downloading.
+        if (this.documentEpoch !== epoch) return;
         const rawAyahsSource = Array.isArray(raw) ? raw : (raw.ayahs || raw.surahs?.[0]?.ayahs || []);
         s.ayahs = normalizeRawAyahsToStudio(rawAyahsSource, s.surah_number);
         if (Array.isArray(raw.peaks)) s.peaks = raw.peaks;
@@ -944,10 +971,24 @@ class ProjectStore {
     return closest;
   }
 
+  /**
+   * A stored waveform or embedded copy belongs to one recitation file. When the
+   * user picks a different file they must go, or the old waveform is drawn over
+   * the new audio and the old audio is exported.
+   */
+  private forgetReplacedAudio(surah: SurahItem, nextUrl: string): void {
+    const previousUrl = resolveAudioSourceUrl(surah);
+    if (!previousUrl || previousUrl === nextUrl) return;
+    delete surah.peaks;
+    delete surah.waveform_url;
+    delete surah.audio_embedded;
+  }
+
   public setLoadedAudio(filePath: string, url: string, duration?: number) {
     this.activeAudioFilePath.value = filePath;
     this.activeAudioUrl.value = url;
     if (this.activeSurah.value) {
+      this.forgetReplacedAudio(this.activeSurah.value, url);
       this.activeSurah.value.audio_file = filePath;
       this.activeSurah.value.audio_url = url;
       if (duration && duration > 0) {
@@ -987,6 +1028,7 @@ class ProjectStore {
   ): Promise<boolean> {
     const surah = this.project.surahs.find(s => s.surah_number === surahNumber);
     if (!surah || !audio.url) return false;
+    this.forgetReplacedAudio(surah, audio.url);
     surah.audio_url = audio.url;
     if (audio.path) surah.audio_file = audio.path;
     if (typeof audio.durationSeconds === 'number' && Number.isFinite(audio.durationSeconds) && audio.durationSeconds > 0) {
@@ -1046,19 +1088,44 @@ class ProjectStore {
     this.selectWord(nextIssue.location, true, nextIssue.timestamp);
   }
 
-  // History Commit on MouseUp for Shared Dividers (Prevents flood during mousemove)
+  /**
+   * Where the neighbouring segments stop a segment that reaches `time`. A
+   * segment that already touches it counts too: with a strict comparison the
+   * limit was gone after the first edit up to it, and the next edit passed
+   * through the neighbour. One millisecond covers the rounding of edits.
+   */
+  public previousSegmentEnd(segmentId: string, time: number): number {
+    let limit = 0;
+    for (const segment of this.activeSegments.value) {
+      if (segment.id !== segmentId && segment.end <= time + 0.001 && segment.end > limit) limit = segment.end;
+    }
+    return limit;
+  }
+
+  public nextSegmentStart(segmentId: string, time: number, audioEnd: number): number {
+    let limit = audioEnd;
+    for (const segment of this.activeSegments.value) {
+      if (segment.id !== segmentId && segment.start >= time - 0.001 && segment.start < limit) limit = segment.start;
+    }
+    return limit;
+  }
+
+  // History Commit on MouseUp for Shared Dividers (Prevents flood during mousemove).
+  // The drag marks the words as edited itself, so it passes what they were before.
   public recordDividerHistory(
     leftWord: AlignedWord,
     rightWord: AlignedWord,
     oldLeftEnd: number,
     oldRightStart: number,
-    newTime: number
+    newTime: number,
+    leftWasEdited: boolean | undefined,
+    rightWasEdited: boolean | undefined
   ) {
-    const apply = (timeVal: number) => {
-      leftWord.end = timeVal;
-      rightWord.start = timeVal;
-      leftWord.is_edited = true;
-      rightWord.is_edited = true;
+    const apply = (leftEnd: number, rightStart: number, leftEdited?: boolean, rightEdited?: boolean) => {
+      leftWord.end = leftEnd;
+      rightWord.start = rightStart;
+      leftWord.is_edited = leftEdited;
+      rightWord.is_edited = rightEdited;
       this.updateAyahBounds(leftWord.location);
       this.updateAyahBounds(rightWord.location);
     };
@@ -1066,13 +1133,8 @@ class ProjectStore {
     this.recordHistory({
       description: `Adjusted divider between "${leftWord.word}" and "${rightWord.word}" to ${newTime.toFixed(2)}s`,
       timestamp: Date.now(),
-      undo: () => {
-        leftWord.end = oldLeftEnd;
-        rightWord.start = oldRightStart;
-        this.updateAyahBounds(leftWord.location);
-        this.updateAyahBounds(rightWord.location);
-      },
-      redo: () => apply(newTime),
+      undo: () => apply(oldLeftEnd, oldRightStart, leftWasEdited, rightWasEdited),
+      redo: () => apply(newTime, newTime, true, true),
     });
   }
 
@@ -1081,23 +1143,35 @@ class ProjectStore {
     word: AlignedWord,
     edge: 'start' | 'end',
     oldTime: number,
-    newTime: number
+    newTime: number,
+    wasEdited: boolean | undefined
   ) {
-    const apply = (timeVal: number) => {
-      if (edge === 'start') {
-        word.start = timeVal;
-      } else {
-        word.end = timeVal;
-      }
-      word.is_edited = true;
+    this.commitWordTime(
+      word, edge, oldTime, newTime, wasEdited,
+      `Adjusted ${edge} boundary of "${word.word}" to ${newTime.toFixed(2)}s`
+    );
+  }
+
+  /** Sets one edge of a word; undo also gives back its "edited" mark. */
+  private commitWordTime(
+    word: AlignedWord,
+    edge: 'start' | 'end',
+    oldTime: number,
+    newTime: number,
+    wasEdited: boolean | undefined,
+    description: string
+  ) {
+    const apply = (time: number, edited: boolean | undefined) => {
+      word[edge] = time;
+      word.is_edited = edited;
       this.updateAyahBounds(word.location);
     };
-
+    apply(newTime, true);
     this.recordHistory({
-      description: `Adjusted ${edge} boundary of "${word.word}" to ${newTime.toFixed(2)}s`,
+      description,
       timestamp: Date.now(),
-      undo: () => apply(oldTime),
-      redo: () => apply(newTime),
+      undo: () => apply(oldTime, wasEdited),
+      redo: () => apply(newTime, true),
     });
   }
 
@@ -1139,59 +1213,22 @@ class ProjectStore {
     const seg = this.findSegmentForWord(word);
     if (!seg) return;
 
-    const sWords = seg.words;
-    const wIdx = sWords.findIndex(w => w === word);
+    const wIdx = seg.words.findIndex(w => w === word);
     if (wIdx === -1) return;
 
-    // FIRST word of segment: Adjust start directly into preceding silence (NEVER merge with previous segment!)
-    if (wIdx === 0) {
-      let prevLimit = 0;
-      for (const s of this.activeSegments.value) {
-        if (s.id !== seg.id && s.end < oldStart) {
-          if (s.end > prevLimit) prevLimit = s.end;
-        }
-      }
-      const minTime = prevLimit;
-      const maxTime = word.end - 0.02; // minimum duration 20ms
-      const clampedStart = Math.max(minTime, Math.min(maxTime, Number(newStart.toFixed(3))));
-
-      const apply = (s: number) => {
-        word.start = s;
-        word.is_edited = true;
-        this.updateAyahBounds(word.location);
-      };
-
-      apply(clampedStart);
-
-      this.recordHistory({
-        description: `Adjusted segment start boundary of "${word.word}" to ${clampedStart}s`,
-        timestamp: Date.now(),
-        undo: () => apply(oldStart),
-        redo: () => apply(clampedStart),
-      });
-      return;
-    }
-
-    // INTERMEDIATE word within the SAME segment:
-    // Adjust start independently up to preceding word's end (zero gap-snapping, authentic aligner data)
-    const minTime = sWords[wIdx - 1].end;
-    const maxTime = word.end - 0.02;
+    // The FIRST word of a segment moves into the silence before it (NEVER into the previous segment!);
+    // any other word moves up to the end of the word before it (authentic aligner data, no gap-snapping).
+    const isFirst = wIdx === 0;
+    const minTime = isFirst ? this.previousSegmentEnd(seg.id, oldStart) : seg.words[wIdx - 1].end;
+    const maxTime = word.end - 0.02; // minimum duration 20ms
+    if (minTime > maxTime) return; // no room: never turn the word inside out
     const clampedStart = Math.max(minTime, Math.min(maxTime, Number(newStart.toFixed(3))));
+    if (clampedStart === oldStart) return; // already at the limit: nothing to undo
 
-    const apply = (s: number) => {
-      word.start = s;
-      word.is_edited = true;
-      this.updateAyahBounds(word.location);
-    };
-
-    apply(clampedStart);
-
-    this.recordHistory({
-      description: `Adjusted start boundary of "${word.word}" to ${clampedStart}s`,
-      timestamp: Date.now(),
-      undo: () => apply(oldStart),
-      redo: () => apply(clampedStart),
-    });
+    this.commitWordTime(
+      word, 'start', oldStart, clampedStart, word.is_edited,
+      `Adjusted ${isFirst ? 'segment ' : ''}start boundary of "${word.word}" to ${clampedStart}s`
+    );
   }
 
   // Adjust End Boundary of Word (Segment-aware: boundary words NEVER merge across segments!)
@@ -1203,148 +1240,23 @@ class ProjectStore {
     const seg = this.findSegmentForWord(word);
     if (!seg) return;
 
-    const sWords = seg.words;
-    const wIdx = sWords.findIndex(w => w === word);
+    const wIdx = seg.words.findIndex(w => w === word);
     if (wIdx === -1) return;
 
-    // LAST word of segment: Adjust end directly into following silence (NEVER merge with next segment!)
-    if (wIdx === sWords.length - 1) {
-      let nextLimit = this.activeSurah.value?.audio_duration_seconds || 999999;
-      for (const s of this.activeSegments.value) {
-        if (s.id !== seg.id && s.start > oldEnd) {
-          if (s.start < nextLimit) nextLimit = s.start;
-        }
-      }
-
-      const minTime = word.start + 0.02; // minimum duration 20ms
-      const maxTime = nextLimit;
-      const clampedEnd = Math.max(minTime, Math.min(maxTime, Number(newEnd.toFixed(3))));
-
-      const apply = (e: number) => {
-        word.end = e;
-        word.is_edited = true;
-        this.updateAyahBounds(word.location);
-      };
-
-      apply(clampedEnd);
-
-      this.recordHistory({
-        description: `Adjusted segment end boundary of "${word.word}" to ${clampedEnd}s`,
-        timestamp: Date.now(),
-        undo: () => apply(oldEnd),
-        redo: () => apply(clampedEnd),
-      });
-      return;
-    }
-
-    // INTERMEDIATE word within the SAME segment:
-    // Adjust end independently down to next word's start (zero gap-snapping, authentic aligner data)
-    const minTime = word.start + 0.02;
-    const maxTime = sWords[wIdx + 1].start;
+    // The LAST word of a segment moves into the silence after it (NEVER into the next segment!);
+    // any other word moves up to the start of the word after it.
+    const isLast = wIdx === seg.words.length - 1;
+    const minTime = word.start + 0.02; // minimum duration 20ms
+    const maxTime = isLast
+      ? this.nextSegmentStart(seg.id, oldEnd, this.activeSurah.value?.audio_duration_seconds || 999999)
+      : seg.words[wIdx + 1].start;
     const clampedEnd = Math.max(minTime, Math.min(maxTime, Number(newEnd.toFixed(3))));
+    if (clampedEnd === oldEnd) return;
 
-    const apply = (e: number) => {
-      word.end = e;
-      word.is_edited = true;
-      this.updateAyahBounds(word.location);
-    };
-
-    apply(clampedEnd);
-
-    this.recordHistory({
-      description: `Adjusted end boundary of "${word.word}" to ${clampedEnd}s`,
-      timestamp: Date.now(),
-      undo: () => apply(oldEnd),
-      redo: () => apply(clampedEnd),
-    });
-  }
-
-  // Segment Split (QuranCaption Pattern)
-  public splitSegmentAtWord(location: string) {
-    if (!this.activeSurah.value) return;
-    for (const ayah of this.activeSurah.value.ayahs) {
-      for (let sIdx = 0; sIdx < ayah.segments.length; sIdx++) {
-        const seg = ayah.segments[sIdx];
-        const wIdx = seg.words.findIndex(w => w.location === location);
-        if (wIdx > 0) {
-          const leftWords = seg.words.slice(0, wIdx);
-          const rightWords = seg.words.slice(wIdx);
-
-          const newSeg: AyahSegment = {
-            segment: ayah.segments.length + 1,
-            start: rightWords[0].start,
-            end: rightWords[rightWords.length - 1].end,
-            words: rightWords,
-            transcribed_text: rightWords.map(w => w.word).join(' '),
-          };
-
-          // apply/revert are self-contained: redo never records a new action,
-          // so the redo stack is preserved.
-          const apply = () => {
-            seg.words = leftWords;
-            seg.end = leftWords[leftWords.length - 1].end;
-            seg.transcribed_text = leftWords.map(w => w.word).join(' ');
-            if (!ayah.segments.includes(newSeg)) ayah.segments.splice(sIdx + 1, 0, newSeg);
-            this.updateAyahBounds(location);
-          };
-          const revert = () => {
-            seg.words = [...leftWords, ...rightWords];
-            seg.end = rightWords[rightWords.length - 1].end;
-            seg.transcribed_text = [...leftWords, ...rightWords].map(w => w.word).join(' ');
-            const currentIndex = ayah.segments.indexOf(newSeg);
-            if (currentIndex !== -1) ayah.segments.splice(currentIndex, 1);
-            this.updateAyahBounds(location);
-          };
-
-          apply();
-          this.recordHistory({
-            description: `Split segment in Ayah ${ayah.ayah} at word "${rightWords[0].word}"`,
-            timestamp: Date.now(),
-            undo: revert,
-            redo: apply,
-          });
-          return;
-        }
-      }
-    }
-  }
-
-  // Merge Adjacent Segments in Ayah (QuranCaption Pattern)
-  public mergeSegmentsInAyah(ayahNumber: number, segmentIndex: number) {
-    if (!this.activeSurah.value) return;
-    const ayah = this.activeSurah.value.ayahs.find(a => a.ayah === ayahNumber);
-    if (!ayah || segmentIndex < 0 || segmentIndex >= ayah.segments.length - 1) return;
-
-    const segA = ayah.segments[segmentIndex];
-    const segB = ayah.segments[segmentIndex + 1];
-
-    const backupWordsA = [...segA.words];
-    const backupEndA = segA.end;
-    const backupTextA = segA.transcribed_text;
-
-    const apply = () => {
-      segA.words = [...backupWordsA, ...segB.words];
-      segA.end = segB.end;
-      segA.transcribed_text = segA.words.map(w => w.word).join(' ');
-      const currentIndex = ayah.segments.indexOf(segB);
-      if (currentIndex !== -1) ayah.segments.splice(currentIndex, 1);
-      this.updateAyahBounds(segA.words[0].location);
-    };
-    const revert = () => {
-      segA.words = backupWordsA;
-      segA.end = backupEndA;
-      segA.transcribed_text = backupTextA;
-      if (!ayah.segments.includes(segB)) ayah.segments.splice(segmentIndex + 1, 0, segB);
-      this.updateAyahBounds(segA.words[0].location);
-    };
-
-    apply();
-    this.recordHistory({
-      description: `Merged segments in Ayah ${ayah.ayah}`,
-      timestamp: Date.now(),
-      undo: revert,
-      redo: apply,
-    });
+    this.commitWordTime(
+      word, 'end', oldEnd, clampedEnd, word.is_edited,
+      `Adjusted ${isLast ? 'segment ' : ''}end boundary of "${word.word}" to ${clampedEnd}s`
+    );
   }
 
   public nudgeWord(target: AlignedWord | string, deltaSeconds: number, edge: 'start' | 'end' | 'both' = 'both') {
@@ -1375,6 +1287,7 @@ class ProjectStore {
           const original = seg.words[idx];
           const midTime = Number(((original.start + original.end) / 2).toFixed(2));
           const oldEnd = original.end;
+          const wasEdited = original.is_edited;
 
           const clonedCopy = JSON.parse(JSON.stringify(original)) as AlignedWord;
           // Only the first word retains its phonemes and letters after a split; the added half starts blank.
@@ -1397,6 +1310,7 @@ class ProjectStore {
           };
           const revert = () => {
             original.end = oldEnd;
+            original.is_edited = wasEdited;
             const currentIndex = seg.words.indexOf(cloneWord);
             if (currentIndex !== -1) seg.words.splice(currentIndex, 1);
             this.updateAyahBounds(original.location);
@@ -1405,47 +1319,6 @@ class ProjectStore {
           apply();
           this.recordHistory({
             description: `Split word "${original.word}"`,
-            timestamp: Date.now(),
-            undo: revert,
-            redo: apply,
-          });
-          return;
-        }
-      }
-    }
-  }
-
-  // Merge Word with Next
-  public mergeWordWithNext(location: string) {
-    if (!this.activeSurah.value) return;
-    for (const a of this.activeSurah.value.ayahs) {
-      for (const seg of a.segments) {
-        const idx = seg.words.findIndex(w => w.location === location);
-        if (idx !== -1 && idx < seg.words.length - 1) {
-          const cur = seg.words[idx];
-          const nxt = seg.words[idx + 1];
-          const oldCurEnd = cur.end;
-          const oldCurText = cur.word;
-          const mergedText = `${oldCurText} ${nxt.word}`;
-
-          const apply = () => {
-            cur.end = nxt.end;
-            cur.word = mergedText;
-            cur.is_edited = true;
-            const nextIndex = seg.words.indexOf(nxt);
-            if (nextIndex !== -1) seg.words.splice(nextIndex, 1);
-            this.updateAyahBounds(location);
-          };
-          const revert = () => {
-            cur.end = oldCurEnd;
-            cur.word = oldCurText;
-            if (!seg.words.includes(nxt)) seg.words.splice(idx + 1, 0, nxt);
-            this.updateAyahBounds(location);
-          };
-
-          apply();
-          this.recordHistory({
-            description: `Merged "${oldCurText}" with "${nxt.word}"`,
             timestamp: Date.now(),
             undo: revert,
             redo: apply,
@@ -1495,6 +1368,7 @@ class ProjectStore {
 
     const oldText = word.word;
     const oldScore = word.score;
+    const wasEdited = word.is_edited;
 
     word.word = newText;
     word.score = newScore;
@@ -1506,53 +1380,65 @@ class ProjectStore {
       undo: () => {
         word.word = oldText;
         word.score = oldScore;
+        word.is_edited = wasEdited;
       },
       redo: () => {
         word.word = newText;
         word.score = newScore;
+        word.is_edited = true;
       }
     });
   }
 
   // Rebind Word Location and Uthmani Text from Quranic Reference
   public rebindWordLocation(wordObj: AlignedWord, newLocation: string, newText: string) {
-    const oldLocation = wordObj.location;
-    const oldText = wordObj.word;
+    const { location: oldLocation, word: oldText, is_edited: wasEdited, ref: oldRef, letters: oldLetters } = wordObj;
+    // The expected sounds belong to the old place in the Quran, and the letter
+    // times point at characters of the old text. Kept on another word they gave
+    // false review notes and made the compact export refuse the whole project.
+    // The sounds heard in the audio stay.
+    const newRef = newLocation === oldLocation ? oldRef : undefined;
+    const newLetters = newText === oldText ? oldLetters : undefined;
 
-    const apply = (loc: string, txt: string) => {
+    const apply = (loc: string, txt: string, ref: AlignedWord['ref'], letters: AlignedWord['letters'], edited?: boolean) => {
       wordObj.location = loc;
       wordObj.word = txt;
-      wordObj.is_edited = true;
+      wordObj.ref = ref;
+      wordObj.letters = letters;
+      wordObj.is_edited = edited;
       this.updateAyahBounds(loc);
     };
 
-    apply(newLocation, newText);
+    apply(newLocation, newText, newRef, newLetters, true);
 
     this.recordHistory({
       description: `Rebound word location from ${oldLocation} ("${oldText}") to ${newLocation} ("${newText}")`,
       timestamp: Date.now(),
-      undo: () => apply(oldLocation, oldText),
-      redo: () => apply(newLocation, newText),
+      undo: () => apply(oldLocation, oldText, oldRef, oldLetters, wasEdited),
+      redo: () => apply(newLocation, newText, newRef, newLetters, true),
     });
   }
 
+  /**
+   * Recomputes segment and ayah times from their words. The word itself may be
+   * gone already (deleted), and undo can run while another surah is open, so
+   * the ayah is found by its number and not through the word.
+   */
   public updateAyahBounds(location: string) {
-    const word = this.findWordByLocation(location);
-    if (!word || !this.activeSurah.value) return;
+    const [surahNum, ayahNum] = location.split(':').map(part => parseInt(part, 10));
+    const surah = this.project.surahs.find(s => s.surah_number === surahNum) ?? this.activeSurah.value;
+    if (!surah) return;
 
-    const [, aStr] = location.split(':');
-    const ayahNum = parseInt(aStr);
-
-    if (ayahNum === 0 && this.activeSurah.value.intro && this.activeSurah.value.intro.words) {
-      const introWords = this.activeSurah.value.intro.words;
+    if (ayahNum === 0 && surah.intro && surah.intro.words) {
+      const introWords = surah.intro.words;
       if (introWords.length > 0) {
-        this.activeSurah.value.intro.start = Math.min(...introWords.map(w => w.start));
-        this.activeSurah.value.intro.end = Math.max(...introWords.map(w => w.end));
+        surah.intro.start = Math.min(...introWords.map(w => w.start));
+        surah.intro.end = Math.max(...introWords.map(w => w.end));
       }
       return;
     }
 
-    const ayah = this.activeSurah.value.ayahs.find(a => a.ayah === ayahNum);
+    const ayah = surah.ayahs.find(a => a.ayah === ayahNum);
     if (!ayah) return;
 
     for (const seg of ayah.segments) {
@@ -1585,10 +1471,17 @@ class ProjectStore {
     const activeFile = this.project?.file_name;
     const stripped = fileName.replace(/\.qproj$/i, '');
     const safeTarget = safeProjectFileName(fileName);
-    return Boolean(
-      (activeFile && (activeFile === fileName || safeProjectFileName(activeFile) === safeTarget)) ||
-      (activeName && (activeName === stripped || safeProjectFileName(activeName) === safeTarget))
-    );
+    // Two projects may share a display name; the file name is the identity.
+    if (activeFile) return activeFile === fileName || safeProjectFileName(activeFile) === safeTarget;
+    return Boolean(activeName && (activeName === stripped || safeProjectFileName(activeName) === safeTarget));
+  }
+
+  /** Changes a project file without opening it. Returns null when it does not exist. */
+  public updateStoredProject(
+    fileName: string,
+    mutate: (data: AlignerProject) => void,
+  ): Promise<AlignerProject | null> {
+    return this.runAfterSaves(() => this.updateLocalProjectDocument(fileName, mutate));
   }
 
   private async updateLocalProjectDocument(
@@ -1646,15 +1539,16 @@ class ProjectStore {
 
     try {
       const isCurrentProject = this.isActiveLocalProject(fileName);
-      const updated = await this.updateLocalProjectDocument(fileName, (data) => {
+      if (isCurrentProject) await this.settlePendingEdits();
+      const epoch = this.documentEpoch;
+      const updated = await this.updateStoredProject(fileName, (data) => {
         targetVerified = data.status !== 'verified';
         data.status = targetVerified ? 'verified' : 'needs_review';
       });
       if (!updated) return false;
 
-      if (isCurrentProject && this.project) {
+      if (isCurrentProject && this.documentEpoch === epoch) {
         this.project.status = updated.status;
-        this.isDirty.value = false;
       }
 
       return targetVerified;
@@ -1679,6 +1573,8 @@ class ProjectStore {
 
     try {
       const isCurrentProject = this.isActiveLocalProject(fileName);
+      if (isCurrentProject) await this.settlePendingEdits();
+      const epoch = this.documentEpoch;
 
       const applyRename = (data: AlignerProject) => {
         const prevName = String(data.project_name || '').trim();
@@ -1698,12 +1594,12 @@ class ProjectStore {
         }
       };
 
-      const updated = await this.updateLocalProjectDocument(fileName, applyRename);
+      const updated = await this.updateStoredProject(fileName, applyRename);
       if (!updated) {
         return { success: false, error: 'Project file could not be found.' };
       }
 
-      if (isCurrentProject && this.project) {
+      if (isCurrentProject && this.documentEpoch === epoch) {
         this.project.project_name = updated.project_name;
         this.project.reciter = updated.reciter;
         if (this.project.settings) {
@@ -1731,6 +1627,47 @@ class ProjectStore {
     }
   }
 
+  /** Replaces surahs that are already in the project, adds the others, and keeps Quran order. */
+  private mergeSurahs(project: AlignerProject, surahs: SurahItem[]): void {
+    for (const surah of surahs) {
+      const existingIdx = project.surahs.findIndex(s => s.surah_number === surah.surah_number);
+      if (existingIdx !== -1) project.surahs[existingIdx] = surah;
+      else project.surahs.push(surah);
+    }
+    project.surahs.sort((a, b) => (a.surah_number ?? 0) - (b.surah_number ?? 0));
+  }
+
+  /**
+   * Adds an alignment result to a project file that is not open any more: a
+   * batch runs for hours, and its surahs belong to the project it was started
+   * in. Returns null when that file is gone, so the caller can keep the result.
+   */
+  public async addAlignedSurahsToStoredProject(
+    fileName: string,
+    canonicalOutput: any,
+    audioPath: string,
+    audioUrl: string,
+    riwayah: string,
+  ): Promise<{ surahs: SurahItem[]; warnings: string[]; surahCount: number; wordCount: number } | null> {
+    const { surahs, warnings } = parseCanonicalSurahs(canonicalOutput, audioPath, audioUrl, undefined, { strict: false });
+    if (surahs.length === 0) return null;
+    try {
+      let surahCount = 0;
+      let wordCount = 0;
+      const updated = await this.updateStoredProject(fileName, data => {
+        data.surahs ??= [];
+        this.mergeSurahs(data, surahs);
+        if (data.settings) data.settings.riwayah = riwayah;
+        surahCount = data.surahs.length;
+        wordCount = countAlignedWords(data.surahs);
+      });
+      return updated ? { surahs, warnings, surahCount, wordCount } : null;
+    } catch (error) {
+      console.warn(`Could not add the result to "${fileName}":`, error);
+      return null;
+    }
+  }
+
   // Ingest Canonical Pipeline Output JSON Directly (Supports Multi-Surah Recitations)
   public loadAlignedSurah(
     canonicalOutput: any,
@@ -1751,15 +1688,7 @@ class ProjectStore {
     );
     if (surahs.length === 0) return null;
 
-    for (const newSurahObj of surahs) {
-      const existingIdx = this.project.surahs.findIndex(s => s.surah_number === newSurahObj.surah_number);
-      if (existingIdx !== -1) {
-        this.project.surahs[existingIdx] = newSurahObj;
-      } else {
-        this.project.surahs.push(newSurahObj);
-      }
-    }
-    this.project.surahs.sort((a, b) => (a.surah_number ?? 0) - (b.surah_number ?? 0));
+    this.mergeSurahs(this.project, surahs);
 
     if (firstAddedSurahNum !== null) {
       this.activeSurahNumber.value = null;
@@ -1800,7 +1729,7 @@ class ProjectStore {
     document: unknown,
     riwayah?: string,
   ): Promise<{ surahs: SurahItem[]; firstAddedSurahNum: number | null; warnings: string[] } | null> {
-    await this.flushAutosave().catch(() => { });
+    await this.settlePendingEdits();
     this.resetProject();
     this.project.project_name = name.trim() || 'Imported timings';
     // Persisting/uploading requires a riwayah; Hafs is the engine default.
@@ -1864,6 +1793,7 @@ class ProjectStore {
       throw new Error('A riwayah is required to create a project.');
     }
     try {
+      await this.settlePendingEdits();
       const id = generateProjectId();
       const projectData: Partial<AlignerProject> = {
         id,
@@ -1910,6 +1840,7 @@ class ProjectStore {
   // Open Project by file name (.qproj) — desktop disk or browser vault
   public async openProjectByFileName(fileName: string): Promise<boolean> {
     try {
+      await this.settlePendingEdits();
       if (!isTauriEnvironment()) {
         let vaultData = await vaultLoad(fileName);
         let actualKey = fileName;
@@ -1938,7 +1869,9 @@ class ProjectStore {
             const url = typeof s.audio_url === 'string' ? s.audio_url : '';
             if (/^(blob|data|https?|asset):/.test(url)) continue;
             const blob = vaultData.audio.get(s.surah_number);
-            if (blob) s.audio_url = URL.createObjectURL(blob);
+            if (!blob) continue;
+            s.audio_url = URL.createObjectURL(blob);
+            rememberStoredAudio(actualKey, s.surah_number, s.audio_url);
           }
           this.loadProject(data);
           this.currentTab.value = 'studio';
@@ -1953,18 +1886,21 @@ class ProjectStore {
       if (data) {
         data.file_name = fileName;
         this.loadProject(data);
-          await this.splitSharedSurahAudio().catch(() => 0);
-          if (this.project.surahs && this.project.surahs.length > 0) {
-            this.selectSurah(this.project.surahs[0].surah_number);
-          }
-          this.currentTab.value = 'studio';
-          return true;
+        const epoch = this.documentEpoch;
+        await this.splitSharedSurahAudio().catch(() => 0);
+        // Another project was opened while the audio was being split.
+        if (this.documentEpoch !== epoch) return true;
+        if (this.project.surahs && this.project.surahs.length > 0) {
+          this.selectSurah(this.project.surahs[0].surah_number);
         }
-      } catch (err) {
-        console.error('Failed to open project file:', err);
+        this.currentTab.value = 'studio';
+        return true;
       }
-      return false;
+    } catch (err) {
+      console.error('Failed to open project file:', err);
     }
+    return false;
+  }
 
   // Reset in-memory project to clean empty slate
   public resetProject() {
@@ -1975,8 +1911,9 @@ class ProjectStore {
     for (const key of Object.keys(this.project)) {
       delete this.project[key as keyof typeof this.project];
     }
-    Object.assign(this.project, JSON.parse(JSON.stringify(EMPTY_PROJECT)));
+    Object.assign(this.project, createEmptyProject());
     delete this.project.file_name;
+    this.audioPrompt.value = null;
     this.activeSurahNumber.value = null;
     this.activeAyahNumber.value = null;
     this.activeWordLocation.value = null;
@@ -1986,23 +1923,20 @@ class ProjectStore {
     this.requestSeek(0);
     this.isPlaying.value = false;
     this.resolvedIssueIds.value = new Set();
-    try {
-      localStorage.removeItem('quran_last_project_file');
-    } catch (error) {
-      console.warn('Could not remove last project file:', error);
-    }
   }
 
   // Delete project file on disk (desktop) or in the browser vault
   public async deleteProjectFile(fileName: string): Promise<boolean> {
     try {
-      if (!isTauriEnvironment()) await vaultDelete(fileName);
-      else await deleteProject(fileName);
+      // In line with the saves: a save still running (or requested meanwhile)
+      // must not write the deleted project back.
+      await this.runAfterSaves(async () => {
+        if (!isTauriEnvironment()) await vaultDelete(fileName);
+        else await deleteProject(fileName);
 
-      const activeFileName = this.project.file_name || `${this.project.project_name}.qproj`;
-      if (this.project.file_name === fileName || activeFileName === fileName) {
-        this.resetProject();
-      }
+        const activeFileName = this.project.file_name || `${this.project.project_name}.qproj`;
+        if (activeFileName === fileName) this.resetProject();
+      });
       return true;
     } catch (err) {
       console.error('Failed to delete project file:', err);
@@ -2013,6 +1947,7 @@ class ProjectStore {
   // Duplicate project file cleanly (QuranCaption ProjectService.duplicate)
   public async duplicateProjectFile(fileName: string): Promise<boolean> {
     try {
+      if (this.isActiveLocalProject(fileName)) await this.settlePendingEdits();
       if (!isTauriEnvironment()) {
         const newName = await vaultDuplicate(fileName);
         return !!newName;
@@ -2031,9 +1966,10 @@ class ProjectStore {
     for (const key of Object.keys(this.project)) {
       delete this.project[key as keyof typeof this.project];
     }
-    Object.assign(this.project, JSON.parse(JSON.stringify(EMPTY_PROJECT)), JSON.parse(JSON.stringify(newProject)));
+    Object.assign(this.project, createEmptyProject(), JSON.parse(JSON.stringify(newProject)));
     this.ensureProjectId();
     this.clearHistory();
+    this.audioPrompt.value = null;
 
     // Hydrate embedded (portable) audio: data URLs are valid everywhere,
     // and getAudioStreamUrl passes them through untouched.
@@ -2057,14 +1993,6 @@ class ProjectStore {
     }
     this.resolvedIssueIds.value = verified;
 
-    if (this.project.file_name) {
-      try {
-        localStorage.setItem('quran_last_project_file', this.project.file_name);
-      } catch (error) {
-        console.warn('Could not save last project file:', error);
-      }
-    }
-
     if (this.project.surahs && this.project.surahs.length > 0) {
       const firstSurah = this.project.surahs[0];
       // Session-custom sources (data:/blob: — e.g. embedded portable audio) win over paths;
@@ -2087,6 +2015,7 @@ class ProjectStore {
   }
 
   private sharedSplitPromise: Promise<number> | null = null;
+  private sharedSplitEpoch = -1;
 
   /**
    * Splits any shared multi-surah local audio file into individual sample-accurate
@@ -2094,7 +2023,14 @@ class ProjectStore {
    */
   public async splitSharedSurahAudio(onStatus?: (message: string) => void): Promise<number> {
     if (!isTauriEnvironment()) return 0;
-    if (this.sharedSplitPromise) return this.sharedSplitPromise;
+    if (this.sharedSplitPromise) {
+      if (this.sharedSplitEpoch === this.documentEpoch) return this.sharedSplitPromise;
+      // Still splitting the audio of the previous project: wait, then do this one.
+      await this.sharedSplitPromise.catch(() => 0);
+      return this.splitSharedSurahAudio(onStatus);
+    }
+    const epoch = this.documentEpoch;
+    this.sharedSplitEpoch = epoch;
 
     const run = async (): Promise<number> => {
       const groups = planSharedAudioClips(this.project.surahs || []).filter(
@@ -2113,6 +2049,8 @@ class ProjectStore {
             end: seg.end,
           })),
         );
+        // The same surah in a project opened meanwhile must keep its own timings.
+        if (this.documentEpoch !== epoch) return totalSplit;
         const bySurah = new Map(results.map(r => [r.surah_number, r] as const));
         for (const seg of group.segments) {
           const cut = bySurah.get(seg.surahNumber);

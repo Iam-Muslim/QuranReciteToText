@@ -205,6 +205,40 @@ describe('uploadProjectToHfDataset git-style diff', () => {
     expect(local.settings.cloud_remote_oids?.['json/002.json']).toBeTruthy();
   });
 
+  it('links the uploaded project, not one opened while it was uploading', async () => {
+    const local = project([1]);
+    local.file_name = 'A.qproj';
+    stubFetch(null);
+    setRemoteFiles([]);
+    const other = project([2]);
+    commitIter.mockImplementation(async function* () {
+      // The store reuses one object: opening another project refills it.
+      Object.assign(local, other, {
+        id: 'p2',
+        file_name: 'B.qproj',
+        settings: { snapping_tolerance_ms: 25, auto_save_interval_s: 30, riwayah: 'Hafs' },
+      });
+      return { commit: { oid: NEXT, url: '' }, hookOutput: '' };
+    });
+    const stored = project([1]);
+    const update = vi.spyOn(projectStore, 'updateStoredProject').mockImplementation(async (_file, mutate) => {
+      mutate(stored);
+      return stored;
+    });
+
+    const result = await uploadProjectToHfDataset(local, {
+      repo: 'owner/dataset',
+      token: 'hf_test_token',
+      projectId: 'p1',
+      uploadAudio: false,
+    });
+
+    expect(result.success).toBe(true);
+    expect(local.settings.cloud_folder).toBeUndefined();
+    expect(update).toHaveBeenCalledWith('A.qproj', expect.any(Function));
+    expect(stored.settings.cloud_commit_oid).toBe(NEXT);
+  });
+
   it('creates no commit when every remote byte already matches', async () => {
     const local = project([1]);
     const hash1 = gitBlobOid(exportCanonicalJson(local.surahs[0], true));

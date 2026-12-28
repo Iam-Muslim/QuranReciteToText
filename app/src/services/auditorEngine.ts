@@ -15,9 +15,6 @@ import { Quran } from './Quran';
 import { weightedPhonemeCount } from './holdDetection';
 import { round } from './jsonGuards';
 
-/** Revise issue codes. Missing words are always first. */
-export type ReviseIssueType = IssueType;
-
 /** Minimum weighted phonetic distance before flagging a word mismatch. */
 export const PHONEME_MISMATCH_MIN_COST = 2.0;
 

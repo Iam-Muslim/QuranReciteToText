@@ -185,16 +185,13 @@ export function findNextSurahToPlay(
   const currentAudioKey = getSurahAudioKey(currentSurah);
 
   if (currentAudioKey !== null) {
-    const sameAudioTimed = surahs
-      .map((surah, sidebarIndex) => ({
-        surah,
-        sidebarIndex,
-        bounds: getSurahTimeBounds(surah),
-      }))
-      .filter(
-        (entry): entry is { surah: SurahItem; sidebarIndex: number; bounds: SurahTimeBounds } =>
-          entry.bounds !== null && getSurahAudioKey(entry.surah) === currentAudioKey,
-      );
+    const sameAudioTimed: { surah: SurahItem; sidebarIndex: number; bounds: SurahTimeBounds }[] = [];
+    surahs.forEach((surah, sidebarIndex) => {
+      // The bounds read every word, so only for surahs of this audio.
+      if (getSurahAudioKey(surah) !== currentAudioKey) return;
+      const bounds = getSurahTimeBounds(surah);
+      if (bounds) sameAudioTimed.push({ surah, sidebarIndex, bounds });
+    });
 
     sameAudioTimed.sort((a, b) => {
       if (a.bounds.start !== b.bounds.start) return a.bounds.start - b.bounds.start;
@@ -235,6 +232,9 @@ export function findNextSurahToPlay(
  * Evaluates whether active playback should advance to the next surah on the
  * current tick or EOF event. Guards loop modes, word-range auditioning, and
  * manual scrubs past a surah's end.
+ *
+ * Called on every animation frame while playing: nothing here may scan the
+ * project before the playhead has reached the end of the current surah.
  */
 export function evaluateSurahPlaybackAdvance(params: {
   surahs: SurahItem[];
@@ -245,6 +245,8 @@ export function evaluateSurahPlaybackAdvance(params: {
   isRangePlaying: boolean;
   playbackStartedAtOrBeforeEnd: boolean;
   isMediaEnded: boolean;
+  /** Bounds of the current surah when the caller already has them. */
+  currentBounds?: SurahTimeBounds | null;
 }): SurahAdvanceDecision {
   const {
     surahs,
@@ -264,17 +266,21 @@ export function evaluateSurahPlaybackAdvance(params: {
   const currentSurah = surahs.find(s => s.surah_number === currentSurahNumber);
   if (!currentSurah) return { action: 'none' };
 
+  if (isMediaEnded) {
+    const next = findNextSurahToPlay(surahs, currentSurahNumber);
+    return next ? { action: 'advance', target: next, seamless: false } : { action: 'none' };
+  }
+
+  if (!playbackStartedAtOrBeforeEnd) return { action: 'none' };
+  const bounds = params.currentBounds === undefined ? getSurahTimeBounds(currentSurah) : params.currentBounds;
+  if (!bounds) return { action: 'none' };
+
+  // No rule below can advance before both of these moments.
+  const naturalEnd = audioDuration > 0 ? audioDuration - 0.05 : Infinity;
+  if (currentAudioTime < Math.min(bounds.end, naturalEnd)) return { action: 'none' };
+
   const target = findNextSurahToPlay(surahs, currentSurahNumber);
   if (!target) return { action: 'none' };
-
-  if (isMediaEnded) {
-    return { action: 'advance', target, seamless: false };
-  }
-
-  const bounds = getSurahTimeBounds(currentSurah);
-  if (!bounds || !playbackStartedAtOrBeforeEnd) {
-    return { action: 'none' };
-  }
 
   if (target.sameAudio) {
     const gap = target.startTime - bounds.end;
@@ -295,7 +301,7 @@ export function evaluateSurahPlaybackAdvance(params: {
   // Different audio next: if the active file ends right after the last verse,
   // let EOF (`isMediaEnded`) preserve trailing reverb/fadeout cleanly.
   if (audioDuration > 0 && audioDuration - bounds.end <= NATURAL_EOF_TAIL_WINDOW_SECONDS) {
-    if (currentAudioTime >= audioDuration - 0.05) {
+    if (currentAudioTime >= naturalEnd) {
       return { action: 'advance', target, seamless: false };
     }
     return { action: 'none' };
@@ -472,7 +478,9 @@ export function shiftSurahTimingsForClip(
   const oldDuration = surah.audio_duration_seconds;
 
   let nextPeaks = surah.peaks;
-  if (Array.isArray(surah.peaks) && surah.peaks.length >= 2 && oldDuration && oldDuration > 0 && offset > 0) {
+  // The first clip starts at 0 but still ends before the shared recording does.
+  if (Array.isArray(surah.peaks) && surah.peaks.length >= 2 && oldDuration && oldDuration > 0
+    && (offset > 0 || clipEnd < oldDuration)) {
     const startIdx = Math.max(0, Math.floor((offset / oldDuration) * surah.peaks.length));
     const endIdx = Math.min(surah.peaks.length, Math.ceil((clipEnd / oldDuration) * surah.peaks.length));
     const sliced = surah.peaks.slice(startIdx, endIdx);

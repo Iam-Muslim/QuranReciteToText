@@ -19,12 +19,28 @@ const MIN_ACCEPTABLE_PEAKS_PER_SEC = 18;
 /** Estimated native peak rate when probe duration is unavailable. */
 const NATIVE_PEAKS_PER_SECOND = 200;
 
+type CachedWaveform = { peaks: number[]; duration: number };
+
 /** Peak JSON is small; keep the last few per session instead of refetching. */
-const waveformJsonCache = new Map<string, { peaks: number[]; duration: number }>();
+const waveformJsonCache = new Map<string, CachedWaveform>();
 /** Session cache of FFmpeg-extracted native waveform peaks so switching surahs is instant. */
-const nativeWaveformCache = new Map<string, { peaks: number[]; duration: number }>();
+const nativeWaveformCache = new Map<string, CachedWaveform>();
 /** Session cache of background-decoded remote waveforms so revisiting a surah is instant. */
-const remoteDecodedWaveformCache = new Map<string, { peaks: number[]; duration: number }>();
+const remoteDecodedWaveformCache = new Map<string, CachedWaveform>();
+/** A long native recitation holds over a million peaks (about 10 MB). */
+const MAX_NATIVE_WAVEFORMS = 8;
+/** Remote waveforms are capped at 60k peaks and cost a download, so more are kept. */
+const MAX_REMOTE_WAVEFORMS = 40;
+
+/** Adds a waveform and drops the oldest ones, so a long session never fills memory. */
+function rememberWaveform(cache: Map<string, CachedWaveform>, key: string, value: CachedWaveform, limit: number): void {
+  cache.delete(key);
+  cache.set(key, value);
+  for (const oldest of cache.keys()) {
+    if (cache.size <= limit) break;
+    cache.delete(oldest);
+  }
+}
 /** Cap background remote waveform decoding at 25 MB to protect bandwidth/RAM on huge recitations. */
 const MAX_REMOTE_DECODE_BYTES = 25 * 1024 * 1024;
 
@@ -357,12 +373,22 @@ export function usePlaybackTransport(
       syncProgressOverlay(t);
     }
   }
-  let wakeLockSentinel: any = null;
+  let wakeLockSentinel: WakeLockSentinel | null = null;
+  let wakeLockWanted = false;
+
+  function dropWakeLock(sentinel: WakeLockSentinel) {
+    sentinel.release().catch(error => console.warn('Screen wake lock could not be released:', error));
+  }
 
   async function requestWakeLock() {
+    wakeLockWanted = true;
     if (typeof navigator !== 'undefined' && 'wakeLock' in navigator) {
       try {
-        wakeLockSentinel = await (navigator as any).wakeLock.request('screen');
+        const sentinel = await navigator.wakeLock.request('screen');
+        // Paused before the lock arrived, or a quick play–pause–play asked twice:
+        // a lock nobody holds a reference to would keep the screen on forever.
+        if (!wakeLockWanted || (wakeLockSentinel && !wakeLockSentinel.released)) dropWakeLock(sentinel);
+        else wakeLockSentinel = sentinel;
       } catch (error) {
         console.warn('Screen wake lock unavailable:', error);
       }
@@ -370,12 +396,9 @@ export function usePlaybackTransport(
   }
 
   function releaseWakeLock() {
+    wakeLockWanted = false;
     if (wakeLockSentinel) {
-      try {
-        wakeLockSentinel.release();
-      } catch (error) {
-        console.warn('Screen wake lock could not be released:', error);
-      }
+      dropWakeLock(wakeLockSentinel);
       wakeLockSentinel = null;
     }
   }
@@ -722,7 +745,7 @@ export function usePlaybackTransport(
       mediaElement.preload = 'auto';
       mediaElement.setAttribute('playsinline', '');
       mediaElement.addEventListener('error', () => {
-        if (!mediaElement.getAttribute('src')) return;
+        if (!mediaElement.getAttribute('src') || !isPlayerOnActiveLoad()) return;
         failedLoadGen = activeLoadGeneration;
         currentlyLoadedAudioUrl = null;
         hasAudioLoaded.value = false;
@@ -898,6 +921,7 @@ export function usePlaybackTransport(
     });
 
     wavesurfer.on('error', (err) => {
+      if (!isPlayerOnActiveLoad()) return;
       console.error('WaveSurfer audio load error:', err, 'for streamUrl:', currentlyLoadedAudioUrl);
       failedLoadGen = activeLoadGeneration;
       currentlyLoadedAudioUrl = null;
@@ -913,8 +937,23 @@ export function usePlaybackTransport(
   let inFlightLoadPromise: Promise<void> | null = null;
   let activeLoadGeneration = 0;
   let failedLoadGen = -1;
+  /** Load that last gave the player a source. */
+  let playerLoadGeneration = -1;
   let pendingPlayAfterLoad = false;
   let remoteDecodeController: AbortController | null = null;
+
+  function loadIntoPlayer(streamUrl: string, peaks?: Float32Array[], seconds?: number): Promise<void> | undefined {
+    playerLoadGeneration = activeLoadGeneration;
+    return wavesurfer?.load(streamUrl, peaks, seconds);
+  }
+
+  /**
+   * False while a newer surah is still being prepared: the player then holds the
+   * previous audio, whose late error must not be blamed on the new one.
+   */
+  function isPlayerOnActiveLoad(): boolean {
+    return playerLoadGeneration === activeLoadGeneration;
+  }
 
   function cancelRemoteDecode() {
     if (remoteDecodeController) {
@@ -999,7 +1038,7 @@ export function usePlaybackTransport(
     } else {
       renderSourceBuffer = null;
     }
-    await wavesurfer.load(streamUrl, [samples], known ? seconds : undefined);
+    await loadIntoPlayer(streamUrl, [samples], known ? seconds : undefined);
     const resolvedDuration = known ? seconds : wavesurfer.getDuration();
     if (!known && resolvedDuration > 0) {
       await renderPeaks(peaks, resolvedDuration);
@@ -1011,7 +1050,7 @@ export function usePlaybackTransport(
     if (cached) return cached;
     try {
       const remote = await fetchRemotePeaks(waveformUrl);
-      waveformJsonCache.set(waveformUrl, remote);
+      rememberWaveform(waveformJsonCache, waveformUrl, remote, MAX_REMOTE_WAVEFORMS);
       return remote;
     } catch (error) {
       console.warn('Could not load waveform peaks:', error);
@@ -1119,7 +1158,12 @@ export function usePlaybackTransport(
       if (decoded.peaks.length < 2 || isDegeneratePeaks(decoded.peaks)) return;
 
       const resolvedSeconds = fallbackSeconds > 0 ? fallbackSeconds : decoded.seconds;
-      remoteDecodedWaveformCache.set(cacheKeyUrl, { peaks: decoded.peaks, duration: resolvedSeconds });
+      rememberWaveform(
+        remoteDecodedWaveformCache,
+        cacheKeyUrl,
+        { peaks: decoded.peaks, duration: resolvedSeconds },
+        MAX_REMOTE_WAVEFORMS,
+      );
       if (!(duration.value > 0) && resolvedSeconds > 0) {
         duration.value = resolvedSeconds;
       }
@@ -1173,7 +1217,7 @@ export function usePlaybackTransport(
         }
         if (peaks && peaks.length >= 2 && !isDegeneratePeaks(peaks)) {
           const resolvedDur = seconds > 0 ? seconds : peaks.length / NATIVE_PEAKS_PER_SECOND;
-          nativeWaveformCache.set(nativePath, { peaks, duration: resolvedDur });
+          rememberWaveform(nativeWaveformCache, nativePath, { peaks, duration: resolvedDur }, MAX_NATIVE_WAVEFORMS);
           seconds = resolvedDur;
         }
       }
@@ -1191,12 +1235,12 @@ export function usePlaybackTransport(
         await loadWithPeaks(streamUrl, peaks, seconds || peaks.length / NATIVE_PEAKS_PER_SECOND);
       } else {
         // Flat FFmpeg output would paint a solid band; decode the real audio.
-        await wavesurfer?.load(streamUrl);
+        await loadIntoPlayer(streamUrl);
       }
     } catch (error) {
       if (loadGen !== activeLoadGeneration) return;
       console.warn('Native waveform peaks unavailable:', error);
-      await wavesurfer?.load(streamUrl);
+      await loadIntoPlayer(streamUrl);
     }
   }
 
@@ -1244,7 +1288,7 @@ export function usePlaybackTransport(
     }
 
     // Last resort when even duration could not be probed from metadata.
-    await wavesurfer?.load(playbackUrl);
+    await loadIntoPlayer(playbackUrl);
   }
 
   function resolveAudioStreamUrl(url: string, filePath?: string | null): string | null {
@@ -1303,6 +1347,9 @@ export function usePlaybackTransport(
     }
 
     inFlightLoadUrl = streamUrl;
+    // The player is about to leave the previous audio, so going back to it
+    // before this load ends has to load it again.
+    currentlyLoadedAudioUrl = null;
     const loadGen = ++activeLoadGeneration;
     cancelRemoteDecode();
     isAudioLoading.value = true;
@@ -1363,16 +1410,19 @@ export function usePlaybackTransport(
           } else if (storedPeaks && storedPeaks.length >= 2 && seconds > 0) {
             await loadWithPeaks(playbackUrl, storedPeaks, seconds);
           } else {
-            await wavesurfer!.load(playbackUrl);
+            await loadIntoPlayer(playbackUrl);
           }
         } else if (plan.strategy === 'stored-peaks' && storedPeaks) {
           await loadWithPeaks(playbackUrl, storedPeaks, seconds);
         } else {
           await loadRemoteFromPeaks(playbackUrl, streamUrl, waveformUrl, seconds, loadGen);
         }
-        if (loadGen !== activeLoadGeneration || failedLoadGen === loadGen || media?.error) {
+        // A newer load owns the player now; its state must not be cleared.
+        if (loadGen !== activeLoadGeneration) return;
+        if (failedLoadGen === loadGen || media?.error) {
           currentlyLoadedAudioUrl = null;
           hasAudioLoaded.value = false;
+          pendingPlayAfterLoad = false;
           return;
         }
         currentlyLoadedAudioUrl = streamUrl;
@@ -1394,17 +1444,17 @@ export function usePlaybackTransport(
           });
         }
       } catch (loadError) {
+        if (loadGen !== activeLoadGeneration) return;
         if (!(loadError instanceof Error && loadError.name === 'AbortError')) {
           console.error('Failed to load audio:', loadError);
           currentlyLoadedAudioUrl = null;
           hasAudioLoaded.value = false;
+          pendingPlayAfterLoad = false;
         }
       } finally {
-        if (inFlightLoadUrl === streamUrl) {
+        if (loadGen === activeLoadGeneration) {
           inFlightLoadUrl = null;
           inFlightLoadPromise = null;
-        }
-        if (loadGen === activeLoadGeneration) {
           isAudioLoading.value = false;
         }
       }

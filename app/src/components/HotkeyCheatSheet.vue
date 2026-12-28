@@ -35,10 +35,11 @@ const groups = [
     title: 'Transport',
     rows: [
       { label: 'Play / Pause', keys: ['Space'] },
-      { label: 'Previous / Next Ayah', keys: ['[', ']'] },
-      { label: 'Cycle Loop (Off/1v/1w)', keys: ['L'] },
+      { label: 'Play Selected Word', keys: ['P'] },
+      { label: 'Back / Forward 2 Seconds', keys: ['J', 'L'] },
       { label: 'Rewind / Scrub Back', keys: ['←'] },
       { label: 'Forward / Scrub Ahead', keys: ['→'] },
+      { label: 'Previous / Next Segment', keys: ['PgUp', 'PgDn'] },
       { label: 'Jump to Beginning', keys: ['Home'] },
     ],
   },
@@ -47,9 +48,10 @@ const groups = [
     rows: [
       { label: 'Snap Start to Playhead', keys: ['W'] },
       { label: 'Snap End to Playhead', keys: ['E'] },
+      { label: 'Word End Earlier / Later', keys: ['[', ']'] },
       { label: 'Undo Edit', keys: ['Ctrl', 'Z'] },
       { label: 'Redo Edit', keys: ['Ctrl', 'Y'] },
-      { label: 'Fast Aligner', keys: ['Ctrl', 'Shift', 'A'] },
+
       { label: 'Verify Ayah / Issue', keys: ['V'] },
     ],
   },
@@ -57,6 +59,7 @@ const groups = [
     title: 'Workspace & Views',
     rows: [
       { label: 'Toggle Sidebar', keys: ['Ctrl', 'B'] },
+      { label: 'Align New Audio', keys: ['Ctrl', 'Shift', 'A'] },
       { label: 'Command Palette', keys: ['Ctrl', 'P'] },
       { label: 'Revise / Next Issue', keys: ['Tab'] },
       { label: 'Zoom Timeline', keys: ['Ctrl', 'Wheel'] },

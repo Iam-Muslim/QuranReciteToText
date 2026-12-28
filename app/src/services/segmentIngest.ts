@@ -48,6 +48,8 @@ interface Context {
 
 const VALID_STATUSES: SurahStatus[] = ['verified', 'needs_review', 'aligned', 'unaligned'];
 const MIN_WORD_DURATION = 0.02;
+/** Timings are written in 10 ms steps and audio length is probed in whole ms, so a correct last word may end slightly later. */
+const DURATION_TOLERANCE_SECONDS = 0.02;
 
 function isObject(value: unknown): value is Raw {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -519,7 +521,7 @@ function mergeDuplicateSurahBlocks(existing: SurahItem, incoming: SurahItem): Su
   };
 }
 
-function parseSurahBlock(value: unknown, ctx: Context, index: number): SurahItem {
+function parseSurahBlock(value: unknown, ctx: Context, index: number): SurahItem | null {
   const label = `Surah block #${index + 1}`;
   const block = objectAt(value, label);
   const surahValue = numberOr(block.surah) ?? numberOr(block.surah_number);
@@ -535,7 +537,9 @@ function parseSurahBlock(value: unknown, ctx: Context, index: number): SurahItem
     .filter((ayah): ayah is AyahItem => ayah !== null);
 
   if (ayahs.length === 0) {
-    throw new Error(`${label}: Surah ${surah} has no usable word timings.`);
+    // One empty surah must not drop the other surahs of the same recording.
+    repair(ctx, label, `Surah ${surah} has no usable word timings.`);
+    return null;
   }
 
   const introList = Array.isArray(block.intros) && block.intros.length > 0
@@ -583,7 +587,10 @@ export function parseCanonicalSurahs(
     throw new Error('Timings JSON must be { "surah": n, "ayahs": [...] } or { "surahs": [...] }.');
   }
 
-  const rawParsed = blocks.map((block, index) => parseSurahBlock(block, ctx, index));
+  const rawParsed = blocks
+    .map((block, index) => parseSurahBlock(block, ctx, index))
+    .filter((surah): surah is SurahItem => surah !== null);
+  if (rawParsed.length === 0) throw new Error(ctx.warnings[ctx.warnings.length - 1]);
 
   const bySurah = new Map<number, SurahItem>();
   for (const item of rawParsed) {
@@ -603,7 +610,7 @@ export function parseCanonicalSurahs(
         ...surah.ayahs.map(ayah => ayah.end),
         ...(surah.intro ? [surah.intro.end] : []),
       );
-      if (end > duration + 0.001) {
+      if (end > duration + DURATION_TOLERANCE_SECONDS) {
         const message = `Surah ${surah.surah_number} ends at ${end.toFixed(3)}s, after the paired audio ends at ` +
           `${duration.toFixed(3)}s. Check the audio/JSON pairing.`;
         if (ctx.strict) throw new Error(message);

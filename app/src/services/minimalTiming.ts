@@ -154,6 +154,11 @@ function timingWords(surah: number, ayah: number): string[] {
   return words;
 }
 
+/** The aligner's own spelling of an ayah, word by word (Hafs), or null when there is none. */
+export function exactAyahWords(surah: number, ayah: number): readonly string[] | null {
+  return typeof timingText[`${surah}:${ayah}`] === 'string' ? timingWords(surah, ayah) : null;
+}
+
 function wordIndex(
   word: AlignedWord,
   surah: number,

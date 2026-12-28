@@ -290,6 +290,23 @@ describe('VersionService', () => {
     expect(openSpy).toHaveBeenCalledWith(url);
   });
 
+  it('saves open work after the download and before the installer ends the app', async () => {
+    const steps: string[] = [];
+    (versionService as any).tauriUpdateInstance = {
+      download: async (onEvent: (event: unknown) => void) => {
+        onEvent({ event: 'Finished' });
+        steps.push('download');
+      },
+      install: async () => { steps.push('install'); throw new Error('stop here'); },
+    };
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    await versionService.downloadAndInstall(async () => { steps.push('save'); });
+
+    expect(steps).toEqual(['download', 'save', 'install']);
+    expect(versionService.updateState.value).toBe('error');
+  });
+
   it('ignores duplicate download requests while one is already running', async () => {
     versionService.updateState.value = 'downloading';
     versionService.downloadUrl.value = 'https://example.com/setup.exe';

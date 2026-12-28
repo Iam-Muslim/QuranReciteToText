@@ -1,5 +1,8 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
+import { ref } from 'vue';
 import { parseCanonicalSurahs } from '../segmentIngest';
+import { useTimingImporter } from '../../composables/useTimingImporter';
+import { projectStore } from '../projectStore';
 
 describe('Strict timings ingest', () => {
   it('accepts canonical aligner output with explicit locations and intro words', () => {
@@ -125,6 +128,17 @@ describe('Strict timings ingest', () => {
     expect(result.warnings.length).toBeGreaterThanOrEqual(3);
   });
 
+  it('keeps the good surahs of an engine result when one surah came out empty', () => {
+    const good = { surah: 1, ayahs: [{ ayah: 1, words: [{ w: 1, word: 'بِسْمِ', start: 0, end: 1 }] }] };
+    const empty = { surah: 2, ayahs: [{ ayah: 1, segments: [] }] };
+    const result = parseCanonicalSurahs({ surahs: [good, empty] }, undefined, undefined, undefined, { strict: false });
+    expect(result.surahs.map(surah => surah.surah_number)).toEqual([1]);
+    expect(result.warnings.join('\n')).toMatch(/Surah 2 has no usable word timings/);
+    expect(() => parseCanonicalSurahs({ surahs: [empty] }, undefined, undefined, undefined, { strict: false }))
+      .toThrow(/Surah 2 has no usable word timings/);
+    expect(() => parseCanonicalSurahs({ surahs: [good, empty] })).toThrow();
+  });
+
   it('merges split canonical surah blocks and multi-entry intros arrays cleanly', () => {
     const result = parseCanonicalSurahs({
       surahs: [
@@ -179,5 +193,34 @@ describe('Strict timings ingest', () => {
     expect(result.surahs[0].ayahs.map(a => a.ayah)).toEqual([1, 2]);
     expect(result.surahs[0].ayahs[0].segments).toHaveLength(2);
     expect(result.surahs[0].ayahs[0].segments[1].is_repetition).toBe(true);
+  });
+});
+
+describe('Importing a list of files', () => {
+  it('names the file that is being read, not one that was skipped', async () => {
+    const names: string[] = [];
+    const importer = useTimingImporter(
+      () => undefined, ref(false), ref(false), ref(false), ref(''), ref(''), ref(''), ref(0),
+    );
+    const json = (surah: number) => JSON.stringify({
+      surah,
+      ayahs: [{ ayah: 1, words: [{ w: 1, word: 'كلمة', start: 0, end: 1 }] }],
+    });
+    vi.spyOn(projectStore, 'saveActiveProject').mockResolvedValue(true);
+    const load = vi.spyOn(projectStore, 'loadAlignedSurah').mockImplementation(((data: { surah: number }) => {
+      names.push(importer.importCurrentName.value);
+      return { surahs: [{ surah_number: data.surah, ayahs: [] }], warnings: [] };
+    }) as never);
+
+    importer.groupTimingEntries([
+      { name: '001.mp3', size: 1 },
+      { name: '002.json', size: 1, text: json(2) },
+      { name: '003.json', size: 1, text: json(3) },
+    ]);
+    await importer.startTimingImport();
+
+    expect(load).toHaveBeenCalledTimes(2);
+    expect(names).toEqual(['002.json', '003.json']);
+    vi.restoreAllMocks();
   });
 });

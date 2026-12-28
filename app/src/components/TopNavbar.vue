@@ -328,7 +328,6 @@ onUnmounted(() => {
 .sidebar-toggle-btn,
 .update-nav-btn,
 .right-actions,
-.save-chip,
 .window-controls {
   -webkit-app-region: no-drag;
 }

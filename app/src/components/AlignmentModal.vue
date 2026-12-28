@@ -594,15 +594,15 @@
               </div>
             </div>
             <h3>Timings ready</h3>
-            <p class="complete-copy">{{ statusMessage }}</p>
+            <p class="complete-copy">{{ statusMessage }}{{ finished.savedIn ? ` Saved in "${finished.savedIn}".` : '' }}</p>
             <div class="complete-stats">
               <div class="stat">
-                <strong>{{ projectStore.project.surahs.length }}</strong>
-                <span>{{ projectStore.project.surahs.length === 1 ? 'Surah loaded' : 'Surahs loaded' }}</span>
+                <strong>{{ finished.surahCount }}</strong>
+                <span>{{ finished.surahCount === 1 ? 'Surah loaded' : 'Surahs loaded' }}</span>
               </div>
               <span class="stat-divider" aria-hidden="true"></span>
               <div class="stat">
-                <strong>{{ alignedWordsCount.toLocaleString() }}</strong>
+                <strong>{{ finished.wordCount.toLocaleString() }}</strong>
                 <span>Words aligned</span>
               </div>
             </div>
@@ -706,7 +706,7 @@ import {
   upsertBackgroundDialog,
   removeBackgroundDialog,
 } from '../services/backgroundDialogs';
-import { projectStore } from '../services/projectStore';
+import { countAlignedWords, projectStore } from '../services/projectStore';
 import { isEngineInstalled, isTauriEnvironment, warmAlignEngine } from '../services/api';
 import { useAlignmentRunner, type QueueItem } from '../composables/useAlignmentRunner';
 import { useTimingImporter, EXAMPLE_TIMINGS_STRING, TIMING_RULES } from '../composables/useTimingImporter';
@@ -848,6 +848,7 @@ const {
   scannedTotalBytes,
   queueTotalBytes,
   isPaused,
+  storedElsewhere,
   startElapsedTimer,
   stopElapsedTimer,
   pickDirectory,
@@ -922,12 +923,14 @@ watch(isRunning, (running) => {
   else stopElapsedTimer();
 });
 
-const alignedWordsCount = computed(() => {
-  return projectStore.project.surahs.reduce((total, surah) => {
-    return total + surah.ayahs.reduce((ayahSum, ayah) => {
-      return ayahSum + ayah.segments.reduce((segSum, seg) => segSum + seg.words.length, 0);
-    }, 0);
-  }, 0);
+/** Totals of the project the results were saved in, which may not be the open one. */
+const finished = computed(() => {
+  const elsewhere = storedElsewhere.value;
+  if (elsewhere && elsewhere.fileName !== projectStore.project.file_name) {
+    return { ...elsewhere, savedIn: elsewhere.fileName.replace(/\.qproj$/i, '') };
+  }
+  const { surahs } = projectStore.project;
+  return { surahCount: surahs.length, wordCount: countAlignedWords(surahs), savedIn: '' };
 });
 
 const missingEngineBanner = computed(() => engineMissing.value && activeMode.value === 'align');
@@ -976,6 +979,7 @@ function open() {
   errorMessage.value = '';
   progressPercent.value = 0;
   consoleLogs.value = [];
+  storedElsewhere.value = null;
   showLogs.value = false;
   isDragging.value = false;
   currentStage.value = 'idle';
@@ -1050,7 +1054,7 @@ watchEffect(() => {
         : (isTauri ? 'Add Recitation' : 'Import Recitation Timings');
 
   const subtitle = isComplete.value
-    ? `${projectStore.project.surahs.length} surah(s) ready — click to open`
+    ? `${finished.value.surahCount} surah(s) ready — click to open`
     : isRunning.value
       ? `${isPaused.value ? 'Paused' : currentStageLabel.value} · ${progressPercent.value.toFixed(0)}%`
       : errorMessage.value

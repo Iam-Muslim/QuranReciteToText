@@ -104,13 +104,19 @@ function dismissDownloadToast() {
 }
 
 function handleGlobalKeydown(e: KeyboardEvent) {
-  if (!isTauri) return;
+  if (!isTauri || !(e.ctrlKey || e.metaKey)) return;
+  const target = e.target as HTMLElement | null;
+  if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) return;
+  const key = e.key.toLowerCase();
   // Ctrl+B: Toggle Recitations Sidebar
-  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'b') {
-    const target = e.target as HTMLElement | null;
-    if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) return;
+  if (key === 'b') {
     e.preventDefault();
     projectStore.sidebarCollapsed.value = !projectStore.sidebarCollapsed.value;
+  }
+  // Ctrl+Shift+A: Align New Recitation Audio (the studio's + button)
+  if (key === 'a' && e.shiftKey && projectStore.currentTab.value === 'studio') {
+    e.preventDefault();
+    alignmentModalRef.value?.open();
   }
 }
 import { projectStore } from './services/projectStore';
@@ -138,8 +144,19 @@ const exportModalRef = ref<InstanceType<typeof ExportModal> | null>(null);
 const alignmentModalRef = ref<InstanceType<typeof AlignmentModal> | null>(null);
 const updateModalRef = ref<InstanceType<typeof UpdateModal> | null>(null);
 let startupUpdateTimer: ReturnType<typeof setTimeout> | null = null;
+let stopCloseListener: (() => void) | null = null;
 const FOCUS_RECHECK_INTERVAL_MS = 30 * 60 * 1000;
 let lastUpdateCheckAt = 0;
+
+/** Edits made moments before closing are still waiting for the autosave. */
+async function saveBeforeClosing() {
+  try {
+    const { getCurrentWindow } = await import('@tauri-apps/api/window');
+    stopCloseListener = await getCurrentWindow().onCloseRequested(() => projectStore.settleBeforeExit());
+  } catch (error) {
+    console.warn('Could not watch for the window closing:', error);
+  }
+}
 
 /** Opened by the Rust side once Python setup is confirmed missing. */
 function openEngineSetup() {
@@ -197,6 +214,7 @@ onMounted(async () => {
    }
 
   if (isTauri) {
+    void saveBeforeClosing();
     versionService.startBackgroundPolling();
     window.addEventListener('keydown', handleGlobalKeydown);
     window.addEventListener('quran-open-setup', openEngineSetup);
@@ -232,6 +250,7 @@ onUnmounted(() => {
     clearTimeout(downloadToastTimer);
     downloadToastTimer = null;
   }
+  stopCloseListener?.();
   versionService.stopBackgroundPolling();
   window.removeEventListener('keydown', handleGlobalKeydown);
   window.removeEventListener('quran-open-setup', openEngineSetup);
@@ -315,7 +334,7 @@ function handleOpenEditWord(word: AlignedWord) {
   gap: 10px;
   max-width: min(360px, calc(100vw - 32px));
   padding: 10px 12px;
-  background: var(--bg-elevated, #1e1e2e);
+  background: var(--bg-surface-elevated);
   color: var(--text-main, #e6e6f0);
   border: 1px solid var(--border-medium, rgba(255, 255, 255, 0.12));
   border-radius: var(--radius-md, 10px);
@@ -362,7 +381,7 @@ function handleOpenEditWord(word: AlignedWord) {
 }
 
 .download-toast__close:hover {
-  background: rgba(255, 255, 255, 0.08);
+  background: var(--bg-surface-hover);
   color: var(--text-main, #e6e6f0);
 }
 

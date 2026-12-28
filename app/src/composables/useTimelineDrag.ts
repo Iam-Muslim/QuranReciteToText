@@ -193,6 +193,8 @@ export function useTimelineDrag(
     const initialTime = divider.time;
     const leftStart = divider.leftWord.start;
     const rightEnd = divider.rightWord.end;
+    const leftWasEdited = divider.leftWord.is_edited;
+    const rightWasEdited = divider.rightWord.is_edited;
 
     let minTime = Number((leftStart + 0.02).toFixed(3));
     let maxTime = Number((rightEnd - 0.02).toFixed(3));
@@ -226,8 +228,13 @@ export function useTimelineDrag(
             divider.rightWord,
             initialTime,
             initialTime,
-            finalTime
+            finalTime,
+            leftWasEdited,
+            rightWasEdited
           );
+        } else {
+          divider.leftWord.is_edited = leftWasEdited;
+          divider.rightWord.is_edited = rightWasEdited;
         }
       },
       { suspendAudit: true }
@@ -256,6 +263,7 @@ export function useTimelineDrag(
     const boundaryId = `${seg.id}_${wIdx}`;
     const startX = getClientX(e);
     const initialTime = edge === 'start' ? w.start : w.end;
+    const wasEdited = w.is_edited;
     activeDraggingBoundary.value = { id: boundaryId, edge, time: initialTime };
 
     let minTime: number;
@@ -264,13 +272,7 @@ export function useTimelineDrag(
     if (edge === 'start') {
       maxTime = Number((w.end - 0.02).toFixed(3));
       if (wIdx === 0) {
-        let prevLimit = 0;
-        for (const s of projectStore.activeSegments.value) {
-          if (s.id !== seg.id && s.end < initialTime) {
-            if (s.end > prevLimit) prevLimit = s.end;
-          }
-        }
-        minTime = Number(prevLimit.toFixed(3));
+        minTime = Number(projectStore.previousSegmentEnd(seg.id, initialTime).toFixed(3));
       } else {
         minTime = Number(seg.words[wIdx - 1].end.toFixed(3));
       }
@@ -280,13 +282,8 @@ export function useTimelineDrag(
     } else {
       minTime = Number((w.start + 0.02).toFixed(3));
       if (wIdx === seg.words.length - 1) {
-        let nextLimit = duration.value > 0 ? duration.value : 999999;
-        for (const s of projectStore.activeSegments.value) {
-          if (s.id !== seg.id && s.start > initialTime) {
-            if (s.start < nextLimit) nextLimit = s.start;
-          }
-        }
-        maxTime = Number(nextLimit.toFixed(3));
+        const audioEnd = duration.value > 0 ? duration.value : 999999;
+        maxTime = Number(projectStore.nextSegmentStart(seg.id, initialTime, audioEnd).toFixed(3));
       } else {
         maxTime = Number(seg.words[wIdx + 1].start.toFixed(3));
       }
@@ -325,7 +322,9 @@ export function useTimelineDrag(
 
         const finalTime = edge === 'start' ? w.start : w.end;
         if (Math.abs(finalTime - initialTime) > 0.001) {
-          projectStore.recordWordBoundaryHistory(w, edge, initialTime, finalTime);
+          projectStore.recordWordBoundaryHistory(w, edge, initialTime, finalTime, wasEdited);
+        } else {
+          w.is_edited = wasEdited;
         }
       },
       { suspendAudit: true }
@@ -336,6 +335,7 @@ export function useTimelineDrag(
     if (!seg.words || seg.words.length === 0) return;
     const targetWord = edge === 'start' ? seg.words[0] : seg.words[seg.words.length - 1];
     const initialTime = edge === 'start' ? targetWord.start : targetWord.end;
+    const wasEdited = targetWord.is_edited;
     activeDraggingBoundary.value = { id: seg.id, edge, time: initialTime };
 
     let minTime: number;
@@ -343,24 +343,13 @@ export function useTimelineDrag(
 
     if (edge === 'start') {
       maxTime = Number((targetWord.end - 0.02).toFixed(3));
-      let prevLimit = 0;
-      for (const s of projectStore.activeSegments.value) {
-        if (s.id !== seg.id && s.end < initialTime) {
-          if (s.end > prevLimit) prevLimit = s.end;
-        }
-      }
-      minTime = Number(prevLimit.toFixed(3));
+      minTime = Number(projectStore.previousSegmentEnd(seg.id, initialTime).toFixed(3));
       if (minTime > initialTime) minTime = initialTime;
       if (maxTime < minTime) maxTime = minTime;
     } else {
       minTime = Number((targetWord.start + 0.02).toFixed(3));
-      let nextLimit = duration.value > 0 ? duration.value : 999999;
-      for (const s of projectStore.activeSegments.value) {
-        if (s.id !== seg.id && s.start > initialTime) {
-          if (s.start < nextLimit) nextLimit = s.start;
-        }
-      }
-      maxTime = Number(nextLimit.toFixed(3));
+      const audioEnd = duration.value > 0 ? duration.value : 999999;
+      maxTime = Number(projectStore.nextSegmentStart(seg.id, initialTime, audioEnd).toFixed(3));
       if (maxTime < initialTime) maxTime = initialTime;
       if (minTime > maxTime) minTime = maxTime;
     }
@@ -393,7 +382,9 @@ export function useTimelineDrag(
 
         const finalTime = edge === 'start' ? targetWord.start : targetWord.end;
         if (Math.abs(finalTime - initialTime) > 0.001) {
-          projectStore.recordWordBoundaryHistory(targetWord, edge, initialTime, finalTime);
+          projectStore.recordWordBoundaryHistory(targetWord, edge, initialTime, finalTime, wasEdited);
+        } else {
+          targetWord.is_edited = wasEdited;
         }
       },
       { suspendAudit: true }

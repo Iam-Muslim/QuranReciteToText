@@ -104,6 +104,8 @@ import { ref, computed, onMounted, onUnmounted } from 'vue';
 import type { AlignedWord } from '../types/aligner';
 import { projectStore } from '../services/projectStore';
 import { getQuranWordByLocation, Quran } from '../services/Quran';
+import { exactAyahWords } from '../services/minimalTiming';
+import { isNonHafsRiwayah } from '../services/RiwayahProvider';
 import { toDisplayArabic } from '../services/arabicText';
 import { X, Loader2 } from 'lucide-vue-next';
 
@@ -126,6 +128,14 @@ const errorMessage = ref('');
 const maxAyahsForSurah = computed(() => Quran.getVerseCount(surahNum.value));
 
 let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+/** Only the latest lookup may fill the dialog; slower older ones are ignored. */
+let lookupRequest = 0;
+/** Location the shown word text belongs to. */
+let checkedLocation = '';
+
+function selectedLocation(): string {
+  return `${surahNum.value}:${ayahNum.value}:${wordNum.value}`;
+}
 
 function open(word: AlignedWord) {
   targetWord.value = word;
@@ -142,6 +152,7 @@ function open(word: AlignedWord) {
   surahName.value = '';
   errorMessage.value = hasValidLocation ? '' : `Invalid word location: ${word.location}`;
   isValid.value = hasValidLocation;
+  checkedLocation = '';
   visible.value = true;
 
   fetchQuranWord();
@@ -150,6 +161,7 @@ function open(word: AlignedWord) {
 function close() {
   visible.value = false;
   targetWord.value = null;
+  lookupRequest++;
   if (debounceTimer) clearTimeout(debounceTimer);
 }
 
@@ -199,15 +211,18 @@ function scheduleFetch() {
 }
 
 async function fetchQuranWord() {
+  const request = ++lookupRequest;
+  const loc = selectedLocation();
   if (!Number.isInteger(surahNum.value) || surahNum.value < 1 || surahNum.value > 114
     || !Number.isInteger(ayahNum.value) || ayahNum.value < 1
     || !Number.isInteger(wordNum.value) || wordNum.value < 1) {
+    checkedLocation = loc;
     isValid.value = false;
+    isLoading.value = false;
     errorMessage.value = 'Surah, ayah, and word must all be positive integers.';
     return;
   }
 
-  const loc = `${surahNum.value}:${ayahNum.value}:${wordNum.value}`;
   isLoading.value = true;
   errorMessage.value = '';
 
@@ -218,14 +233,23 @@ async function fetchQuranWord() {
     isValid.value = true;
   }
 
-  // 2. Fetch canonical Uthmani text directly via Quran service (matching QuranCaption)
+  // 2. Fetch canonical Uthmani text directly via Quran service (matching QuranCaption).
+  // The word itself is taken in the aligner's spelling, like every other word of
+  // the project: with the Mushaf spelling the compact export refuses the project.
+  const exactWords = isNonHafsRiwayah(projectStore.project.settings?.riwayah)
+    ? null
+    : exactAyahWords(surahNum.value, ayahNum.value);
+  const exactWord = exactWords?.[wordNum.value - 1];
   try {
     const quranData = await getQuranWordByLocation(surahNum.value, ayahNum.value, wordNum.value);
-    if (quranData.success && quranData.word) {
-      previewWord.value = quranData.word;
-      ayahTextSnippet.value = quranData.ayah_text || '';
+    if (request !== lookupRequest) return;
+    checkedLocation = loc;
+    const text = exactWord ?? (quranData.success ? quranData.word : undefined);
+    if (text) {
+      previewWord.value = text;
+      ayahTextSnippet.value = quranData.ayah_text || exactWords?.join(' ') || '';
       surahName.value = quranData.surah_name || '';
-      totalWords.value = quranData.total_words || 0;
+      totalWords.value = exactWords?.length || quranData.total_words || 0;
       isValid.value = true;
       errorMessage.value = '';
       isLoading.value = false;
@@ -241,6 +265,8 @@ async function fetchQuranWord() {
       return;
     }
   } catch (error) {
+    if (request !== lookupRequest) return;
+    checkedLocation = loc;
     console.error('Local Quran lookup failed:', error);
     if (!existingWord) {
       isValid.value = false;
@@ -255,10 +281,18 @@ async function fetchQuranWord() {
   isLoading.value = false;
 }
 
-function save() {
-  if (!targetWord.value || !isValid.value || !previewWord.value) return;
-  const newLoc = `${surahNum.value}:${ayahNum.value}:${wordNum.value}`;
-  projectStore.rebindWordLocation(targetWord.value, newLoc, previewWord.value);
+async function save() {
+  const word = targetWord.value;
+  if (!word) return;
+  // Right after a change the old word text is still shown: look the new one up
+  // first, so a location is never saved with the text of another word.
+  if (checkedLocation !== selectedLocation()) {
+    if (debounceTimer) clearTimeout(debounceTimer);
+    await fetchQuranWord();
+    if (targetWord.value !== word || checkedLocation !== selectedLocation()) return;
+  }
+  if (!isValid.value || !previewWord.value) return;
+  projectStore.rebindWordLocation(word, checkedLocation, previewWord.value);
   close();
 }
 
@@ -267,7 +301,7 @@ function handleKeydown(e: KeyboardEvent) {
   if (e.key === 'Escape') {
     close();
   } else if (e.key === 'Enter' && isValid.value && !isLoading.value && previewWord.value) {
-    save();
+    void save();
   }
 }
 
@@ -323,22 +357,11 @@ defineExpose({
   border-bottom: 1px solid var(--border-subtle);
 }
 
-.header-titles {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
 .modal-title {
   font-size: 15px;
   font-weight: 700;
   color: var(--text-main);
   margin: 0;
-}
-
-.modal-subtitle {
-  font-size: var(--text-xs);
-  color: var(--text-dim);
 }
 
 .close-btn {
@@ -423,13 +446,6 @@ defineExpose({
   display: flex;
   flex-direction: column;
   gap: 4px;
-}
-
-.ayah-snippet-label {
-  font-size: 0.7rem;
-  color: var(--text-dim);
-  text-align: right;
-  direction: rtl;
 }
 
 .ayah-snippet-content {

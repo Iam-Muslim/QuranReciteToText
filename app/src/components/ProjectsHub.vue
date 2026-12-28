@@ -261,7 +261,7 @@
 
               <div class="card-meta-line">
                 <span class="meta-tag surah-count-pill">
-                  <span>{{ (item.available_surahs?.length || item.total_surahs || 0) }} Surahs</span>
+                  <span>{{ surahCountLabel(item.available_surahs?.length || item.total_surahs || 0) }}</span>
                 </span>
 
                 <span v-if="item.riwayah" class="meta-tag riwayah-pill" :title="`Riwayah: ${item.riwayah}`">
@@ -371,7 +371,7 @@
                 <button v-if="isTauriEnv" class="btn-card-action" @click="revealProjectInExplorer(p)" title="Open in Explorer">
                   <Folder :size="12" />
                 </button>
-                <button class="btn-card-action" @click="exportProject(p)" title="Download .qproj">
+                <button class="btn-card-action" @click="exportProject(p)" title="Download project (.json)">
                   <Download :size="12" />
                 </button>
                 <button
@@ -408,7 +408,7 @@
                 </span>
 
                 <span v-if="p.surahs_count > 0" class="meta-tag surah-count-pill">
-                  <span>{{ p.surahs_count }} {{ p.surahs_count === 1 ? 'Surah' : 'Surahs' }}</span>
+                  <span>{{ surahCountLabel(p.surahs_count) }}</span>
                 </span>
 
                 <span v-if="p.riwayah" class="meta-tag riwayah-pill" :title="`Riwayah: ${p.riwayah}`">
@@ -955,9 +955,20 @@ const projectToDelete = ref<ProjectSummary | null>(null);
 const isDeleting = ref(false);
 const loadError = ref('');
 
+let toastTimer: ReturnType<typeof setTimeout> | undefined;
+let errorTimer: ReturnType<typeof setTimeout> | undefined;
+
 function showToast(msg: string) {
   toastMessage.value = msg;
-  setTimeout(() => { toastMessage.value = ''; }, 3500);
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { toastMessage.value = ''; }, 3500);
+}
+
+/** A newer message restarts the clock, so it is never cut short by an older one. */
+function showError(msg: string, durationMs: number) {
+  loadError.value = msg;
+  clearTimeout(errorTimer);
+  errorTimer = setTimeout(() => { loadError.value = ''; }, durationMs);
 }
 
 function requestDelete(p: ProjectSummary) {
@@ -976,8 +987,7 @@ async function confirmAndExecuteDelete() {
     await deleteProject(target);
     projectToDelete.value = null;
   } catch (err) {
-    loadError.value = `Failed to delete project: ${errorMessage(err)}`;
-    setTimeout(() => { loadError.value = ''; }, 4000);
+    showError(`Failed to delete project: ${errorMessage(err)}`, 4000);
   } finally {
     isDeleting.value = false;
   }
@@ -1045,8 +1055,7 @@ async function fetchCloudProjects() {
       cloudFetchError.value = offlineMsg;
     }
     if (activeViewMode.value === 'cloud') {
-      loadError.value = offlineMsg;
-      setTimeout(() => { loadError.value = ''; }, 4000);
+      showError(offlineMsg, 4000);
     }
     return;
   }
@@ -1063,8 +1072,7 @@ async function fetchCloudProjects() {
     const msg = `Failed to fetch Hugging Face dataset: ${errorMessage(err)}`;
     cloudFetchError.value = msg;
     if (activeViewMode.value === 'cloud') {
-      loadError.value = msg;
-      setTimeout(() => { loadError.value = ''; }, 4000);
+      showError(msg, 4000);
     }
   } finally {
     if (gen === cloudFetchGeneration) {
@@ -1095,16 +1103,14 @@ async function handleOpenHfProject(item: CloudReciterProject) {
       await fetchProjects();
     } else {
       failedCloudProject.value = item;
-      loadError.value = `Failed to open "${item.project_name}" from Hugging Face.`;
-      setTimeout(() => { loadError.value = ''; }, 3500);
+      showError(`Failed to open "${item.project_name}" from Hugging Face.`, 3500);
     }
   } catch (err) {
     if (err instanceof Error && err.name === 'AbortError') {
       showToast('Import cancelled.');
     } else {
       failedCloudProject.value = item;
-      loadError.value = `Failed to open "${item.project_name}": ${errorMessage(err)}`;
-      setTimeout(() => { loadError.value = ''; }, 5000);
+      showError(`Failed to open "${item.project_name}": ${errorMessage(err)}`, 5000);
     }
   } finally {
     if (activeCloudImport.value === controller) activeCloudImport.value = null;
@@ -1272,6 +1278,8 @@ async function confirmRename(payload: { projectName: string; reciterName?: strin
       if (currentHfRepo.value) writeCloudCache(currentHfRepo.value, cloudProjects.value);
       renamingCard.value = null;
       showToast(`Renamed "${updated.project_name}" on Hugging Face.`);
+      // Refresh the list so an open linked local project shows its new name.
+      void fetchProjects();
     }
   } catch (err) {
     renameError.value = errorMessage(err);
@@ -1612,10 +1620,12 @@ async function fetchProjects(retries?: number | Event) {
         projectStore.isDirty.value;
 
       if (isActualProject) {
-        const existingIdx = list.findIndex(p => 
-          getProjectFileName(p) === activeFileName || 
-          p.project_name === projectStore.project.project_name
-        );
+        // Projects may share a display name, so the name only identifies one
+        // that has no file yet.
+        let existingIdx = list.findIndex(p => getProjectFileName(p) === activeFileName);
+        if (existingIdx === -1 && !projectStore.project.file_name) {
+          existingIdx = list.findIndex(p => p.project_name === projectStore.project.project_name);
+        }
         if (existingIdx === -1) {
           list.unshift(normalizeProjectSummary({
             ...projectStore.project,
@@ -1711,16 +1721,18 @@ async function handleCreateProject() {
       newRiwayah.value = 'Hafs';
       await fetchProjects();
     } else {
-      loadError.value = 'Could not create the project. Check the name and try again.';
-      setTimeout(() => { loadError.value = ''; }, 4000);
+      showError('Could not create the project. Check the name and try again.', 4000);
     }
   } catch (err) {
     console.warn('Could not create project:', err);
-    loadError.value = `Failed to create project: ${errorMessage(err)}`;
-    setTimeout(() => { loadError.value = ''; }, 4000);
+    showError(`Failed to create project: ${errorMessage(err)}`, 4000);
   } finally {
     isCreating.value = false;
   }
+}
+
+function surahCountLabel(count: number): string {
+  return `${count} ${count === 1 ? 'Surah' : 'Surahs'}`;
 }
 
 function triggerFileInput() {
@@ -1750,6 +1762,10 @@ function loadFile(file: File) {
         && Array.isArray(parsed.surahs);
 
       if (isProject) {
+        await projectStore.settlePendingEdits();
+        // An exported project still names the stored file it came from. Saving
+        // the opened copy there would overwrite newer work with an old backup.
+        delete parsed.file_name;
         projectStore.loadProject(parsed);
         projectStore.currentTab.value = 'studio';
         // Shared-link mode: keep the opened project (and its audio) in the vault
@@ -1771,8 +1787,7 @@ function loadFile(file: File) {
       // Timings alone are silent — ask for the recitation audio right away.
       projectStore.promptForMissingAudio(file.name, result.surahs.map(s => s.surah_number));
     } catch (err) {
-      loadError.value = `Failed to load: ${errorMessage(err)}`;
-      setTimeout(() => { loadError.value = ''; }, 5000);
+      showError(`Failed to load: ${errorMessage(err)}`, 5000);
     }
   };
   reader.readAsText(file);
@@ -1783,8 +1798,7 @@ async function openProject(p: ProjectSummary) {
   if (fname) {
     const ok = await projectStore.openProjectByFileName(fname);
     if (!ok) {
-      loadError.value = `Unable to open "${p.project_name}".`;
-      setTimeout(() => { loadError.value = ''; }, 4000);
+      showError(`Unable to open "${p.project_name}".`, 4000);
     }
   }
 }
@@ -1811,15 +1825,14 @@ async function deleteProject(p: ProjectSummary) {
   const fname = getProjectFileName(p);
   if (!fname) return;
   const ok = await projectStore.deleteProjectFile(fname);
-  if (ok) {
-    projectsList.value = projectsList.value.filter(item => getProjectFileName(item) !== fname);
-    try {
-      localStorage.setItem(CACHE_KEY, JSON.stringify(projectsList.value));
-    } catch (error) {
-      console.warn('Could not cache project list:', error);
-    }
-    await fetchProjects();
+  if (!ok) throw new Error('The project file could not be deleted.');
+  projectsList.value = projectsList.value.filter(item => getProjectFileName(item) !== fname);
+  try {
+    localStorage.setItem(CACHE_KEY, JSON.stringify(projectsList.value));
+  } catch (error) {
+    console.warn('Could not cache project list:', error);
   }
+  await fetchProjects();
 }
 
 async function duplicateProject(p: ProjectSummary) {
@@ -1835,6 +1848,8 @@ async function exportProject(p: ProjectSummary) {
   const fname = getProjectFileName(p);
   if (!fname) return;
   try {
+    // The file on disk may be a moment behind the open project.
+    if (projectStore.project.file_name === fname) await projectStore.settlePendingEdits();
     let data: any = null;
     if (isTauriEnvironment()) {
       try {
@@ -1852,8 +1867,7 @@ async function exportProject(p: ProjectSummary) {
       data = projectStore.buildPersistentSnapshot();
     }
     if (!data) {
-      loadError.value = `Unable to export project "${p.project_name}".`;
-      setTimeout(() => { loadError.value = ''; }, 3000);
+      showError(`Unable to export project "${p.project_name}".`, 3000);
       return;
     }
 
@@ -1892,8 +1906,7 @@ async function exportProject(p: ProjectSummary) {
     URL.revokeObjectURL(url);
   } catch (err) {
     console.error('Failed to export:', err);
-    loadError.value = `Export failed: ${errorMessage(err)}`;
-    setTimeout(() => { loadError.value = ''; }, 3000);
+    showError(`Export failed: ${errorMessage(err)}`, 3000);
   }
 }
 

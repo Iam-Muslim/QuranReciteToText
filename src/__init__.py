@@ -44,6 +44,7 @@ from src.models import (
 )
 from src.minimal_export import write_minimal_timings
 from src.audio import AudioDecoder, _resample_audio
+from src.model_download import ensure_zipformer_model
 from src.transcriber import ZipformerONNX, SpeechRecoveryEngine
 from src.aligner.ctc_aligner import CtcViterbiAligner, warmup_aligner_jit
 from src.matching import (
@@ -78,6 +79,10 @@ class AudioPipeline:
 
         if on_status:
             on_status("Loading Zipformer & Quran lexicon...", 6)
+
+        # Outside the thread pool below, so Ctrl+C can stop the download at once.
+        if need_zipformer:
+            ensure_zipformer_model(config.DEFAULT_MODEL_PATH)
 
         if need_zipformer or need_matcher:
             from concurrent.futures import ThreadPoolExecutor

@@ -1,4 +1,5 @@
-use std::io::{BufRead, BufReader};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::path::{Path, PathBuf};
@@ -60,12 +61,28 @@ fn collect_media_tool_candidates(
     candidates
 }
 
+/// Working tool paths found earlier in this session. Checking a candidate starts
+/// a process, so doing it once instead of before every probe saves CPU and disk.
+/// Only successes are kept: a tool installed later is still found.
+static RESOLVED_MEDIA_TOOLS: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+
+fn cached_media_tool(tool_name: &str) -> Option<String> {
+    let guard = RESOLVED_MEDIA_TOOLS.lock().unwrap_or_else(|e| e.into_inner());
+    let path = guard.as_ref()?.get(tool_name)?.clone();
+    // A bare name is looked up on PATH by the OS; a real path must still exist.
+    (path == tool_name || Path::new(&path).is_file()).then_some(path)
+}
+
 fn resolve_media_tool(
     app_handle: Option<&AppHandle>,
     tool_name: &str,
     exe_name: &str,
     fallback_paths: &[&str],
 ) -> Option<String> {
+    if let Some(path) = cached_media_tool(tool_name) {
+        return Some(path);
+    }
+
     let resource_dir = app_handle.and_then(|handle| handle.path().resource_dir().ok());
     let exe_path = std::env::current_exe().ok();
     let exe_dir = exe_path.as_deref().and_then(|p| p.parent());
@@ -78,7 +95,28 @@ fn resolve_media_tool(
         fallback_paths,
     );
 
-    candidates.into_iter().find(|c| verify_media_binary(c))
+    let found = candidates.into_iter().find(|c| verify_media_binary(c))?;
+    RESOLVED_MEDIA_TOOLS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashMap::new)
+        .insert(tool_name.to_string(), found.clone());
+    Some(found)
+}
+
+/// Appends a line and keeps only the last `max_len` bytes. The cut moves forward
+/// to a character boundary: file names in FFmpeg messages are often Arabic, and
+/// cutting inside a character would panic.
+fn push_log_tail(buf: &mut String, line: &str, max_len: usize) {
+    buf.push_str(line);
+    buf.push('\n');
+    if buf.len() > max_len {
+        let mut cut = buf.len() - max_len;
+        while !buf.is_char_boundary(cut) {
+            cut += 1;
+        }
+        buf.drain(0..cut);
+    }
 }
 
 /// Resolves ffmpeg executable path from bundled resources, known locations, or PATH.
@@ -473,6 +511,7 @@ fn normalize_audio_timestamps_impl(app_handle: &AppHandle, file_path: String) ->
     let mut cmd = Command::new(&ffmpeg_path);
     cmd.args(&args);
     configure_command_no_window(&mut cmd);
+    cmd.stdin(Stdio::null());
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
 
@@ -510,12 +549,7 @@ fn normalize_audio_timestamps_impl(app_handle: &AppHandle, file_path: String) ->
     let stderr_handle = std::thread::spawn(move || {
         for line in BufReader::new(stderr_pipe).lines().flatten() {
             if let Ok(mut buf) = stderr_tail_clone.lock() {
-                buf.push_str(&line);
-                buf.push('\n');
-                if buf.len() > 8000 {
-                    let cut = buf.len() - 8000;
-                    buf.drain(0..cut);
-                }
+                push_log_tail(&mut buf, &line, 8000);
             }
         }
     });
@@ -578,31 +612,64 @@ fn normalize_audio_timestamps_impl(app_handle: &AppHandle, file_path: String) ->
 pub const DEFAULT_WAVEFORM_SAMPLE_RATE_HZ: u32 = 8000;
 pub const DEFAULT_SAMPLES_PER_PEAK: usize = 40; // 8000 Hz / 40 = 200 peaks/sec (5 ms resolution)
 
-/// Converts mono 16-bit signed LE PCM bytes into normalized absolute peak amplitudes (0.0..=1.0).
-pub fn extract_peaks_from_pcm_s16le(raw_data: &[u8], samples_per_peak: usize) -> Vec<f32> {
-    let chunk_size = samples_per_peak.max(1);
-    let mut peaks = Vec::with_capacity(raw_data.len() / (2 * chunk_size) + 1);
-    let mut chunk_max = 0.0f32;
-    let mut sample_count = 0usize;
+/// Converts mono 16-bit signed LE PCM into normalized absolute peak amplitudes
+/// (0.0..=1.0) while it streams in, so a long recitation never has to be held in
+/// memory as raw audio (about 115 MB for two hours).
+struct PeakAccumulator {
+    samples_per_peak: usize,
+    peaks: Vec<f32>,
+    chunk_max: f32,
+    sample_count: usize,
+    /// First byte of a sample that was split between two reads.
+    pending_byte: Option<u8>,
+}
 
-    for chunk in raw_data.chunks_exact(2) {
-        let sample = i16::from_le_bytes([chunk[0], chunk[1]]);
+impl PeakAccumulator {
+    fn new(samples_per_peak: usize) -> Self {
+        Self {
+            samples_per_peak: samples_per_peak.max(1),
+            peaks: Vec::new(),
+            chunk_max: 0.0,
+            sample_count: 0,
+            pending_byte: None,
+        }
+    }
+
+    fn push_sample(&mut self, sample: i16) {
         let abs_sample = (sample as f32).abs() / 32768.0;
-        if abs_sample > chunk_max {
-            chunk_max = abs_sample;
+        if abs_sample > self.chunk_max {
+            self.chunk_max = abs_sample;
         }
-        sample_count += 1;
-        if sample_count >= chunk_size {
-            peaks.push(chunk_max);
-            chunk_max = 0.0;
-            sample_count = 0;
+        self.sample_count += 1;
+        if self.sample_count >= self.samples_per_peak {
+            self.peaks.push(self.chunk_max);
+            self.chunk_max = 0.0;
+            self.sample_count = 0;
         }
-    }
-    if sample_count > 0 {
-        peaks.push(chunk_max);
     }
 
-    peaks
+    fn push_bytes(&mut self, mut bytes: &[u8]) {
+        if let Some(low) = self.pending_byte.take() {
+            let Some((&high, rest)) = bytes.split_first() else {
+                self.pending_byte = Some(low);
+                return;
+            };
+            self.push_sample(i16::from_le_bytes([low, high]));
+            bytes = rest;
+        }
+        let samples = bytes.chunks_exact(2);
+        self.pending_byte = samples.remainder().first().copied();
+        for sample in samples {
+            self.push_sample(i16::from_le_bytes([sample[0], sample[1]]));
+        }
+    }
+
+    fn finish(mut self) -> Vec<f32> {
+        if self.sample_count > 0 {
+            self.peaks.push(self.chunk_max);
+        }
+        self.peaks
+    }
 }
 
 /// Extracts a high-resolution waveform peak array (200 peaks/sec normalized 0.0-1.0)
@@ -642,28 +709,70 @@ fn get_audio_waveform_impl(app_handle: &AppHandle, file_path: String) -> Result<
         "-",
     ]);
     configure_command_no_window(&mut cmd);
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
 
-    let output = cmd.output().map_err(|e| format!("Unable to execute ffmpeg: {}", e))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("FFmpeg error extracting waveform: {}", stderr));
+    let mut child = cmd.spawn().map_err(|e| format!("Unable to execute ffmpeg: {}", e))?;
+    let mut stdout_pipe = child.stdout.take().ok_or("Failed to capture FFmpeg audio stream")?;
+    let stderr_pipe = child.stderr.take().ok_or("Failed to capture FFmpeg error stream")?;
+
+    // Both pipes must be drained at the same time, or FFmpeg blocks on a full one.
+    let stderr_handle = std::thread::spawn(move || {
+        let mut tail = String::new();
+        let mut reader = BufReader::new(stderr_pipe);
+        let mut line = Vec::new();
+        while matches!(reader.read_until(b'\n', &mut line), Ok(read) if read > 0) {
+            push_log_tail(&mut tail, String::from_utf8_lossy(&line).trim_end(), 8000);
+            line.clear();
+        }
+        tail
+    });
+
+    let mut peaks = PeakAccumulator::new(DEFAULT_SAMPLES_PER_PEAK);
+    let mut buffer = vec![0u8; 64 * 1024];
+    let read_error = loop {
+        match stdout_pipe.read(&mut buffer) {
+            Ok(0) => break None,
+            Ok(read) => peaks.push_bytes(&buffer[..read]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => break Some(e),
+        }
+    };
+    if read_error.is_some() {
+        let _ = child.kill();
     }
 
-    Ok(extract_peaks_from_pcm_s16le(
-        &output.stdout,
-        DEFAULT_SAMPLES_PER_PEAK,
-    ))
+    let status = child
+        .wait()
+        .map_err(|e| format!("Failed to wait for ffmpeg: {}", e))?;
+    let stderr_text = stderr_handle.join().unwrap_or_default();
+    if let Some(e) = read_error {
+        return Err(format!("Failed reading audio from ffmpeg: {}", e));
+    }
+    if !status.success() {
+        return Err(format!("FFmpeg error extracting waveform: {}", stderr_text));
+    }
+
+    Ok(peaks.finish())
 }
 
 /// Returns exact audio duration in milliseconds via ffprobe (matches QuranCaption commands::media::get_duration).
+/// Runs off the main thread so a slow disk never freezes the window.
 #[tauri::command]
-pub fn get_duration(app_handle: AppHandle, file_path: &str) -> Result<i64, String> {
+pub async fn get_duration(app_handle: AppHandle, file_path: String) -> Result<i64, String> {
+    tauri::async_runtime::spawn_blocking(move || get_duration_impl(&app_handle, &file_path))
+        .await
+        .map_err(|e| format!("Audio duration task failed: {}", e))?
+}
+
+fn get_duration_impl(app_handle: &AppHandle, file_path: &str) -> Result<i64, String> {
     let path = Path::new(file_path);
     if !path.exists() {
         return Ok(-1);
     }
 
-    let ffprobe_path = resolve_ffprobe(Some(&app_handle))
+    let ffprobe_path = resolve_ffprobe(Some(app_handle))
         .ok_or_else(|| "ffprobe binary not found".to_string())?;
 
     let mut cmd = Command::new(&ffprobe_path);
@@ -900,22 +1009,43 @@ fn split_audio_segments_impl(
 
 #[cfg(test)]
 mod tests {
-    use super::{collect_media_tool_candidates, extract_peaks_from_pcm_s16le};
+    use super::{collect_media_tool_candidates, push_log_tail, PeakAccumulator};
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
-    fn extract_peaks_from_pcm_s16le_preserves_silences_and_peaks() {
+    fn log_tail_never_cuts_inside_an_arabic_character() {
+        let mut buf = String::new();
+        for _ in 0..40 {
+            push_log_tail(&mut buf, "سورة البقرة.mp3: x", 101);
+            assert!(buf.len() <= 101);
+        }
+        assert!(buf.ends_with("سورة البقرة.mp3: x\n"));
+    }
+
+    #[test]
+    fn peak_accumulator_preserves_silences_and_peaks_for_any_read_size() {
         // 8 samples (4 per peak): [0, 0, 0, 0] -> 0.0, [16384, -32768, 100, 0] -> 1.0
         let samples: [i16; 8] = [0, 0, 0, 0, 16384, -32768, 100, 0];
         let mut bytes = Vec::with_capacity(samples.len() * 2);
         for s in samples {
             bytes.extend_from_slice(&s.to_le_bytes());
         }
-        let peaks = extract_peaks_from_pcm_s16le(&bytes, 4);
-        assert_eq!(peaks.len(), 2);
-        assert_eq!(peaks[0], 0.0);
-        assert!((peaks[1] - 1.0).abs() < 1e-6);
+        for read_size in 1..=bytes.len() {
+            let mut accumulator = PeakAccumulator::new(4);
+            for part in bytes.chunks(read_size) {
+                accumulator.push_bytes(part);
+            }
+            let peaks = accumulator.finish();
+            assert_eq!(peaks.len(), 2, "read size {read_size}");
+            assert_eq!(peaks[0], 0.0);
+            assert!((peaks[1] - 1.0).abs() < 1e-6);
+        }
+
+        // An unfinished last window still counts as one peak.
+        let mut accumulator = PeakAccumulator::new(4);
+        accumulator.push_bytes(&bytes[..10]);
+        assert_eq!(accumulator.finish().len(), 2);
     }
 
     #[test]

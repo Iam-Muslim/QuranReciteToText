@@ -1,8 +1,13 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRepo, deleteRepo } from '@huggingface/hub';
 import type { AlignerProject, SurahItem } from '../../types/aligner';
+import { FakeHub } from './fakeHub';
 
-const TOKEN = process.env.HF_TEST_TOKEN?.trim() ?? '';
+// Runs offline against an in-memory Hub. With HF_TEST_TOKEN set, the same
+// tests run against a temporary private dataset on the real Hugging Face.
+const LIVE_TOKEN = process.env.HF_TEST_TOKEN?.trim() ?? '';
+const TOKEN = LIVE_TOKEN || 'hf_offline_token';
+const fakeHub = new FakeHub();
 
 vi.mock('../projectVault', async () => {
   const actual = await vi.importActual<typeof import('../projectVault')>('../projectVault');
@@ -97,12 +102,16 @@ function makeLocalProject(id: string, name: string, reciter: string, surahs: Sur
   };
 }
 
-describe.skipIf(!TOKEN)('Hugging Face live end-to-end push/pull/sync', () => {
+describe(`Hugging Face end-to-end push/pull/sync (${LIVE_TOKEN ? 'live' : 'offline'})`, () => {
   let repo = '';
   let username = '';
   let pushedProject!: AlignerProject;
 
   beforeAll(async () => {
+    if (!LIVE_TOKEN) {
+      fakeHub.tokens.set(TOKEN, 'tester');
+      vi.stubGlobal('fetch', fakeHub.fetch);
+    }
     const res = await fetch('https://huggingface.co/api/whoami-v2', {
       headers: { Authorization: `Bearer ${TOKEN}` },
     });
@@ -118,7 +127,7 @@ describe.skipIf(!TOKEN)('Hugging Face live end-to-end push/pull/sync', () => {
   }, 60_000);
 
   afterAll(async () => {
-    if (!repo) return;
+    if (!repo || !LIVE_TOKEN) return;
     try {
       await deleteRepo({
         repo: { type: 'dataset', name: repo },
@@ -131,6 +140,7 @@ describe.skipIf(!TOKEN)('Hugging Face live end-to-end push/pull/sync', () => {
 
   beforeEach(() => {
     installStorage();
+    if (!LIVE_TOKEN) vi.stubGlobal('fetch', fakeHub.fetch);
     setHfRepo(repo);
     setHfToken(TOKEN);
     vi.spyOn(projectStore, 'scheduleAutosave').mockImplementation(() => {});

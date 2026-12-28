@@ -1,6 +1,12 @@
 import { describe, it, expect } from 'vitest';
 import type { SurahItem } from '../../types/aligner';
-import { planSharedAudioClips, shiftSurahTimingsForClip } from '../surahPlayback';
+import {
+  evaluateSurahPlaybackAdvance,
+  findNextSurahToPlay,
+  getSurahTimeBounds,
+  planSharedAudioClips,
+  shiftSurahTimingsForClip,
+} from '../surahPlayback';
 
 function makeSurah(
   surahNumber: number,
@@ -56,6 +62,56 @@ function makeSurah(
         ],
   };
 }
+
+describe('moving on to the next surah', () => {
+  const shared = 'https://host/shared.mp3';
+  const evaluate = (surahs: SurahItem[], time: number, extra = {}) => evaluateSurahPlaybackAdvance({
+    surahs,
+    currentSurahNumber: surahs[0].surah_number,
+    currentAudioTime: time,
+    audioDuration: 0,
+    loopMode: 'none',
+    isRangePlaying: false,
+    playbackStartedAtOrBeforeEnd: true,
+    isMediaEnded: false,
+    ...extra,
+  });
+  const next = (surahs: SurahItem[], time: number, extra = {}) =>
+    evaluate(surahs, time, extra).target?.surah.surah_number;
+
+  it('follows the recording when both surahs share it', () => {
+    const surahs = [makeSurah(1, 0, 10, shared), makeSurah(2, 12, 20, shared)];
+    expect(next(surahs, 9.9)).toBeUndefined();
+    expect(next(surahs, 10.05)).toBeUndefined();
+    expect(next(surahs, 10.1)).toBe(2);
+    expect(evaluate(surahs, 11.7)).toMatchObject({ action: 'advance', seamless: true });
+  });
+
+  it('waits for the end of a file of its own, or for a short pause before a long tail', () => {
+    const surahs = [makeSurah(1, 0, 10, 'https://host/1.mp3'), makeSurah(2, 0, 20, 'https://host/2.mp3')];
+    expect(next(surahs, 10.8, { audioDuration: 11 })).toBeUndefined();
+    expect(next(surahs, 10.96, { audioDuration: 11 })).toBe(2);
+    expect(next(surahs, 10.3, { audioDuration: 60 })).toBeUndefined();
+    expect(next(surahs, 10.4, { audioDuration: 60 })).toBe(2);
+    // The file may end a moment before the last word is marked to end.
+    expect(next(surahs, 9.95, { audioDuration: 9.98 })).toBe(2);
+    expect(next(surahs, 3, { isMediaEnded: true })).toBe(2);
+  });
+
+  it('reads no other surah while the current one is still playing', () => {
+    const surahs = [makeSurah(1, 0, 10, shared), makeSurah(2, 12, 20, shared)];
+    Object.defineProperty(surahs[1], 'ayahs', { get: () => { throw new Error('scanned'); } });
+    const currentBounds = getSurahTimeBounds(surahs[0]);
+    expect(evaluate(surahs, 5, { currentBounds })).toEqual({ action: 'none' });
+  });
+
+  it('continues in list order after the last surah of a shared recording', () => {
+    const surahs = [makeSurah(2, 12, 20, shared), makeSurah(1, 0, 10, shared), makeSurah(3, 0, 5, 'https://host/3.mp3')];
+    expect(findNextSurahToPlay(surahs, 1)?.surah.surah_number).toBe(2);
+    expect(findNextSurahToPlay(surahs, 2)?.surah.surah_number).toBe(3);
+    expect(findNextSurahToPlay(surahs, 3)).toBeNull();
+  });
+});
 
     describe('multi-surah shared audio splitting', () => {
       it('ignores separate audio files and single-surah projects', () => {
@@ -120,4 +176,11 @@ function makeSurah(
             expect(shifted.ayahs[0].segments[0].words[0].phonemes?.[0].end).toBe(3);
             expect(shifted.peaks?.length).toBe(22);
           });
+
+  it('gives the first clip only its own part of the waveform', () => {
+    const surah = makeSurah(78, 0.4, 50, 'asset://localhost/full.mp3', 'C:\\Audio\\full.mp3');
+    surah.audio_duration_seconds = 200;
+    surah.peaks = Array.from({ length: 200 }, (_, i) => i / 200);
+    expect(shiftSurahTimingsForClip(surah, 0, 50).peaks).toEqual(surah.peaks.slice(0, 50));
+  });
         });

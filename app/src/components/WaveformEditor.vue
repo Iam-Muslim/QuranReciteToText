@@ -318,7 +318,7 @@
         <button
           class="bar-btn prev-ayah-btn"
           @click="projectStore.jumpToPrevAyah()"
-          title="Previous Ayah ([)"
+          title="Previous Ayah"
           :disabled="!hasAudioLoaded && timelineSegments.length === 0"
         >
           <ChevronLeft :size="15" />
@@ -337,7 +337,7 @@
         <button
           class="bar-btn next-ayah-btn"
           @click="projectStore.jumpToNextAyah()"
-          title="Next Ayah (])"
+          title="Next Ayah"
           :disabled="!hasAudioLoaded && timelineSegments.length === 0"
         >
           <ChevronRight :size="15" />
@@ -500,7 +500,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted, onUnmounted, watch, computed, nextTick } from 'vue';
+import { ref, shallowRef, onMounted, onUnmounted, watch, computed, nextTick } from 'vue';
 import { projectStore } from '../services/projectStore';
 import { isTauriEnvironment, getAudioStreamUrl, resolveAudioSourceUrl } from '../services/api';
 import type { AlignedWord, TimelineSegmentItem } from '../types/aligner';
@@ -561,15 +561,16 @@ const wordPlayheadLine = ref<HTMLElement | null>(null);
 const waveformPlayheadLine = ref<HTMLElement | null>(null);
 const isDraggingFile = ref(false);
 const isUploadingAudio = ref(false);
-const selectedWordStartTime = ref<number | null>(null);
+/** The word that was picked: a word recited twice has the same location in both places. */
+const pickedWord = shallowRef<AlignedWord | null>(null);
 let resizeObserver: ResizeObserver | null = null;
 
 const selectedWord = computed<AlignedWord | undefined>(() => {
-  if (!projectStore.activeWordLocation.value) return undefined;
-  return projectStore.findWordByLocation(
-    projectStore.activeWordLocation.value,
-    selectedWordStartTime.value ?? undefined
-  );
+  const location = projectStore.activeWordLocation.value;
+  if (!location) return undefined;
+  const word = pickedWord.value;
+  if (word?.location === location && projectStore.activeWords.value.includes(word)) return word;
+  return projectStore.findWordByLocation(location, word?.start);
 });
 
 let playbackStartedAtOrBeforeEnd = true;
@@ -590,8 +591,11 @@ function scrollTimelineToTime(targetTime: number) {
   });
 }
 
+/** Read on every animation frame while playing; recalculated only when a timing changes. */
+const activeSurahBounds = computed(() => getSurahTimeBounds(projectStore.activeSurah.value));
+
 function updatePlaybackReferenceTime(t: number) {
-  const bounds = getSurahTimeBounds(projectStore.activeSurah.value);
+  const bounds = activeSurahBounds.value;
   playbackStartedAtOrBeforeEnd = !bounds || t <= bounds.end + END_CROSSING_GRACE_SECONDS;
 }
 
@@ -666,6 +670,7 @@ function handleLoopCheck(t: number) {
     isRangePlaying: projectStore.isWordRangePlaying.value,
     playbackStartedAtOrBeforeEnd,
     isMediaEnded: false,
+    currentBounds: activeSurahBounds.value,
   });
   if (decision.action === 'advance' && decision.target) {
     executeSurahAutoAdvance(decision.target, decision.seamless === true);
@@ -879,7 +884,7 @@ function handleSegmentClick(seg: TimelineSegmentItem) {
 
 function handleWordClick(w: AlignedWord) {
   if (consumeSuppressedTap()) return;
-  selectedWordStartTime.value = w.start;
+  pickedWord.value = w;
   projectStore.selectWord(w.location, false);
   const ws = transport.getWaveSurfer();
   if (ws) {
@@ -898,9 +903,7 @@ function isTimelineWordActive(w: AlignedWord): boolean {
 
 function isTimelineWordSelected(w: AlignedWord): boolean {
   if (isPlaying.value && projectStore.loopMode.value !== 'word' && !projectStore.isWordRangePlaying.value) return false;
-  if (projectStore.activeWordLocation.value !== w.location) return false;
-  if (selectedWordStartTime.value === null) return true;
-  return Math.abs(selectedWordStartTime.value - w.start) < 0.001;
+  return selectedWord.value === w;
 }
 
 function isSegmentPlaying(seg: TimelineSegmentItem): boolean {
@@ -1059,8 +1062,28 @@ function isTypingTarget(target: EventTarget | null): boolean {
   );
 }
 
+/**
+ * The timeline stays mounted behind the Projects tab and behind dialogs. Its
+ * shortcuts must not change words nobody can see.
+ */
+function isTimelineInFront(): boolean {
+  if (projectStore.currentTab.value !== 'studio') return false;
+  const dialogs = document.querySelectorAll('[role="dialog"], .modal-backdrop');
+  return !Array.from(dialogs).some(dialog => dialog.getClientRects().length > 0);
+}
+
 function handleKeydown(e: KeyboardEvent) {
   if (isTypingTarget(e.target)) return;
+
+  if (!isTimelineInFront()) {
+    // Space still pauses a recitation that keeps playing, except on a button.
+    const onControl = e.target instanceof HTMLElement && e.target.closest('button, a, [role="button"]');
+    if (e.code === 'Space' && !onControl && projectStore.isPlaying.value) {
+      e.preventDefault();
+      togglePlay();
+    }
+    return;
+  }
 
   const ws = transport.getWaveSurfer();
 
@@ -1096,23 +1119,23 @@ function handleKeydown(e: KeyboardEvent) {
     return;
   }
 
-  if (e.altKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight') && projectStore.activeWordLocation.value) {
+  if (e.altKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight') && selectedWord.value) {
     e.preventDefault();
     const nudgeAmount = (e.key === 'ArrowLeft' ? -1 : 1) * (e.shiftKey ? 0.05 : 0.025);
-    projectStore.nudgeWord(projectStore.activeWordLocation.value, nudgeAmount, 'end');
+    projectStore.nudgeWord(selectedWord.value, nudgeAmount, 'end');
     return;
   }
 
-  if ((e.key === 'w' || e.key === 'W') && !e.ctrlKey && !e.metaKey && !e.altKey && projectStore.activeWordLocation.value) {
+  if ((e.key === 'w' || e.key === 'W') && !e.ctrlKey && !e.metaKey && !e.altKey && selectedWord.value) {
     e.preventDefault();
     const curTime = ws ? ws.getCurrentTime() : currentTime.value;
-    projectStore.updateWordStart(projectStore.activeWordLocation.value, curTime);
+    projectStore.updateWordStart(selectedWord.value, curTime);
     return;
   }
-  if ((e.key === 'e' || e.key === 'E') && !e.ctrlKey && !e.metaKey && !e.altKey && projectStore.activeWordLocation.value) {
+  if ((e.key === 'e' || e.key === 'E') && !e.ctrlKey && !e.metaKey && !e.altKey && selectedWord.value) {
     e.preventDefault();
     const curTime = ws ? ws.getCurrentTime() : currentTime.value;
-    projectStore.updateWordEnd(projectStore.activeWordLocation.value, curTime);
+    projectStore.updateWordEnd(selectedWord.value, curTime);
     return;
   }
 
@@ -1166,13 +1189,13 @@ function handleKeydown(e: KeyboardEvent) {
     }
   }
 
-  if (e.key === '[' && projectStore.activeWordLocation.value) {
+  if (e.key === '[' && selectedWord.value) {
     e.preventDefault();
-    projectStore.nudgeWord(projectStore.activeWordLocation.value, e.shiftKey ? -0.05 : -0.01, 'end');
+    projectStore.nudgeWord(selectedWord.value, e.shiftKey ? -0.05 : -0.01, 'end');
   }
-  if (e.key === ']' && projectStore.activeWordLocation.value) {
+  if (e.key === ']' && selectedWord.value) {
     e.preventDefault();
-    projectStore.nudgeWord(projectStore.activeWordLocation.value, e.shiftKey ? 0.05 : 0.01, 'end');
+    projectStore.nudgeWord(selectedWord.value, e.shiftKey ? 0.05 : 0.01, 'end');
   }
   if (e.key === 'Tab') {
     e.preventDefault();
@@ -1383,11 +1406,13 @@ watch(() => projectStore.currentTime.value, (newT) => {
 
 watch(
   [() => projectStore.activeWordLocation.value, () => projectStore.navigationRevision.value],
-  ([loc]) => {
+  ([loc, revision], [, previousRevision]) => {
     const ws = transport.getWaveSurfer();
     if (!ws) return;
-    const word = loc ? projectStore.findWordByLocation(loc, projectStore.currentTime.value) : undefined;
-    selectedWordStartTime.value = word ? word.start : null;
+    // A word clicked here is known already; elsewhere it is the copy nearest to the playhead.
+    const clicked = revision === previousRevision && pickedWord.value?.location === loc ? pickedWord.value : undefined;
+    const word = clicked ?? (loc ? projectStore.findWordByLocation(loc, projectStore.currentTime.value) : undefined);
+    pickedWord.value = word ?? null;
 
     const targetTime = word ? word.start : projectStore.currentTime.value;
     if (!Number.isFinite(targetTime)) return;

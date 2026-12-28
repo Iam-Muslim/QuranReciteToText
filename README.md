@@ -72,7 +72,7 @@ You do not need to use the CLI or edit JSON by hand:
 ## Core Capabilities
 
 - **Up to Letter-Level Timing for Every Word**: Produces start/end timestamps and peak frames for every word and each underlying Arabic letter/phoneme (`phonemes` array), ready for real-time word-by-word highlighting or training speech and Tajweed models.
-- **Fast on CPU, 100% Offline**: Runs on standard CPUs via `onnxruntime` and Numba JIT—no GPU, no PyTorch, and no runtime model downloads (`zipformer_p_arabic_v3.int8.onnx`, `silero_vad_half.onnx`, and `tokens.txt` are bundled in `data/onnx/`).
+- **Fast on CPU, Works Offline**: Runs on standard CPUs via `onnxruntime` and Numba JIT—no GPU and no PyTorch. The speech model (`zipformer_p_arabic_v3.int8.onnx`, ~73 MB) is downloaded once, on first use; after that, alignment needs no internet. `silero_vad_half.onnx` and `tokens.txt` are included in `data/onnx/`.
 - **Automatic Surah & Ayah Detection**: Identifies recited verses from audio alone using Myers bit-parallel matching and DTW alignment.
 - **Handles Real Recitations**: Tracks pauses (*Waqf*), restarts (*Ibtida'*), repetitions (*Takrar*), Isti'adha, Basmalah, and prayer Takbeers without breaking timeline sync.
 - **Tajweed-Aware VAD**: Silero VAD paired with a Madd periodicity guard prevents premature cuts on held vowels (*Madd*) and stop closures (*Qalqalah*).
@@ -91,6 +91,10 @@ git clone https://github.com/Iam-Muslim/QuranReciteToText.git
 cd QuranReciteToText
 pip install -r requirements.txt
 ```
+
+The first run downloads the speech model (~73 MB) into `data/onnx/`. No Hugging Face account or approval is needed. The file is checked after the download, an interrupted download continues where it stopped, and a model already downloaded by the desktop app is reused.
+
+To install the model by hand (for example, on a computer without internet), download [`zipformer_p_arabic_v3.int8.onnx`](https://github.com/Recite-Quran/Natlu/releases/download/models-latest/zipformer_p_arabic_v3.int8.onnx) and place it in `data/onnx/`. To keep it in another folder, set the `QRT_MODEL_DIR` environment variable to that folder.
 
 ### CLI
 
@@ -217,6 +221,6 @@ Before viewing, using, distributing, or modifying any part of this repository, y
 
 - [Qiraat Mapping](https://github.com/Iam-Muslim/ReciteQuran/pull/5)   
 - Projects using this pipeline: [QuranCaption](https://github.com/zonetecde/QuranCaption) &bull; [Qalun-Timing](https://github.com/Jawad18750/qalun-timing)
-- Acoustic Model: [zipformer_p-arabic-v3](https://huggingface.co/Quran-Lab/zipformer_p-arabic-v3) (`zipformer_p_arabic_v3.int8.onnx`) at [Quranlab.ai](https://quranlab.ai)
+- Acoustic Model: [zipformer_p-arabic-v3](https://huggingface.co/Quran-Lab/zipformer_p-arabic-v3) (`zipformer_p_arabic_v3.int8.onnx`) at [Quranlab.ai](https://quranlab.ai), under the Quran-Lab No-Profit License. This project downloads its copy from [this release page](https://github.com/Recite-Quran/Natlu/releases/tag/models-latest), so no Hugging Face account is needed.
 
 - Editor App is built with mostly reference to codes of  [QuranCaption](https://github.com/zonetecde/QuranCaption) which is coded by Brother Rayane <3

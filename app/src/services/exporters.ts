@@ -396,8 +396,14 @@ export function exportMinimalProjectPreview(
   };
 }
 
+/** The reciter is optional and stored as '' when unknown: use the first name that is filled in. */
+function exportReciterName(project: AlignerProject): string {
+  return [project.reciter, project.settings?.reciter_name, project.project_name]
+    .find(name => typeof name === 'string' && name.trim().length > 0) ?? '';
+}
+
 function manifestEntry(project: AlignerProject, folder: string, audioFormat: string) {
-  const reciter = project.reciter ?? project.settings?.reciter_name ?? project.project_name;
+  const reciter = exportReciterName(project);
   const projectSurahs = project.surahs || [];
   const number = Array.from(new Set(projectSurahs.map(surah => surah.surah_number))).sort((a, b) => a - b);
   return {
@@ -430,10 +436,8 @@ export async function exportSurahsAsZip(
   if (format === 'minimal') {
     assertHafsMinimalExport(project.settings?.riwayah);
   }
-  const rawName = project.reciter ?? project.settings?.reciter_name ?? project.project_name;
-  if (typeof rawName !== 'string' || rawName.trim().length === 0) {
-    throw new Error('Project is missing a reciter name.');
-  }
+  const rawName = exportReciterName(project);
+  if (!rawName) throw new Error('Project is missing a reciter name.');
   const safeReciter = sanitizeBatchExportFileName(rawName);
   const folder = `reciters/${safeReciter}`;
 

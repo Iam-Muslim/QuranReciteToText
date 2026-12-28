@@ -19,6 +19,7 @@
   font-display: swap;
   unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
 }
+/* One variable-weight file serves every JetBrains Mono weight, so it is downloaded once. */
 @font-face {
   font-family: 'JetBrains Mono';
   src: url('/fonts/JetBrainsMono-400.woff2') format('woff2');
@@ -28,14 +29,14 @@
 }
 @font-face {
   font-family: 'JetBrains Mono';
-  src: url('/fonts/JetBrainsMono-500.woff2') format('woff2');
+  src: url('/fonts/JetBrainsMono-400.woff2') format('woff2');
   font-weight: 500;
   font-style: normal;
   font-display: swap;
 }
 @font-face {
   font-family: 'JetBrains Mono';
-  src: url('/fonts/JetBrainsMono-600.woff2') format('woff2');
+  src: url('/fonts/JetBrainsMono-400.woff2') format('woff2');
   font-weight: 600;
   font-style: normal;
   font-display: swap;
@@ -335,8 +336,7 @@ html[data-theme='light'] .arabic-quran-text::selection {
   outline: none;
   box-shadow: var(--focus-ring);
 }
-.modal-backdrop:focus-visible,
-:focus-visible.blur-none {
+.modal-backdrop:focus-visible {
   box-shadow: none;
 }
 
@@ -371,23 +371,12 @@ html[data-theme='light'] .arabic-quran-text::selection {
   from { opacity: 0; }
   to   { opacity: 1; }
 }
-@keyframes slide-in-left {
-  from { opacity: 0; transform: translateX(-10px); }
-  to   { opacity: 1; transform: translateX(0); }
-}
-@keyframes slide-in-right {
-  from { opacity: 0; transform: translateX(10px); }
-  to   { opacity: 1; transform: translateX(0); }
-}
 @keyframes spin {
   to { transform: rotate(360deg); }
 }
 
 .anim-rise   { animation: rise-in var(--dur-rise) var(--ease-out) both; }
 .anim-scale  { animation: scale-in var(--dur-rise) var(--ease-out) both; }
-.anim-fade   { animation: fade-in var(--dur-base) var(--ease-out) both; }
-.anim-left   { animation: slide-in-left var(--dur-rise) var(--ease-out) both; }
-.anim-right  { animation: slide-in-right var(--dur-rise) var(--ease-out) both; }
 
 .stagger > * { animation: rise-in var(--dur-rise) var(--ease-out) both; }
 .stagger > *:nth-child(2)  { animation-delay: 30ms; }
@@ -479,24 +468,6 @@ html[data-theme='light'] .arabic-quran-text::selection {
   cursor: not-allowed;
 }
 
-.btn-danger {
-  background: var(--ruby-primary);
-  color: #ffffff;
-  border: none;
-  font-size: var(--text-sm);
-  font-weight: 500;
-  border-radius: var(--radius-sm);
-  padding: 7px 13px;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  cursor: pointer;
-  transition: background var(--dur-fast) var(--ease-out);
-}
-.btn-danger:hover:not(:disabled) {
-  background: #b8433f;
-}
-
 /* ============================================================
    Modals — calm dim, quiet entrance
    ============================================================ */
@@ -553,14 +524,6 @@ html[data-theme='light'] .arabic-quran-text::selection {
   border-radius: var(--radius-xs);
 }
 
-/* Clicked word: a seek target, not the word being recited */
-.quran-word-item.is-selected {
-  background: var(--accent-subtle) !important;
-  border-color: transparent !important;
-  color: var(--text-main) !important;
-  border-radius: var(--radius-xs);
-}
-
 /* Light mode: same emerald highlight as the phoneme view's active word */
 html[data-theme='light'] .quran-word-item.active-karaoke {
   background: #d1fae5 !important;
@@ -580,14 +543,7 @@ html[data-theme='light'] ::highlight(quran-letter-current) {
   color: #a16207 !important;
 }
 
-html[data-theme='light'] .quran-word-item.is-selected {
-  background: rgba(217, 119, 6, 0.14) !important;
-  color: #78350f !important;
-  border-color: rgba(217, 119, 6, 0.28) !important;
-  font-weight: 600;
-}
-
-html[data-theme='light'] .quran-word-item:hover:not(.active-karaoke):not(.is-selected) {
+html[data-theme='light'] .quran-word-item:hover:not(.active-karaoke) {
   background: #f1f5f9;
   border-color: #cbd5e1;
   color: var(--text-main);

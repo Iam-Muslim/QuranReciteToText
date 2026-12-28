@@ -511,8 +511,11 @@ class VersionService {
   /**
    * Downloads and installs the update in-app via signed Tauri updater,
    * or opens the platform installer / release page on GitHub Releases as fallback.
+   *
+   * `beforeInstall` runs after the download: on Windows the installer ends the
+   * app at once, so this is the last moment to save open work.
    */
-  public async downloadAndInstall(): Promise<void> {
+  public async downloadAndInstall(beforeInstall?: () => Promise<void>): Promise<void> {
     // Guard against double-clicks / duplicate callers starting a second
     // download while one is already running or an install is pending.
     if (
@@ -537,7 +540,7 @@ class VersionService {
         this.downloadedBytes.value = 0;
         this.totalBytes.value = 0;
 
-        await this.tauriUpdateInstance.downloadAndInstall((event: any) => {
+        await this.tauriUpdateInstance.download((event: any) => {
           if (event.event === 'Started') {
             this.totalBytes.value = event.data?.contentLength || 0;
             this.downloadedBytes.value = 0;
@@ -554,6 +557,8 @@ class VersionService {
             this.updateState.value = 'installing';
           }
         });
+        await beforeInstall?.();
+        await this.tauriUpdateInstance.install();
 
         this.clearDeferral();
         this.updateState.value = 'done';

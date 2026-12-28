@@ -1895,12 +1895,6 @@ onUnmounted(() => {
   color: var(--text-muted);
 }
 
-.card-title {
-  font-size: var(--text-sm);
-  font-weight: 600;
-  color: var(--text-main);
-}
-
 .hf-link {
   display: inline-flex;
   align-items: center;

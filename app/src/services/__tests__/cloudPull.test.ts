@@ -14,6 +14,7 @@ vi.mock('@huggingface/hub', () => ({
 
 import { syncProjectFromHf } from '../cloudDataset';
 import { projectStore } from '../projectStore';
+import { MemoryIndexedDb } from './memoryIndexedDb';
 import { exportCanonicalJson } from '../exporters';
 
 interface RepoFile {
@@ -187,6 +188,51 @@ describe('syncProjectFromHf (pull)', () => {
     expect(result.localChanges).toBe(true);
     expect(fetchMock).not.toHaveBeenCalled();
     expect(local.surahs[0].ayahs[0].segments[0].words[0].word).toBe('edited');
+  });
+
+  it('keeps the local audio in the copy made before pulling', async () => {
+    const db = new MemoryIndexedDb();
+    vi.stubGlobal('indexedDB', db);
+    vi.stubGlobal('IDBKeyRange', MemoryIndexedDb.KeyRange);
+    const local = project([surah(1, 'edited'), surah(2)]);
+    local.surahs[1].audio_url = 'https://my.server/2.mp3';
+    const hash1 = gitBlobOid(exportCanonicalJson(surah(1, 'original'), true));
+    const hash2 = gitBlobOid(exportCanonicalJson(local.surahs[1], true));
+    local.settings.cloud_synced_files = { 'json/001.json': hash1, 'json/002.json': hash2 };
+    local.settings.cloud_remote_oids = { 'json/001.json': hash1, 'json/002.json': hash2 };
+    setRemote([
+      { type: 'file', path: 'reciters/Ahmed/json/001.json', size: 10, oid: 'moved' },
+      { type: 'file', path: 'reciters/Ahmed/json/002.json', size: 10, oid: hash2 },
+      { type: 'file', path: 'reciters/Ahmed/audio/002.mp3', size: 10, oid: 'a2' },
+    ]);
+    stubJsonFetch({ 1: surah(1, 'remote') });
+
+    const result = await syncProjectFromHf(local, { strategy: 'keep-local-copy' });
+
+    expect(result.success).toBe(true);
+    const copy = db.rows('projects').get(result.copyFile!).data as AlignerProject;
+    expect(copy.surahs[0].ayahs[0].segments[0].words[0].word).toBe('edited');
+    expect(copy.surahs[1].audio_url).toBe('https://my.server/2.mp3');
+    expect(local.surahs[1].audio_url).toContain('huggingface.co');
+  });
+
+  it('changes nothing when another project was opened during the pull', async () => {
+    const local = project([surah(1, 'original')]);
+    local.file_name = 'A.qproj';
+    const hash = gitBlobOid(exportCanonicalJson(local.surahs[0], true));
+    local.settings.cloud_synced_files = { 'json/001.json': hash };
+    local.settings.cloud_remote_oids = { 'json/001.json': hash };
+    setRemote([{ type: 'file', path: 'reciters/Ahmed/json/001.json', size: 10, oid: 'moved' }]);
+    const other = surah(1, 'other project');
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      Object.assign(local, { id: 'p2', file_name: 'B.qproj', surahs: [other] });
+      return new Response(exportCanonicalJson(surah(1, 'remote'), true), { status: 200 });
+    }));
+
+    const result = await syncProjectFromHf(local);
+
+    expect(result.success).toBe(false);
+    expect(local.surahs[0].ayahs[0].segments[0].words[0].word).toBe('other project');
   });
 
   it('replaces local edits with the remote version when discarding', async () => {

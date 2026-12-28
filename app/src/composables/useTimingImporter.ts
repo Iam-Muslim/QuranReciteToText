@@ -89,7 +89,7 @@ export function useTimingImporter(
   const importTotal = ref(0);
 
   const importCurrentName = computed(() => {
-    const pair = timingPairs.value[importIndex.value];
+    const pair = timingPairs.value.find(item => item.status === 'importing');
     return pair?.audio?.name ?? pair?.json?.name ?? pair?.base ?? '';
   });
 
@@ -242,6 +242,7 @@ export function useTimingImporter(
       resetSinglePair({ name: file.name, size: file.size, file }, keepMatchingAudio(file.name));
       errorMessage.value = '';
     };
+    input.oncancel = () => input.remove();
     document.body.appendChild(input);
     input.click();
   }
@@ -282,6 +283,7 @@ export function useTimingImporter(
       mergeTimingPair(pair.base, { name: file.name, size: file.size, file });
       errorMessage.value = '';
     };
+    input.oncancel = () => input.remove();
     document.body.appendChild(input);
     input.click();
   }
@@ -316,48 +318,6 @@ export function useTimingImporter(
     }
     resetSinglePair(json, audio ?? keepMatchingAudio(json.name));
     errorMessage.value = '';
-  }
-
-  async function triggerTimingPick() {
-    if (isTauriEnvironment()) {
-      try {
-        const selected = await openDialog({
-          directory: false,
-          multiple: true,
-          title: 'Select Audio Files and Timings JSON',
-          filters: [
-            { name: 'Audio', extensions: AUDIO_EXTS },
-            { name: 'Timings JSON', extensions: ['json'] }
-          ]
-        });
-        if (!selected) return;
-        const paths = Array.isArray(selected) ? selected : [selected];
-        groupTimingEntries(paths.map(path => {
-          const name = path.split(/[\\/]/).pop() || path;
-          return { name, size: 0, path };
-        }));
-        return;
-      } catch (error) {
-        const message = `File selection failed: ${errorMessageOf(error)}`;
-        errorMessage.value = message;
-        addLog(message, 'error');
-        return;
-      }
-    }
-
-    const input = document.createElement('input');
-    input.type = 'file';
-    input.multiple = true;
-    input.accept = '.json,application/json,audio/*';
-    input.onchange = () => {
-      const files = input.files ? Array.from(input.files) : [];
-      input.remove();
-      if (files.length > 0) {
-        groupTimingEntries(files.map(file => ({ name: file.name, size: file.size, file })));
-      }
-    };
-    document.body.appendChild(input);
-    input.click();
   }
 
   function onDropTiming(event: DragEvent) {
@@ -447,9 +407,10 @@ export function useTimingImporter(
       const files = input.files ? Array.from(input.files) : [];
       input.remove();
       if (files.length > 0) {
-        groupTimingEntries(files.map(file => ({ name: file.name, size: file.size, file })));
+        groupTimingEntries(files.map(file => ({ name: file.name, size: file.size, file })), { skipUnknown: true });
       }
     };
+    input.oncancel = () => input.remove();
     document.body.appendChild(input);
     input.click();
   }
@@ -522,6 +483,7 @@ export function useTimingImporter(
       importIndex.value = index;
       pair.status = 'importing';
       statusMessage.value = `Importing ${pair.base}…`;
+      let unusedBlobUrl: string | undefined;
 
       try {
         const durationSeconds = await readAudioDurationSeconds(pair);
@@ -537,8 +499,12 @@ export function useTimingImporter(
         const audioUrl = audioPath
           ? getAudioStreamUrl(audioPath)
           : pair.audio?.file ? URL.createObjectURL(pair.audio.file) : undefined;
+        if (!audioPath) unusedBlobUrl = audioUrl;
         const result = projectStore.loadAlignedSurah(parsed, audioPath, audioUrl, durationSeconds, true);
         if (!result) throw new Error('No surahs were found in the JSON.');
+        unusedBlobUrl = undefined;
+        // The text is in the project now; it can be read from disk again if needed.
+        if (pair.json?.path) pair.json.text = undefined;
         for (const warning of result.warnings) addLog(`${pair.base}: ${warning}`, 'warn');
 
         const firstSurah = result.surahs[0];
@@ -560,6 +526,7 @@ export function useTimingImporter(
         pair.status = 'error';
         pair.errorMessage = errorMessageOf(error);
         addLog(`${pair.base}: ${pair.errorMessage}`, 'error');
+        if (unusedBlobUrl) URL.revokeObjectURL(unusedBlobUrl);
       }
       progressPercent.value = Math.round(((index + 1) / pairs.length) * 100);
     }
@@ -640,7 +607,6 @@ export function useTimingImporter(
     clearSingleJson,
     clearSingleAudio,
     onDropSingle,
-    triggerTimingPick,
     onDropTiming,
     pickTimingFolder,
     removeTimingPair,

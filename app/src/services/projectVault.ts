@@ -21,9 +21,16 @@ const PROJECTS = 'projects';
 const AUDIO = 'audio';
 const KEY_SEP = '::';
 
+/** Larger recordings are not copied into the browser vault. */
+const MAX_AUDIO_BYTES = 512 * 1024 * 1024;
+
 let dbPromise: Promise<IDBDatabase> | null = null;
-/** Surahs whose session audio is already mirrored into the vault. */
-const audioPersisted = new Set<string>();
+/**
+ * Session audio already mirrored into the vault: audio key → source signature.
+ * Without it every autosave would read each recitation back into memory just to
+ * find out that nothing changed.
+ */
+const handledAudio = new Map<string, string>();
 
 function available(): boolean {
   try {
@@ -44,7 +51,17 @@ function openDb(): Promise<IDBDatabase> {
       if (!db.objectStoreNames.contains(PROJECTS)) db.createObjectStore(PROJECTS, { keyPath: 'file_name' });
       if (!db.objectStoreNames.contains(AUDIO)) db.createObjectStore(AUDIO, { keyPath: 'key' });
     };
-    req.onsuccess = () => resolve(req.result);
+    req.onsuccess = () => {
+      const db = req.result;
+      // The browser may close the connection (storage cleared, newer version in
+      // another tab). Reopen on next use instead of failing until a reload.
+      db.onclose = () => { dbPromise = null; };
+      db.onversionchange = () => {
+        dbPromise = null;
+        db.close();
+      };
+      resolve(db);
+    };
     req.onerror = () => {
       dbPromise = null;
       reject(req.error || new Error('IndexedDB open failed'));
@@ -62,6 +79,26 @@ function asPromise<T>(req: IDBRequest<T>): Promise<T> {
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
   });
+}
+
+/**
+ * Runs writes in one transaction and resolves only when the browser has
+ * committed them. A full disk is reported at commit time, after each single
+ * request already looked successful.
+ */
+function writeTx(db: IDBDatabase, stores: string[], write: (transaction: IDBTransaction) => void): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const transaction = db.transaction(stores, 'readwrite');
+    transaction.oncomplete = () => resolve();
+    transaction.onabort = () => reject(transaction.error ?? new Error('Browser storage write failed'));
+    write(transaction);
+  });
+}
+
+/** Every audio key of one project, so its audio is found without reading all projects. */
+function audioRange(fileName: string): IDBKeyRange {
+  const prefix = `${fileName}${KEY_SEP}`;
+  return IDBKeyRange.bound(prefix, `${prefix}\uffff`);
 }
 
 /** Stable vault key for a project — mirrors desktop `${name}.qproj`. */
@@ -115,7 +152,7 @@ function buildSummary(project: AlignerProject, fileName: string, sizeBytes: numb
       0,
     ),
     created_at: project.created_at ?? new Date().toISOString(),
-    updated_at: new Date().toISOString(),
+    updated_at: project.updated_at ?? project.created_at ?? new Date().toISOString(),
     size_bytes: sizeBytes,
     cloud_origin: Boolean(project.settings?.cloud_origin),
     cloud_repo: project.settings?.cloud_repo ?? '',
@@ -131,51 +168,82 @@ function audioKey(fileName: string, surahNumber: number): string {
 
 export async function vaultSave(file_name: string, project: AlignerProject): Promise<void> {
   const db = await openDb();
-  await asPromise(tx(db, PROJECTS, 'readwrite').put({ file_name, data: project }));
+  await writeTx(db, [PROJECTS], t => { t.objectStore(PROJECTS).put({ file_name, data: project }); });
+}
+
+/** blob: URLs are unique; a data: URL holds the whole audio, so only a fingerprint is kept. */
+function audioSignature(url: string): string {
+  return url.startsWith('data:') ? `data:${url.length}:${url.slice(-64)}` : url;
+}
+
+/** Records that `url` is the audio already stored for this surah. */
+export function rememberStoredAudio(fileName: string, surahNumber: number, url: string): void {
+  handledAudio.set(audioKey(fileName, surahNumber), audioSignature(url));
 }
 
 /**
  * Mirrors session audio (blob:/data: URLs) into the audio store so an
- * opened project keeps playing after a page reload. Same-size audio is
- * skipped — only the first appearance of each blob performs a write.
+ * opened project keeps playing after a page reload. Audio that is already
+ * stored is skipped; replacing a recitation stores the new one.
  */
 export async function persistProjectAudio(file_name: string, surahs: SurahItem[]): Promise<void> {
   for (const s of surahs || []) {
     const url = typeof s.audio_url === 'string' ? s.audio_url : '';
     if (!/^(blob|data):/.test(url)) continue;
     const key = audioKey(file_name, s.surah_number);
+    if (handledAudio.get(key) === audioSignature(url)) continue;
     try {
       const blob = await (await fetch(url)).blob();
-      if (!blob.size || blob.size > 512 * 1024 * 1024) continue;
-      const sig = `${key}:${blob.size}`;
-      if (audioPersisted.has(sig)) continue;
-      const db = await openDb();
-      await asPromise(tx(db, AUDIO, 'readwrite').put({ key, blob, name: s.audio_file ?? '', size: blob.size }));
-      audioPersisted.add(sig);
+      if (!blob.size) continue;
+      if (blob.size > MAX_AUDIO_BYTES) {
+        console.warn(`Audio for ${key} is too large to keep in the browser.`);
+      } else {
+        const db = await openDb();
+        const row = { key, blob, name: s.audio_file ?? '', size: blob.size };
+        await writeTx(db, [AUDIO], t => { t.objectStore(AUDIO).put(row); });
+      }
+      rememberStoredAudio(file_name, s.surah_number, url);
     } catch (error) {
       console.warn('Could not persist audio for', key, error);
     }
   }
 }
 
+function summarizeRow(row: any): ProjectSummary | null {
+  if (!row?.data) return null;
+  try {
+    let size = 0;
+    try {
+      size = JSON.stringify(row.data).length;
+    } catch (error) {
+      console.warn('Could not measure project size:', error);
+    }
+    return buildSummary(row.data, row.file_name, size);
+  } catch (error) {
+    console.warn(`Skipping unreadable vault project "${row.file_name}":`, error);
+    return null;
+  }
+}
+
 export async function vaultList(): Promise<ProjectSummary[]> {
   const db = await openDb();
-  const rows = await asPromise<any[]>(tx(db, PROJECTS, 'readonly').getAll());
-  const summaries: ProjectSummary[] = [];
-  for (const row of rows) {
-    if (!row?.data) continue;
-    try {
-      let size = 0;
-      try {
-        size = JSON.stringify(row.data).length;
-      } catch (error) {
-        console.warn('Could not measure project size:', error);
+  // One project at a time: a full recitation is many megabytes, and holding
+  // all of them at once can crash the tab on a phone.
+  const summaries = await new Promise<ProjectSummary[]>((resolve, reject) => {
+    const found: ProjectSummary[] = [];
+    const request = tx(db, PROJECTS, 'readonly').openCursor();
+    request.onerror = () => reject(request.error);
+    request.onsuccess = () => {
+      const cursor = request.result;
+      if (!cursor) {
+        resolve(found);
+        return;
       }
-      summaries.push(buildSummary(row.data, row.file_name, size));
-    } catch (error) {
-      console.warn(`Skipping unreadable vault project "${row.file_name}":`, error);
-    }
-  }
+      const summary = summarizeRow(cursor.value);
+      if (summary) found.push(summary);
+      cursor.continue();
+    };
+  });
   // Sort by the project's creation/import date so the list order stays stable
   // instead of jumping every time a project is saved or opened.
   return summaries.sort((a, b) => {
@@ -185,35 +253,42 @@ export async function vaultList(): Promise<ProjectSummary[]> {
   });
 }
 
-export async function vaultLoad(file_name: string): Promise<{ project: AlignerProject; audio: Map<number, Blob> } | null> {
+async function readProject(file_name: string): Promise<AlignerProject | null> {
   const db = await openDb();
   const row = await asPromise<any>(tx(db, PROJECTS, 'readonly').get(file_name));
-  if (!row || !row.data) return null;
+  return row?.data ?? null;
+}
+
+export async function vaultLoad(file_name: string): Promise<{ project: AlignerProject; audio: Map<number, Blob> } | null> {
+  const project = await readProject(file_name);
+  if (!project) return null;
   // Rehydrate per-surah audio blobs stored beside this project
   const audio = new Map<number, Blob>();
   try {
-    const all = await asPromise<any[]>(tx(db, AUDIO, 'readonly').getAll());
+    const db = await openDb();
+    const rows = await asPromise<any[]>(tx(db, AUDIO, 'readonly').getAll(audioRange(file_name)));
     const prefix = `${file_name}${KEY_SEP}`;
-    for (const r of all) {
-      if (typeof r.key !== 'string' || !r.key.startsWith(prefix) || !r.blob) continue;
+    for (const r of rows) {
+      if (!r.blob) continue;
       const num = parseInt(r.key.slice(prefix.length), 10);
       if (num > 0) audio.set(num, r.blob);
     }
   } catch (error) {
-      console.warn('Could not read vault audio:', error);
-    }
-  return { project: row.data as AlignerProject, audio };
+    console.warn('Could not read vault audio:', error);
+  }
+  return { project, audio };
 }
 
 export async function vaultDelete(file_name: string): Promise<void> {
   const db = await openDb();
+  await writeTx(db, [PROJECTS, AUDIO], t => {
+    t.objectStore(PROJECTS).delete(file_name);
+    t.objectStore(AUDIO).delete(audioRange(file_name));
+  });
+  // A later project with this name must store its own audio again.
   const prefix = `${file_name}${KEY_SEP}`;
-  await asPromise(tx(db, PROJECTS, 'readwrite').delete(file_name));
-  const all = await asPromise<any[]>(tx(db, AUDIO, 'readonly').getAllKeys());
-  for (const k of all) {
-    if (typeof k === 'string' && k.startsWith(prefix)) {
-      await asPromise(tx(db, AUDIO, 'readwrite').delete(k));
-    }
+  for (const key of [...handledAudio.keys()]) {
+    if (key.startsWith(prefix)) handledAudio.delete(key);
   }
 }
 
@@ -227,14 +302,14 @@ export async function uniqueVaultFileName(preferred: string, createdAt?: string)
   let candidate = preferred;
   let n = 2;
   for (;;) {
-    let existing: Awaited<ReturnType<typeof vaultLoad>> = null;
+    let existing: AlignerProject | null = null;
     try {
-      existing = await vaultLoad(candidate);
+      existing = await readProject(candidate);
     } catch (error) {
       console.warn('Could not read vault file name:', error);
       return candidate;
     }
-    if (!existing || (createdAt && existing.project.created_at === createdAt)) return candidate;
+    if (!existing || (createdAt && existing.created_at === createdAt)) return candidate;
     candidate = `${base} (${n++}).qproj`;
   }
 }
@@ -252,7 +327,15 @@ export async function vaultDuplicate(file_name: string): Promise<string | null> 
   copy.file_name = target;
   copy.project_name = target.replace(/\.qproj$/i, '');
   copy.updated_at = new Date().toISOString();
-  await asPromise(tx(db, PROJECTS, 'readwrite').put({ file_name: target, data: copy }));
+  // The recitations belong to the copy too, or it would open without sound.
+  const audioRows = await asPromise<any[]>(tx(db, AUDIO, 'readonly').getAll(audioRange(file_name)));
+  const prefix = `${file_name}${KEY_SEP}`;
+  await writeTx(db, [PROJECTS, AUDIO], t => {
+    t.objectStore(PROJECTS).put({ file_name: target, data: copy });
+    for (const audioRow of audioRows) {
+      t.objectStore(AUDIO).put({ ...audioRow, key: `${target}${KEY_SEP}${audioRow.key.slice(prefix.length)}` });
+    }
+  });
   return target;
 }
 

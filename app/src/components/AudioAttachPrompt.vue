@@ -184,7 +184,7 @@ async function onFileChange(event: Event) {
 
 .audio-prompt-card {
   width: min(480px, 100%);
-  background: var(--bg-panel, #16181d);
+  background: var(--bg-surface);
   border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.08));
   border-radius: var(--radius-lg, 14px);
   box-shadow: var(--shadow-e4, 0 18px 48px rgba(0, 0, 0, 0.45));
@@ -306,7 +306,7 @@ async function onFileChange(event: Event) {
 .audio-prompt-error {
   margin: 0;
   font-size: 11.5px;
-  color: var(--accent-danger, #f87171);
+  color: var(--qc-danger);
 }
 
 .audio-prompt-foot {

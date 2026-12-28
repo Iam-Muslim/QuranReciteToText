@@ -228,6 +228,7 @@
 
 <script setup lang="ts">
 import { ref, computed, watchEffect, onMounted, onUnmounted } from 'vue';
+import { projectStore } from '../services/projectStore';
 import { versionService } from '../services/VersionService';
 import { revealInExplorer } from '../services/api';
 import {
@@ -593,7 +594,7 @@ watchEffect(() => {
 });
 
 async function startUpdate() {
-  await versionService.downloadAndInstall();
+  await versionService.downloadAndInstall(() => projectStore.settleBeforeExit());
 }
 
 async function recheckUpdates() {

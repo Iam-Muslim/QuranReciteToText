@@ -386,27 +386,6 @@
   contain: layout style paint;
 }
 
-/* Track Headers & DAW Timeline Viewports */
-.lane-header-pill {
-  position: absolute;
-  left: 8px;
-  top: 50%;
-  transform: translateY(-50%);
-  z-index: 28;
-  font-family: var(--font-mono);
-  font-size: 9px;
-  font-weight: 700;
-  letter-spacing: 0.08em;
-  color: var(--text-muted);
-  background: var(--bg-surface-elevated);
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-xs);
-  padding: 2px 6px;
-  pointer-events: none;
-  opacity: 0.85;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
-}
-
 /* Track 1: Ayah / Verse Lane (QuranCaption Style) */
 .ayah-track-viewport {
   height: 34px;
@@ -485,18 +464,6 @@ html[data-theme='light'] .badge-repetition {
   color: #6d28d9;
 }
 
-html[data-theme='light'] .badge-issue.warning {
-  background: #fefce8;
-  border-color: #fde047;
-  color: #854d0e;
-}
-
-html[data-theme='light'] .badge-issue.critical {
-  background: #fef2f2;
-  border-color: #fca5a5;
-  color: #991b1b;
-}
-
 .empty-audio-dropzone {
   display: flex;
   flex-direction: column;
@@ -571,37 +538,6 @@ html[data-theme='light'] .badge-issue.critical {
   white-space: nowrap;
 }
 
-.badge-issue {
-  font-size: 9px;
-  font-weight: 600;
-  padding: 1px 5px;
-  border-radius: 3px;
-  white-space: nowrap;
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  cursor: help;
-}
-
-.badge-issue.warning {
-  background: rgba(245, 158, 11, 0.22);
-  border: 1px solid rgba(245, 158, 11, 0.6);
-  color: var(--amber-primary);
-}
-
-.badge-issue.critical {
-  background: rgba(239, 68, 68, 0.25);
-  border: 1px solid rgba(239, 68, 68, 0.65);
-  color: var(--ruby-primary);
-}
-
-.ayah-duration-badge {
-  font-size: 9px;
-  font-family: var(--font-mono);
-  color: var(--text-muted);
-  white-space: nowrap;
-}
-
 .ayah-snippet-text {
   font-family: var(--font-arabic);
   font-size: 13px;
@@ -657,20 +593,6 @@ html[data-theme='light'] .badge-issue.critical {
   color: var(--text-main);
   white-space: nowrap;
   pointer-events: none;
-}
-
-.word-meta-row {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  line-height: 1;
-  pointer-events: none;
-}
-
-.word-duration-pill {
-  font-size: 9px;
-  font-family: var(--font-mono);
-  color: var(--text-muted);
 }
 
 .word-karaoke-active {
@@ -748,23 +670,6 @@ html[data-theme='light'] .word-selected {
 
 .letter-tick-char {
   color: var(--text-main);
-}
-
-/* Vertical Playhead Cursor across tracks (Pro DAW Laser Needle) */
-.track-playhead-line {
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  left: 0;
-  width: 1px;
-  background: var(--playhead-color, var(--ruby-primary));
-  pointer-events: none;
-  z-index: 45;
-  will-change: transform;
-}
-
-.track-playhead-line::before {
-  content: none;
 }
 
 /* Shared-Vertex Magnetic Vertical Dividers */
@@ -1055,9 +960,6 @@ html[data-theme='light'] .word-selected {
 }
 .auditor-icon.text-normal {
   color: var(--text-secondary);
-}
-.auditor-icon.text-amber {
-  color: var(--amber-primary);
 }
 .auditor-icon.text-emerald {
   color: var(--emerald-primary);

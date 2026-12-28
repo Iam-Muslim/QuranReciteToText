@@ -155,9 +155,8 @@
                   <span 
                     v-for="(p, i) in word.phonemes" 
                     :key="i"
-                    v-memo="[p.phoneme, p.start, p.end, isPhonemeActive(p)]"
+                    v-memo="[p.phoneme, p.start, p.end]"
                     class="ph-atom"
-                    :class="{ 'atom-playing': isPhonemeActive(p) }"
                     @click.stop="seekTo(p.start)"
                   >
                     {{ formatPhonemeLabel(p.phoneme) }}
@@ -214,9 +213,8 @@
                   <span
                     v-for="chip in entry.timedChips"
                     :key="chip.charIndex"
-                    v-memo="[chip.chipLabel, chip.start, chip.end, isLetterSpanActive(chip.start, chip.end)]"
+                    v-memo="[chip.chipLabel, chip.start, chip.end]"
                     class="ph-atom lt-atom"
-                    :class="{ 'atom-playing': isLetterSpanActive(chip.start, chip.end) }"
                     :title="`#${chip.charIndex} · ${chip.start.toFixed(3)}s – ${chip.end.toFixed(3)}s (${Math.round((chip.end - chip.start) * 1000)} ms)`"
                     @click.stop="seekTo(chip.start)"
                   >
@@ -233,7 +231,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, watch, nextTick, onMounted, onUnmounted } from 'vue';
+import { ref, computed, watch, nextTick, onMounted, onUnmounted, onUpdated } from 'vue';
 import { projectStore } from '../services/projectStore';
 import {
   activeLetterTiming,
@@ -259,7 +257,7 @@ import {
   RiwayahProvider, 
   isNonHafsRiwayah
 } from '../services/RiwayahProvider';
-import type { AlignedWord, AyahItem, PhonemeItem } from '../types/aligner';
+import type { AlignedWord, AyahItem } from '../types/aligner';
 import { 
   BookOpen, 
   Play
@@ -459,16 +457,54 @@ const letterInspectorHasTimings = computed(() =>
   ),
 );
 
-function isPhonemeActive(ph: PhonemeItem): boolean {
-  const t = projectStore.currentTime.value;
-  return t >= ph.start && t <= ph.end;
+// Reading the clock in the template would re-render every word of the surah ten
+// times a second, so the playing phoneme or letter is marked on its element.
+/** [start, end, start, end, …] of every `.ph-atom`, in document order. */
+const inspectorAtomTimes = computed<number[]>(() => {
+  const times: number[] = [];
+  if (projectStore.viewMode.value === 'letter_inspector') {
+    for (const row of letterInspectorRows.value) {
+      for (const seg of row.segments) {
+        for (const word of seg.words) {
+          for (const chip of word.timedChips) times.push(chip.start, chip.end);
+        }
+      }
+    }
+  } else if (projectStore.viewMode.value === 'phoneme_inspector') {
+    for (const ayah of projectStore.activeSurah.value?.ayahs || []) {
+      for (const seg of ayah.segments || []) {
+        for (const word of seg.words || []) {
+          for (const phoneme of word.phonemes || []) times.push(phoneme.start, phoneme.end);
+        }
+      }
+    }
+  }
+  return times;
+});
+
+let playingAtoms: Element[] = [];
+
+function markPlayingAtoms() {
+  const times = inspectorAtomTimes.value;
+  const next: Element[] = [];
+  const atoms = scroller.value?.getElementsByClassName('ph-atom');
+  if (atoms && times.length > 0) {
+    const t = projectStore.currentTime.value;
+    for (let i = 0; i < times.length; i += 2) {
+      if (t >= times[i] && t <= times[i + 1]) {
+        const atom = atoms[i / 2];
+        if (atom) next.push(atom);
+      }
+    }
+  }
+  for (const atom of playingAtoms) if (!next.includes(atom)) atom.classList.remove('atom-playing');
+  for (const atom of next) atom.classList.add('atom-playing');
+  playingAtoms = next;
 }
 
-function isLetterSpanActive(start: number | null, end: number | null): boolean {
-  if (start === null || end === null) return false;
-  const t = projectStore.currentTime.value;
-  return t >= start && t <= end;
-}
+onMounted(markPlayingAtoms);
+onUpdated(markPlayingAtoms);
+watch(() => projectStore.currentTime.value, markPlayingAtoms, { flush: 'post' });
 
 function handleWordClick(word: AlignedWord) {
   projectStore.selectWord(word.location, true);
@@ -527,13 +563,17 @@ function startLetterLoop() {
   letterFrame = requestAnimationFrame(letterTick);
 }
 
+/**
+ * Runs on every frame while playing. While paused it runs once per change:
+ * `startLetterLoop` is called whenever the playhead, the word or the page moves.
+ */
 function letterTick() {
+  letterFrame = 0;
   if (!letterModeActive.value) {
-    letterFrame = 0;
     resetLetterTracking();
     return;
   }
-  letterFrame = requestAnimationFrame(letterTick);
+  if (projectStore.isPlaying.value) letterFrame = requestAnimationFrame(letterTick);
 
   const word = projectStore.currentWordAtPlayhead.value;
   if (!word || !hasTimedLetterTimings(word.letters)) {
@@ -583,8 +623,12 @@ function letterTick() {
 }
 
 onMounted(() => {
+  projectStore.onPlayheadMoved = startLetterLoop;
   startLetterLoop();
 });
+// The page was redrawn: the painted letter may sit on a text that is gone.
+onUpdated(startLetterLoop);
+watch(() => hasTimedLetterTimings(projectStore.currentWordAtPlayhead.value?.letters), startLetterLoop);
 
 let longPressTimer: ReturnType<typeof setTimeout> | null = null;
 let touchDidMove = false;
@@ -625,6 +669,7 @@ onUnmounted(() => {
     longPressTimer = null;
   }
   if (followFrame) cancelAnimationFrame(followFrame);
+  if (projectStore.onPlayheadMoved === startLetterLoop) projectStore.onPlayheadMoved = null;
   stopLetterLoop();
   for (const el of highlightedEls) {
     el.classList.remove('active-karaoke');
@@ -643,6 +688,7 @@ function handleContextMenu(event: MouseEvent | TouchEvent, word: AlignedWord) {
 // The highlight is applied synchronously in the same tick the playhead crosses
 // the word (flush: 'sync'), so it can never paint one frame behind the timeline.
 watch(() => projectStore.currentWordAtPlayhead.value, (word) => {
+  startLetterLoop();
   applyHighlight();
   if (word) scheduleFollowScroll(word);
 }, { flush: 'sync' });
@@ -656,7 +702,10 @@ watch(() => projectStore.activeAyahNumber.value, (ayahNum) => {
 
 watch(() => projectStore.activeAyahNumber.value, () => applyAyahFocus(), { flush: 'sync' });
 watch(() => projectStore.activeWordLocation.value, () => applyHighlight(), { flush: 'sync' });
-watch(() => projectStore.isPlaying.value, () => applyHighlight(), { flush: 'sync' });
+watch(() => projectStore.isPlaying.value, () => {
+  startLetterLoop();
+  applyHighlight();
+}, { flush: 'sync' });
 watch(letterModeActive, (active) => {
   if (active) startLetterLoop();
   else stopLetterLoop();
@@ -665,6 +714,7 @@ watch(letterModeActive, (active) => {
 }, { flush: 'sync' });
 watch(() => projectStore.activeSurah.value, () => {
   resetLetterTracking();
+  startLetterLoop();
   nextTick(() => { applyHighlight(); applyAyahFocus(); });
 });
 watch(() => projectStore.viewMode.value, () => {

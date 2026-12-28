@@ -2,6 +2,8 @@
 *.onnx
 data/onnx/*.onnx
 !silero_vad_half.onnx
+data/onnx/*.part
+data/onnx/*.lock
 
 # Ignore python caches
 __pycache__/

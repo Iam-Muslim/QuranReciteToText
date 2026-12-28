@@ -186,13 +186,13 @@ describe('Minimal timing export (single, batch, zip) & parity', () => {
     const decoded = minimalTimingsToCanonical(parsed) as {
       surahs: Array<{
         intro?: { words: Array<{ letters?: Array<[number, number, number]> }> };
-        ayahs: Array<{ words: Array<{ letters?: Array<[number, number, number]> }> }>;
+        ayahs: Array<{ segments: Array<{ words: Array<{ letters?: Array<[number, number, number]> }> }> }>;
       }>;
     };
     expect(decoded.surahs[0].intro?.words[0].letters).toEqual([
       [0, 0.1, 0.25], [2, 0.25, 0.6], [4, 0.25, 0.6], [5, 0.25, 0.6],
     ]);
-    expect(decoded.surahs[0].ayahs[0].words[0].letters).toEqual([
+    expect(decoded.surahs[0].ayahs[0].segments[0].words[0].letters).toEqual([
       [0, 1.5, 1.65], [2, 1.66, 1.85], [4, 1.66, 1.85],
     ]);
 
@@ -278,6 +278,16 @@ describe('Minimal timing export (single, batch, zip) & parity', () => {
     expect(manifest[0].available_surahs).toEqual([1, 112]);
     expect(manifest[0].total_surahs).toBe(2);
     expect(guide.length).toBeGreaterThan(100);
+  });
+
+  it('names the ZIP folder after the project when the reciter was left empty', async () => {
+    const project = makeProject([makeSurah112()]);
+    project.reciter = '';
+    project.settings.reciter_name = ' ';
+    const zip = await JSZip.loadAsync(await (await exportSurahsAsZip(project)).arrayBuffer());
+    const [entry] = JSON.parse(await zip.file('projects.json')!.async('string'));
+    expect(entry.reciter).toBe(project.project_name);
+    expect(zip.file(`${entry.folder}/json/112.json`)).toBeTruthy();
   });
 
   it('catches invalid surah blocks beyond maxSurahs during preview', () => {
