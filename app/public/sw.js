@@ -5,7 +5,7 @@
  *  - Canonical Quran mushaf word files (114 Surah JSONs + surahs metadata)
  */
 
-const CACHE_NAME = 'quran-recite2text-v3';
+const CACHE_NAME = 'quran-recite2text-v4';
 
 const STATIC_ASSETS = [
   '/',
