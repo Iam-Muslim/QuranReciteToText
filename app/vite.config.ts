@@ -1,5 +1,9 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { Readable, Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import type { ReadableStream as WebReadableStream } from 'node:stream/web';
 import { fileURLToPath } from 'node:url';
 import { defineConfig, type Plugin } from 'vite';
 import vue from '@vitejs/plugin-vue';
@@ -59,12 +63,113 @@ const DATA_FILES = [
   'surah_info.json',
 ];
 const MODEL_FILE = 'onnx/zipformer_p_arabic_v3.int8.onnx';
+const MODEL_DOWNLOAD_PY = path.resolve(__dirname, '..', 'src', 'model_download.py');
 /** Must equal `MODEL_PARTS` in `src/services/webAlignerAssets.ts`. */
 const MODEL_PARTS = 3;
 const MAX_HOSTED_FILE = 25 * 1024 * 1024; // Cloudflare Pages
 
+interface ModelSpec {
+  url: string;
+  size: number;
+  sha256: string;
+}
+
+/** Reads `MODEL_URL`, `MODEL_SIZE`, and `MODEL_SHA256` from `src/model_download.py` (single source of truth). */
+function readModelSpec(): ModelSpec {
+  const source = fs.readFileSync(MODEL_DOWNLOAD_PY, 'utf8');
+  const urlMatch = source.match(/^MODEL_URL\s*=\s*["']([^"']+)["']/m);
+  const sizeMatch = source.match(/^MODEL_SIZE\s*=\s*([0-9_]+)/m);
+  const shaMatch = source.match(/^MODEL_SHA256\s*=\s*["']([0-9a-fA-F]{64})["']/m);
+
+  if (!urlMatch || !sizeMatch || !shaMatch) {
+    throw new Error(`Could not parse MODEL_URL/MODEL_SIZE/MODEL_SHA256 from ${MODEL_DOWNLOAD_PY}`);
+  }
+
+  const size = Number(sizeMatch[1].replace(/_/g, ''));
+  if (!Number.isSafeInteger(size) || size <= 0) {
+    throw new Error(`Invalid MODEL_SIZE "${sizeMatch[1]}" in ${MODEL_DOWNLOAD_PY}`);
+  }
+
+  return {
+    url: urlMatch[1],
+    size,
+    sha256: shaMatch[1].toLowerCase(),
+  };
+}
+
+async function verifyModelFile(filePath: string, spec: ModelSpec): Promise<boolean> {
+  const stats = fs.statSync(filePath);
+  if (stats.size !== spec.size) return false;
+  const hash = crypto.createHash('sha256');
+  for await (const chunk of fs.createReadStream(filePath)) {
+    hash.update(chunk as Buffer);
+  }
+  return hash.digest('hex') === spec.sha256;
+}
+
+async function downloadModel(modelPath: string, spec: ModelSpec): Promise<void> {
+  const partPath = `${modelPath}.part`;
+  const maxAttempts = 3;
+  fs.mkdirSync(path.dirname(modelPath), { recursive: true });
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const res = await fetch(spec.url, {
+        headers: { 'User-Agent': 'QuranReciteToText-WebBuild' },
+        signal: AbortSignal.timeout(120_000),
+      });
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status} ${res.statusText}`);
+      }
+      if ((res.headers.get('content-type') ?? '').includes('text/html')) {
+        throw new Error('Unexpected HTML response instead of ONNX model');
+      }
+      if (!res.body) {
+        throw new Error('Empty response body');
+      }
+
+      const hash = crypto.createHash('sha256');
+      let bytes = 0;
+      const hasher = new Transform({
+        transform(chunk: Buffer, _encoding, callback) {
+          hash.update(chunk);
+          bytes += chunk.length;
+          callback(null, chunk);
+        },
+      });
+
+      await pipeline(
+        Readable.fromWeb(res.body as WebReadableStream<Uint8Array>),
+        hasher,
+        fs.createWriteStream(partPath),
+      );
+
+      if (bytes !== spec.size) {
+        throw new Error(`Size mismatch: expected ${spec.size} bytes, got ${bytes}`);
+      }
+      const sha256 = hash.digest('hex');
+      if (sha256 !== spec.sha256) {
+        throw new Error(`Checksum mismatch: expected ${spec.sha256}, got ${sha256}`);
+      }
+
+      fs.renameSync(partPath, modelPath);
+      return;
+    } catch (err) {
+      fs.rmSync(partPath, { force: true });
+      if (attempt === maxAttempts) throw err;
+      const delayMs = attempt * 2000;
+      console.warn(
+        `[qrtt-build-data] Model download attempt ${attempt}/${maxAttempts} failed: ${err instanceof Error ? err.message : String(err)}. Retrying in ${delayMs / 1000}s...`,
+      );
+      await new Promise((r) => setTimeout(r, delayMs));
+    }
+  }
+}
+
 /**
  * Website build: puts the alignment data in `dist/qrtt`, the model in parts.
+ * If the model file is not present locally, downloads and verifies it from the
+ * GitHub Release so CI/Cloudflare Pages builds work without committing 72.7 MB to Git.
  * Desktop build (Tauri sets TAURI_ENV_PLATFORM): the Python engine does the work there, so the
  * browser engine is taken out of `dist` and the installer does not grow.
  */
@@ -76,7 +181,7 @@ function qrttBuildDataPlugin(): Plugin {
     configResolved(config) {
       outDir = path.resolve(config.root, config.build.outDir);
     },
-    closeBundle() {
+    async closeBundle() {
       if (process.env.TAURI_ENV_PLATFORM) {
         fs.rmSync(path.join(outDir, 'wasm'), { recursive: true, force: true });
         const assets = path.join(outDir, 'assets');
@@ -91,11 +196,41 @@ function qrttBuildDataPlugin(): Plugin {
       fs.cpSync(path.join(QRTT_DATA_ROOT, 'mappings'), path.join(target, 'mappings'), { recursive: true });
 
       const modelPath = path.join(QRTT_DATA_ROOT, MODEL_FILE);
-      if (!fs.existsSync(modelPath)) {
-        const message = `data/${MODEL_FILE} is missing: this build cannot align recitations.`;
-        if (process.env.CI) throw new Error(message);
-        console.warn(message);
+      const hasCustomDataUrl = Boolean(process.env.VITE_QRTT_DATA_URL?.trim());
+      if (hasCustomDataUrl && !fs.existsSync(modelPath)) {
+        console.log(`[qrtt-build-data] Skipping model download (VITE_QRTT_DATA_URL is set).`);
         return;
+      }
+
+      const skipVerify = process.env.QRTT_SKIP_MODEL_VERIFY === '1';
+      let needsDownload = !fs.existsSync(modelPath);
+      let spec: ModelSpec | null = null;
+
+      if (!needsDownload && !skipVerify) {
+        spec = readModelSpec();
+        const valid = await verifyModelFile(modelPath, spec);
+        if (!valid) {
+          console.warn(
+            `[qrtt-build-data] Existing data/${MODEL_FILE} failed size/SHA-256 verification; re-downloading...`,
+          );
+          needsDownload = true;
+        }
+      }
+
+      if (needsDownload) {
+        spec ??= readModelSpec();
+        try {
+          console.log(`[qrtt-build-data] Downloading ${MODEL_FILE} from GitHub Releases...`);
+          await downloadModel(modelPath, spec);
+          console.log(
+            `[qrtt-build-data] Downloaded and verified ${MODEL_FILE} (${spec.size.toLocaleString()} bytes).`,
+          );
+        } catch (err) {
+          const message = `data/${MODEL_FILE} is missing or invalid and download failed: ${err instanceof Error ? err.message : String(err)}`;
+          if (process.env.CI) throw new Error(message);
+          console.warn(message);
+          return;
+        }
       }
       const model = fs.readFileSync(modelPath);
       const size = Math.ceil(model.length / MODEL_PARTS);
