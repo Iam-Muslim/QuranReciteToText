@@ -13,6 +13,7 @@ import {
 } from '../services/api';
 import { normalizeRiwayahKey } from '../services/RiwayahProvider';
 import { isRecord } from '../services/jsonGuards';
+import { runWebAlignment, stopWebAlignment } from '../services/webAligner';
 import type { AlignEvent, AlignPrepEvent, AlignmentProgressEvent } from '../types/aligner';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
 
@@ -21,6 +22,7 @@ export interface QueueItem {
   name: string;
   path: string;
   size: number;
+  file?: File;
   status: 'pending' | 'aligning' | 'completed' | 'error';
   errorMessage?: string;
   /** Surahs committed to the project by this audio, shown as soon as they save. */
@@ -285,6 +287,20 @@ export function useAlignmentRunner(
   }
 
   async function triggerFilePick() {
+    if (!isTauriEnvironment()) {
+      const input = document.createElement('input');
+      input.type = 'file';
+      input.accept = 'audio/*,.mp3,.wav,.m4a,.ogg,.flac,.aac,.opus';
+      input.multiple = true;
+      input.onchange = () => {
+        if (input.files && input.files.length > 0) {
+          addFilesToQueue(Array.from(input.files));
+        }
+      };
+      input.click();
+      return;
+    }
+
     try {
       requireDesktop();
       const selected = await openDialog({
@@ -321,7 +337,17 @@ export function useAlignmentRunner(
   }
 
   function addFilesToQueue(files: File[]) {
-    const items: Array<{ name: string; path: string; size: number }> = [];
+    if (!isTauriEnvironment()) {
+      addQueueItems(files.map(file => ({
+        name: file.name,
+        path: file.name,
+        size: file.size,
+        file,
+      })));
+      return;
+    }
+
+    const items: Array<{ name: string; path: string; size: number; file?: File }> = [];
     for (const file of files) {
       try {
         items.push({ name: file.name, path: nativePathOf(file), size: file.size });
@@ -333,13 +359,14 @@ export function useAlignmentRunner(
     addQueueItems(items);
   }
 
-  function addQueueItems(items: Array<{ name: string; path: string; size: number }>) {
+  function addQueueItems(items: Array<{ name: string; path: string; size: number; file?: File }>) {
     for (const item of items) {
       filesQueue.value.push({
         id: `queue-${nextQueueId++}`,
         name: item.name,
         path: item.path,
         size: item.size,
+        file: item.file,
         status: 'pending',
       });
     }
@@ -378,6 +405,11 @@ export function useAlignmentRunner(
     // native pause command is in flight.
     isPaused.value = true;
     pausedAtMs = Date.now();
+    if (!isTauriEnvironment()) {
+      statusMessage.value = 'Paused — the queue will hold after the current file.';
+      addLog('Queue paused at the next file boundary.', 'info');
+      return Promise.resolve();
+    }
     statusMessage.value = 'Pausing alignment safely…';
     addLog('Pause requested — freezing the active step without discarding data.', 'info');
 
@@ -415,6 +447,14 @@ export function useAlignmentRunner(
   function resumeBatch(): Promise<void> {
     if (!isRunning.value || !isPaused.value) return Promise.resolve();
 
+    if (!isTauriEnvironment()) {
+      if (pausedAtMs > 0) runStartedAt.value += Date.now() - pausedAtMs;
+      pausedAtMs = 0;
+      isPaused.value = false;
+      addLog('Queue resumed.', 'success');
+      return Promise.resolve();
+    }
+
     statusMessage.value = 'Resuming alignment…';
     return enqueuePauseTransition(async () => {
       if (!isPaused.value) return;
@@ -449,13 +489,17 @@ export function useAlignmentRunner(
     isPaused.value = false;
     pausedAtMs = 0;
     isAborted.value = true;
-    // Thaw before the force-kill so even a suspended worker is guaranteed to
-    // terminate; stop_align still runs if resuming reports an error.
-    resumeAlign()
-      .catch(() => false)
-      .finally(() => {
-        stopAlign().catch(error => addLog(`Could not stop alignment: ${messageOf(error)}`, 'warn'));
-      });
+    if (!isTauriEnvironment()) {
+      stopWebAlignment();
+    } else {
+      // Thaw before the force-kill so even a suspended worker is guaranteed to
+      // terminate; stop_align still runs if resuming reports an error.
+      resumeAlign()
+        .catch(() => false)
+        .finally(() => {
+          stopAlign().catch(error => addLog(`Could not stop alignment: ${messageOf(error)}`, 'warn'));
+        });
+    }
     abortRunning?.(new Error('Stopped by user'));
     cleanupListeners();
 
@@ -471,9 +515,70 @@ export function useAlignmentRunner(
     addLog('Batch alignment stopped by user.', 'warn');
   }
 
-  function executeAlignment(audioPath: string): Promise<void> {
+  function executeAlignment(item: QueueItem): Promise<void> {
+    if (!isTauriEnvironment()) {
+      if (!item.file) {
+        return Promise.reject(new Error(`"${item.name}" is missing its browser File reference.`));
+      }
+      return runAlignmentWeb(item.file, item);
+    }
     requireDesktop();
-    return runAlignmentTauri(audioPath);
+    return runAlignmentTauri(item.path);
+  }
+
+  async function runAlignmentWeb(file: File, queueItem: QueueItem): Promise<void> {
+    const { result, durationSeconds, realTimeFactor } = await runWebAlignment(
+      file,
+      normalizeRiwayahKey(selectedRiwayah.value).toLowerCase(),
+      {
+        onProgress: (data) => handleProgressEvent(data),
+        onLog: (text, type) => addLog(text, type ?? 'info'),
+      },
+    );
+
+    if (isAborted.value) throw new Error('Stopped by user');
+    if (projectStore.project?.settings) {
+      projectStore.project.settings.riwayah = selectedRiwayah.value;
+    }
+
+    const blobUrl = URL.createObjectURL(file);
+    const ingested = projectStore.loadAlignedSurah(
+      result,
+      file.name,
+      blobUrl,
+      durationSeconds,
+      false,
+      { autosave: false },
+    );
+    if (!ingested) {
+      URL.revokeObjectURL(blobUrl);
+      throw new Error('Alignment result contained no usable surah data.');
+    }
+    for (const warning of ingested.warnings) addLog(warning, 'warn');
+
+    currentStage.value = 'completed';
+    progressPercent.value = 100;
+    statusMessage.value = 'Saving aligned surahs…';
+    const saved = await projectStore.saveActiveProject();
+    if (isAborted.value) return;
+
+    const surahNumbers = ingested.surahs
+      .map(surah => surah.surah_number)
+      .filter((num): num is number => typeof num === 'number');
+    queueItem.completedSurahs = [
+      ...new Set([...(queueItem.completedSurahs ?? []), ...surahNumbers]),
+    ];
+    const label = surahNumbers.length === 1
+      ? `Surah ${surahNumbers[0]}`
+      : `${surahNumbers.length} surahs`;
+    addLog(
+      saved
+        ? `${label} aligned in browser (${realTimeFactor.toFixed(2)}× RTF) and saved.`
+        : `${label} aligned in browser (${realTimeFactor.toFixed(2)}× RTF); save pending.`,
+      saved ? 'success' : 'warn',
+    );
+    statusMessage.value = `Alignment complete (${realTimeFactor.toFixed(2)}× RTF)!`;
+    projectStore.currentTab.value = 'studio';
   }
 
   async function runAlignmentTauri(audioPath: string): Promise<void> {
@@ -818,7 +923,7 @@ export function useAlignmentRunner(
       const item = filesQueue.value[index];
 
       try {
-        if (!isAbsolutePath(item.path)) {
+        if (isTauriEnvironment() && !isAbsolutePath(item.path)) {
           throw new Error(`"${item.name}" has no native file path. Choose audio through the Browse button.`);
         }
 
@@ -830,7 +935,7 @@ export function useAlignmentRunner(
         statusMessage.value = `Aligning ${item.name}…`;
         addLog(`Processing [${index + 1}/${filesQueue.value.length}] ${item.name}`, 'info');
 
-        await executeAlignment(item.path);
+        await executeAlignment(item);
         if (batch !== batchSequence) return;
         item.status = 'completed';
       } catch (error) {
@@ -852,7 +957,9 @@ export function useAlignmentRunner(
     if (isPaused.value) {
       isPaused.value = false;
       pausedAtMs = 0;
-      await resumeAlign().catch(() => false);
+      if (isTauriEnvironment()) {
+        await resumeAlign().catch(() => false);
+      }
     }
 
     isRunning.value = false;

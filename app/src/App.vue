@@ -55,21 +55,6 @@
     <AudioAttachPrompt />
     <MinimizedDialogsDock />
 
-    <!-- Web-only: prompt to download the desktop build for audio alignment -->
-    <div
-      v-if="!isTauri && showDownloadToast"
-      class="download-toast"
-      role="status"
-      @click="openReleases"
-    >
-      <span class="download-toast__icon" aria-hidden="true">⬇</span>
-      <div class="download-toast__body">
-        <span class="download-toast__title">Download Windows / Linux version</span>
-        <span class="download-toast__sub">to align audios</span>
-      </div>
-      <button class="download-toast__close" type="button" aria-label="Dismiss" @click.stop="dismissDownloadToast">×</button>
-    </div>
-
     <!-- Desktop-only overlays (unmounted on mobile browser) -->
     <template v-if="isTauri">
       <UpdateModal ref="updateModalRef" @setup-closed="maybePromptAppUpdate" />
@@ -87,21 +72,6 @@ import { ref, watch, onMounted, onUnmounted } from 'vue';
 import { isTauriEnvironment } from './services/api';
 
 const isTauri = isTauriEnvironment();
-
-const showDownloadToast = ref(false);
-let downloadToastTimer: ReturnType<typeof setTimeout> | null = null;
-
-function openReleases() {
-  window.open('https://github.com/Iam-Muslim/QuranReciteToText/releases', '_blank', 'noopener,noreferrer');
-}
-
-function dismissDownloadToast() {
-  showDownloadToast.value = false;
-  if (downloadToastTimer !== null) {
-    clearTimeout(downloadToastTimer);
-    downloadToastTimer = null;
-  }
-}
 
 function handleGlobalKeydown(e: KeyboardEvent) {
   if (!isTauri || !(e.ctrlKey || e.metaKey)) return;
@@ -197,15 +167,6 @@ watch(
 onMounted(async () => {
   projectStore.currentTab.value = 'projects';
 
-  // Web build: nudge visitors to the desktop build for audio alignment.
-  if (!isTauri) {
-    showDownloadToast.value = true;
-    downloadToastTimer = setTimeout(() => {
-      showDownloadToast.value = false;
-      downloadToastTimer = null;
-    }, 10000);
-  }
-
   // Small screens: start with the sidebar closed (it becomes a drawer)
   try {
     if (window.innerWidth <= 760) projectStore.sidebarCollapsed.value = true;
@@ -245,10 +206,6 @@ onUnmounted(() => {
   if (startupUpdateTimer !== null) {
     clearTimeout(startupUpdateTimer);
     startupUpdateTimer = null;
-  }
-  if (downloadToastTimer !== null) {
-    clearTimeout(downloadToastTimer);
-    downloadToastTimer = null;
   }
   stopCloseListener?.();
   versionService.stopBackgroundPolling();

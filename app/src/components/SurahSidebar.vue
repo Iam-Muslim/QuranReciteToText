@@ -9,7 +9,7 @@
         </span>
       </div>
       <div class="header-actions">
-        <button class="btn-icon add-btn" @click="$emit('add-surah')" :title="isTauri ? 'Align New Recitation Audio (Ctrl+Shift+A)' : 'Import Recitation Timings'">
+        <button class="btn-icon add-btn" @click="$emit('add-surah')" :title="isTauri ? 'Align New Recitation Audio (Ctrl+Shift+A)' : 'Add Recitation Audio'">
           <Plus :size="13" />
         </button>
         <button class="export-labeled-btn" @click="$emit('export')" title="Export Subtitles & Audio">
@@ -76,8 +76,8 @@
       <!-- Empty State -->
       <div v-if="projectStore.project.surahs.length === 0" class="empty-sidebar" @click="$emit('add-surah')">
         <UploadCloud :size="20" class="empty-icon" />
-        <span class="empty-prompt">{{ isTauri ? 'Add Recitation Audio' : 'Import Recitation Timings' }}</span>
-        <span class="empty-sub">{{ isTauri ? 'Automatic alignment & word timestamps' : 'Import JSON timings and audio files' }}</span>
+        <span class="empty-prompt">Add Recitation Audio</span>
+        <span class="empty-sub">Automatic alignment &amp; word timestamps</span>
       </div>
     </div>
 

@@ -18,13 +18,13 @@
               <AudioWaveform :size="19" />
             </div>
             <div class="brand-text">
-              <h2 id="alignment-dialog-title">{{ isTauri ? 'Add Recitation' : 'Import Recitation Timings' }}</h2>
+              <h2 id="alignment-dialog-title">Add Recitation</h2>
             </div>
           </div>
 
           <div class="header-controls">
-            <!-- Mode switch only on Desktop Tauri where Alignment speech engine is available -->
-            <div v-if="isTauri && !isRunning && !isComplete" class="mode-switch" role="tablist" aria-label="Input mode">
+            <!-- Mode switch: Align (Desktop Python / Web WASM) & Import Timing -->
+            <div v-if="!isRunning && !isComplete" class="mode-switch" role="tablist" aria-label="Input mode">
               <button
                 type="button"
                 role="tab"
@@ -78,8 +78,8 @@
 
         <!-- Body -->
         <div class="align-body">
-          <!-- Session configuration (Desktop Speech Engine only) -->
-          <div v-if="isTauri && !isRunning && !isComplete" class="settings-row">
+          <!-- Session configuration -->
+          <div v-if="!isRunning && !isComplete" class="settings-row">
             <label class="setting-field">
               <span class="setting-label">Riwayah</span>
               <div class="select-shell">
@@ -103,55 +103,57 @@
               </div>
             </label>
 
-            <span class="setting-sep" aria-hidden="true"></span>
+            <template v-if="isTauri">
+              <span class="setting-sep" aria-hidden="true"></span>
 
-            <button
-              type="button"
-              class="engine-toggle"
-              :class="{ active: fastMode }"
-              role="switch"
-              :aria-checked="fastMode"
-              title="Use all available hardware threads"
-              @click="fastMode = !fastMode"
-            >
-              <span class="engine-icon">
-                <Zap :size="15" />
-              </span>
-              <span class="engine-copy">
-                <span class="setting-label">Fast engine</span>
-                <span class="engine-state">{{ fastMode ? 'Multi-threaded' : 'Standard' }}</span>
-              </span>
-              <span class="toggle-track" aria-hidden="true">
-                <span class="toggle-thumb"></span>
-              </span>
-            </button>
+              <button
+                type="button"
+                class="engine-toggle"
+                :class="{ active: fastMode }"
+                role="switch"
+                :aria-checked="fastMode"
+                title="Use all available hardware threads"
+                @click="fastMode = !fastMode"
+              >
+                <span class="engine-icon">
+                  <Zap :size="15" />
+                </span>
+                <span class="engine-copy">
+                  <span class="setting-label">Fast engine</span>
+                  <span class="engine-state">{{ fastMode ? 'Multi-threaded' : 'Standard' }}</span>
+                </span>
+                <span class="toggle-track" aria-hidden="true">
+                  <span class="toggle-thumb"></span>
+                </span>
+              </button>
 
-            <span class="setting-sep" aria-hidden="true"></span>
+              <span class="setting-sep" aria-hidden="true"></span>
 
-            <button
-              type="button"
-              class="engine-toggle"
-              :class="{ active: letterTiming }"
-              role="switch"
-              :aria-checked="letterTiming"
-              title="Compute per-letter Uthmani timings from aligned phonemes"
-              @click="toggleLetterTiming"
-            >
-              <span class="engine-icon">
-                <Type :size="15" />
-              </span>
-              <span class="engine-copy">
-                <span class="setting-label">Uthmani letters</span>
-                <span class="engine-state">{{ letterTiming ? 'Letter timings' : 'Words only' }}</span>
-              </span>
-              <span class="toggle-track" aria-hidden="true">
-                <span class="toggle-thumb"></span>
-              </span>
-            </button>
+              <button
+                type="button"
+                class="engine-toggle"
+                :class="{ active: letterTiming }"
+                role="switch"
+                :aria-checked="letterTiming"
+                title="Compute per-letter Uthmani timings from aligned phonemes"
+                @click="toggleLetterTiming"
+              >
+                <span class="engine-icon">
+                  <Type :size="15" />
+                </span>
+                <span class="engine-copy">
+                  <span class="setting-label">Uthmani letters</span>
+                  <span class="engine-state">{{ letterTiming ? 'Letter timings' : 'Words only' }}</span>
+                </span>
+                <span class="toggle-track" aria-hidden="true">
+                  <span class="toggle-thumb"></span>
+                </span>
+              </button>
+            </template>
           </div>
 
-          <!-- Align: Individual MP3s / Batch folder -->
-          <div v-if="activeMode === 'align' && !isRunning && !isComplete" class="pane-option-bar">
+          <!-- Align: Individual MP3s / Batch folder (Batch folder is desktop-only) -->
+          <div v-if="isTauri && activeMode === 'align' && !isRunning && !isComplete" class="pane-option-bar">
             <div class="opt-tabs" role="tablist" aria-label="Alignment input">
               <button
                 type="button"
@@ -174,6 +176,17 @@
                 <span>Batch folder</span>
               </button>
             </div>
+          </div>
+
+          <!-- Web WASM engine note -->
+          <div v-if="!isTauri && activeMode === 'align' && !isRunning && !isComplete" class="engine-note">
+            <Zap :size="14" />
+            <p v-if="usesLocalDevModels">
+              Runs locally in your browser via WebAssembly using models from your project's <code>data/</code> folder (no internet download).
+            </p>
+            <p v-else>
+              Runs locally in your browser via WebAssembly. Models download once (~84 MB) and cache offline.
+            </p>
           </div>
 
           <!-- Engine missing: calm notice, only on Desktop Tauri -->
@@ -740,9 +753,10 @@ import {
 } from 'lucide-vue-next';
 
 const isTauri = isTauriEnvironment();
+const usesLocalDevModels = import.meta.env.DEV && !(import.meta.env.VITE_QRTT_DATA_URL as string | undefined)?.trim();
 const visible = ref(false);
 const isMinimized = ref(false);
-const activeMode = ref<'align' | 'timings'>(isTauri ? 'align' : 'timings');
+const activeMode = ref<'align' | 'timings'>('align');
 const alignInput = ref<'files' | 'dir'>('files');
 const timingInput = ref<'single' | 'batch'>('single');
 const isDragging = ref(false);
@@ -986,12 +1000,12 @@ function open() {
   speedX.value = 0;
   statusMessage.value = 'Ready';
   stopElapsedTimer();
-  selectedRiwayah.value = projectStore.project?.settings?.riwayah ?? '';
+  selectedRiwayah.value = projectStore.project?.settings?.riwayah || (isTauri ? '' : 'Hafs');
   filesQueue.value = [];
   timingPairs.value = [];
   showFormatHelp.value = false;
   if (!isTauri) {
-    activeMode.value = 'timings';
+    alignInput.value = 'files';
   }
 
   engineMissing.value = false;
@@ -1051,7 +1065,7 @@ watchEffect(() => {
       ? (currentProcessingFileName.value || (alignInput.value === 'dir' && activeMode.value === 'align' ? 'Folder batch' : 'Aligning recitation'))
       : errorMessage.value
         ? 'Alignment needs attention'
-        : (isTauri ? 'Add Recitation' : 'Import Recitation Timings');
+        : 'Add Recitation';
 
   const subtitle = isComplete.value
     ? `${finished.value.surahCount} surah(s) ready — click to open`

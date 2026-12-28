@@ -59,7 +59,8 @@ self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys().then((keys) => {
       return Promise.all(
-        keys.filter((key) => key !== CACHE_NAME).map((key) => caches.delete(key))
+        // The alignment models (about 84 MB) are kept by webAlignerAssets.ts, not by this file.
+        keys.filter((key) => key !== CACHE_NAME && !key.startsWith('qrtt-')).map((key) => caches.delete(key))
       );
     }).then(() => self.clients.claim())
   );
@@ -174,15 +175,16 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Network-first for the rest. A riwayah that was opened once also opens offline.
-  const isRiwayah = reqUrl.pathname.startsWith('/riwayat/');
+  // Network-first for the rest. A riwayah that was opened once also opens offline, and so does the
+  // alignment engine once it was used.
+  const keepForOffline = reqUrl.pathname.startsWith('/riwayat/') || reqUrl.pathname.startsWith('/wasm/');
   event.respondWith(
     fetch(req).then((response) => {
-      if (isRiwayah && isCacheable(response)) {
+      if (keepForOffline && isCacheable(response)) {
         const copy = response.clone();
         event.waitUntil(caches.open(CACHE_NAME)
           .then((cache) => cache.put(req, copy))
-          .catch((err) => console.debug('Riwayah cache failed:', err)));
+          .catch((err) => console.debug('Offline cache failed:', err)));
       }
       return response;
     }).catch(() => caches.match(req).then((cached) => cached || Response.error()))

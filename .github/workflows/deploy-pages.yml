@@ -38,6 +38,11 @@ jobs:
         env:
           CI: 'true'
         run: npm test
+      - name: Download the recitation model
+        run: >
+          curl -fL --retry 3 -o data/onnx/zipformer_p_arabic_v3.int8.onnx
+          https://github.com/Iam-Muslim/Natlu/releases/download/models-latest/zipformer_p_arabic_v3.int8.onnx
+
       - name: Build Web Application
         working-directory: ./app
         run: npm run build
